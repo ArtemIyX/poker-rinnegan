@@ -1,1 +1,48 @@
-/target
+# Cargo build artifacts (including nested crates and workspaces)
+target/
+# Keep Cargo.lock for reproducible builds.
+
+# Rust compiler and formatting artifacts
+*.rs.bk
+rustc-ice-*.txt
+*.pdb
+
+# Rust tooling output
+mutants.out*/
+**/*.profraw
+**/*.profdata
+/cobertura.xml
+/lcov.info
+/coverage/
+/criterion/
+
+# Cargo and local environment credentials
+.cargo/credentials
+.cargo/credentials.toml
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Editor and IDE state
+.idea/
+.vscode/*.code-workspace
+.vscode/settings.json
+.vscode/launch.json
+.vscode/tasks.json
+*.swp
+*.swo
+*~
+
+# Operating system metadata
+.DS_Store
+.DS_Store?
+.AppleDouble
+.LSOverride
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
