@@ -1,7 +1,7 @@
 use rinnegan_cards::{Card, Deal, RevealStage};
 use rinnegan_game::{
-    Action, ObservationError, PublicState, RawRules, Seat, ValidatedRules, apply, observe_actor,
-    observe_cards,
+    Action, ActionError, Chips, HandContext, ObservationError, Phase, PublicState, RawRules,
+    RoundFixture, Seat, Street, ValidatedRules, apply, observe_actor, observe_cards, reveal_next,
 };
 use serde_json::json;
 
@@ -141,4 +141,121 @@ fn preflop_adapter_checks_actor_and_rejects_terminal() {
         );
     }
     assert_eq!(state.utilities().unwrap(), Some([0, -50, 50, 0, 0, 0]));
+}
+
+fn close_round(mut state: PublicState) -> PublicState {
+    while let Phase::Betting { actor } = state.snapshot().phase {
+        let legal = rinnegan_game::legal_actions(&state, actor).unwrap();
+        let action = if legal.can_check {
+            Action::Check
+        } else {
+            Action::Call
+        };
+        state = apply(&state, actor, action).unwrap();
+    }
+    state
+}
+
+fn reach(context: &HandContext, street: Street) -> PublicState {
+    let mut state = PublicState::with_context(&rules(), context).unwrap();
+    while state.snapshot().street != street {
+        state = close_round(state);
+        state = reveal_next(&state, context).unwrap();
+    }
+    state
+}
+
+#[test]
+fn bound_postflop_observation_excludes_hidden_cards() {
+    let original = HandContext::new("hidden-swap", fixture()).unwrap();
+    let mut receipts = Vec::new();
+    for street in [Street::Preflop, Street::Flop, Street::Turn, Street::River] {
+        let mut holes = HOLES;
+        holes[Seat::Hj.index()] = [30, 31];
+        let mut board = BOARD;
+        for (index, card) in board[street.visible_count()..].iter_mut().enumerate() {
+            *card = 20 + index as u8;
+        }
+        let changed =
+            HandContext::new("hidden-swap", Deal::from_ids(holes, board).unwrap()).unwrap();
+        let original_state = reach(&original, street);
+        let changed_state = reach(&changed, street);
+        assert_eq!(original_state.snapshot(), changed_state.snapshot());
+        let actor = original_state.snapshot().phase.actor().unwrap();
+        let before = observe_actor(&original_state, original.deal(), actor).unwrap();
+        let after = observe_actor(&changed_state, changed.deal(), actor).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            serde_json::to_vec(&before).unwrap(),
+            serde_json::to_vec(&after).unwrap()
+        );
+        assert_eq!(
+            before.cards().board(),
+            original_state.snapshot().board.as_slice()
+        );
+        assert_eq!(
+            observe_actor(&original_state, changed.deal(), actor),
+            Err(ObservationError::State(ActionError::ContextMismatch))
+        );
+        receipts.push(before);
+
+        if let Some(next) = street.next() {
+            let original_next = reach(&original, next);
+            let changed_next = reach(&changed, next);
+            let actor = original_next.snapshot().phase.actor().unwrap();
+            assert_ne!(
+                observe_actor(&original_next, original.deal(), actor).unwrap(),
+                observe_actor(&changed_next, changed.deal(), actor).unwrap()
+            );
+        }
+    }
+
+    let chance = close_round(reach(&original, Street::Preflop));
+    let wrong_id = HandContext::new("wrong-id", original.deal().clone()).unwrap();
+    assert_eq!(
+        reveal_next(&chance, &wrong_id),
+        Err(ActionError::ContextMismatch)
+    );
+    let wrong_deal = HandContext::new(
+        "hidden-swap",
+        Deal::from_ids(HOLES, [40, 41, 42, 43, 44]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reveal_next(&chance, &wrong_deal),
+        Err(ActionError::ContextMismatch)
+    );
+    assert_eq!(
+        observe_actor(&chance, original.deal(), Seat::Sb),
+        Err(ObservationError::NotBetting)
+    );
+    println!(
+        "PHASE04_BOUND_VISIBILITY={}",
+        serde_json::to_string(&receipts).unwrap()
+    );
+}
+
+#[test]
+fn unbound_postflop_fixture_cannot_authorize_cards() {
+    let state = PublicState::from_round_fixture(
+        &rules(),
+        RoundFixture {
+            street: Street::Flop,
+            actor: Seat::Sb,
+            board: fixture().board()[..3].to_vec(),
+            stacks: [Chips::new(9900); 6],
+            commitments: [Chips::new(100); 6],
+            street_paid: [Chips::ZERO; 6],
+            active: [true; 6],
+            price: Chips::ZERO,
+            last_full_increment: Chips::new(100),
+            pending: [true; 6],
+            last_acted_price: [None; 6],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        observe_actor(&state, &fixture(), Seat::Sb),
+        Err(ObservationError::State(ActionError::ContextMismatch))
+    );
 }

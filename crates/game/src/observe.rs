@@ -2,7 +2,7 @@ use rinnegan_cards::{Card, CardError, Deal, RevealStage, SeatIndex};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::{PublicState, Seat, Snapshot, Street};
+use crate::{ActionError, Phase, PublicState, Seat, Snapshot, Street};
 
 /// Owned card information visible to one seat at a particular reveal stage.
 /// The private fields can only be populated by the projection constructor.
@@ -51,6 +51,12 @@ pub enum ObservationError {
     WrongActor { expected: Seat, actual: Seat },
     #[error("settled hands have no acting seat")]
     Terminal,
+    #[error("observations require a betting phase")]
+    NotBetting,
+    #[error("public board does not match the authorized deal prefix")]
+    BoardMismatch,
+    #[error(transparent)]
+    State(#[from] ActionError),
     #[error(transparent)]
     Card(#[from] CardError),
 }
@@ -72,16 +78,20 @@ pub fn observe_cards(
     })
 }
 
-/// Build the acting seat's observation from authoritative game state. The
-/// current game is a preflop-only walk, so no caller-supplied reveal stage
-/// can expose a future board.
+/// Build the acting seat's observation from the authoritative phase and
+/// public board. The trusted private deal is verified against the hand
+/// binding before returning any cards.
 pub fn observe_actor(
     state: &PublicState,
     deal: &Deal,
     actor: Seat,
 ) -> Result<Observation, ObservationError> {
     let snapshot = state.snapshot();
-    let expected = snapshot.phase.actor().ok_or(ObservationError::Terminal)?;
+    let expected = match snapshot.phase {
+        Phase::Betting { actor } => actor,
+        Phase::Chance { .. } | Phase::Showdown => return Err(ObservationError::NotBetting),
+        Phase::Terminal { .. } => return Err(ObservationError::Terminal),
+    };
     if actor != expected {
         return Err(ObservationError::WrongActor {
             expected,
@@ -89,11 +99,23 @@ pub fn observe_actor(
         });
     }
 
+    state.verify_deal(deal)?;
     let stage = match snapshot.street {
         Street::Preflop => RevealStage::Preflop,
+        Street::Flop => RevealStage::Flop,
+        Street::Turn => RevealStage::Turn,
+        Street::River => RevealStage::River,
     };
+    if snapshot.board.as_slice() != deal.visible_board(stage) {
+        return Err(ObservationError::BoardMismatch);
+    }
+    let index = SeatIndex::try_from(actor.index() as u8)?;
     Ok(Observation {
         public: snapshot.clone(),
-        cards: observe_cards(deal, actor, stage)?,
+        cards: VisibleCards {
+            seat: actor,
+            hole_cards: deal.hole_cards(index),
+            board: snapshot.board.clone(),
+        },
     })
 }

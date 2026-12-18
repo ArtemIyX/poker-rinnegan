@@ -1,0 +1,490 @@
+{
+  "header": {
+    "schema": 1,
+    "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+    "seat_map": [
+      "BTN",
+      "SB",
+      "BB",
+      "UTG",
+      "HJ",
+      "CO"
+    ],
+    "deal_id": "milestone-01-walk",
+    "initial_stacks": [
+      10000,
+      10000,
+      10000,
+      10000,
+      10000,
+      10000
+    ],
+    "blind_postings": [
+      0,
+      50,
+      100,
+      0,
+      0,
+      0
+    ]
+  },
+  "initial_state": {
+    "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+    "street": "preflop",
+    "phase": {
+      "betting": {
+        "actor": "UTG"
+      }
+    },
+    "active": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "stacks": [
+      10000,
+      9950,
+      9900,
+      10000,
+      10000,
+      10000
+    ],
+    "commitments": [
+      0,
+      50,
+      100,
+      0,
+      0,
+      0
+    ],
+    "net_commitments": [
+      0,
+      50,
+      100,
+      0,
+      0,
+      0
+    ],
+    "pot": 150,
+    "history": []
+  },
+  "initial_digest": "52fae32ad3f25672a50a0b839eca0e37bab0bb4403e4338bc84a9378526485a9",
+  "steps": [
+    {
+      "event": {
+        "sequence": 0,
+        "street": "preflop",
+        "actor": "UTG",
+        "action": "fold",
+        "total_after_action": 0,
+        "transfer": 0
+      },
+      "state_after": {
+        "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+        "street": "preflop",
+        "phase": {
+          "betting": {
+            "actor": "HJ"
+          }
+        },
+        "active": [
+          true,
+          true,
+          true,
+          false,
+          true,
+          true
+        ],
+        "stacks": [
+          10000,
+          9950,
+          9900,
+          10000,
+          10000,
+          10000
+        ],
+        "commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "net_commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "pot": 150,
+        "history": [
+          {
+            "sequence": 0,
+            "street": "preflop",
+            "actor": "UTG",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          }
+        ]
+      },
+      "state_digest": "63a142b87491f837f2737794692f94d505eb917fc1c985a699a3914c2c49b83d"
+    },
+    {
+      "event": {
+        "sequence": 1,
+        "street": "preflop",
+        "actor": "HJ",
+        "action": "fold",
+        "total_after_action": 0,
+        "transfer": 0
+      },
+      "state_after": {
+        "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+        "street": "preflop",
+        "phase": {
+          "betting": {
+            "actor": "CO"
+          }
+        },
+        "active": [
+          true,
+          true,
+          true,
+          false,
+          false,
+          true
+        ],
+        "stacks": [
+          10000,
+          9950,
+          9900,
+          10000,
+          10000,
+          10000
+        ],
+        "commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "net_commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "pot": 150,
+        "history": [
+          {
+            "sequence": 0,
+            "street": "preflop",
+            "actor": "UTG",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 1,
+            "street": "preflop",
+            "actor": "HJ",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          }
+        ]
+      },
+      "state_digest": "c34b348edad6f4e2e794fa2c8355020daef5b2fee6cc87676415c391c99f3441"
+    },
+    {
+      "event": {
+        "sequence": 2,
+        "street": "preflop",
+        "actor": "CO",
+        "action": "fold",
+        "total_after_action": 0,
+        "transfer": 0
+      },
+      "state_after": {
+        "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+        "street": "preflop",
+        "phase": {
+          "betting": {
+            "actor": "BTN"
+          }
+        },
+        "active": [
+          true,
+          true,
+          true,
+          false,
+          false,
+          false
+        ],
+        "stacks": [
+          10000,
+          9950,
+          9900,
+          10000,
+          10000,
+          10000
+        ],
+        "commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "net_commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "pot": 150,
+        "history": [
+          {
+            "sequence": 0,
+            "street": "preflop",
+            "actor": "UTG",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 1,
+            "street": "preflop",
+            "actor": "HJ",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 2,
+            "street": "preflop",
+            "actor": "CO",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          }
+        ]
+      },
+      "state_digest": "4f74c6e10ded71da30a6f51503ca2bb4b5769c8fb399b13bddef3022f40af572"
+    },
+    {
+      "event": {
+        "sequence": 3,
+        "street": "preflop",
+        "actor": "BTN",
+        "action": "fold",
+        "total_after_action": 0,
+        "transfer": 0
+      },
+      "state_after": {
+        "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+        "street": "preflop",
+        "phase": {
+          "betting": {
+            "actor": "SB"
+          }
+        },
+        "active": [
+          false,
+          true,
+          true,
+          false,
+          false,
+          false
+        ],
+        "stacks": [
+          10000,
+          9950,
+          9900,
+          10000,
+          10000,
+          10000
+        ],
+        "commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "net_commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "pot": 150,
+        "history": [
+          {
+            "sequence": 0,
+            "street": "preflop",
+            "actor": "UTG",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 1,
+            "street": "preflop",
+            "actor": "HJ",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 2,
+            "street": "preflop",
+            "actor": "CO",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 3,
+            "street": "preflop",
+            "actor": "BTN",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          }
+        ]
+      },
+      "state_digest": "298b1505c938acaf8e1c638e6c7352947bb2d522e46422a05002533d587a7397"
+    },
+    {
+      "event": {
+        "sequence": 4,
+        "street": "preflop",
+        "actor": "SB",
+        "action": "fold",
+        "total_after_action": 50,
+        "transfer": 0
+      },
+      "state_after": {
+        "rules": "b0d80197107a9a6cfc4016f23a94cfab503f9ad2ccebdf973e029dbb2dbdbf11",
+        "street": "preflop",
+        "phase": {
+          "terminal": {
+            "settlement": {
+              "winner": "BB",
+              "refunds": [
+                0,
+                0,
+                50,
+                0,
+                0,
+                0
+              ],
+              "awards": [
+                0,
+                0,
+                100,
+                0,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        "active": [
+          false,
+          false,
+          true,
+          false,
+          false,
+          false
+        ],
+        "stacks": [
+          10000,
+          9950,
+          10050,
+          10000,
+          10000,
+          10000
+        ],
+        "commitments": [
+          0,
+          50,
+          100,
+          0,
+          0,
+          0
+        ],
+        "net_commitments": [
+          0,
+          50,
+          50,
+          0,
+          0,
+          0
+        ],
+        "pot": 0,
+        "history": [
+          {
+            "sequence": 0,
+            "street": "preflop",
+            "actor": "UTG",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 1,
+            "street": "preflop",
+            "actor": "HJ",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 2,
+            "street": "preflop",
+            "actor": "CO",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 3,
+            "street": "preflop",
+            "actor": "BTN",
+            "action": "fold",
+            "total_after_action": 0,
+            "transfer": 0
+          },
+          {
+            "sequence": 4,
+            "street": "preflop",
+            "actor": "SB",
+            "action": "fold",
+            "total_after_action": 50,
+            "transfer": 0
+          }
+        ]
+      },
+      "state_digest": "d5ff9e4aefb5322e9ad01339f869d6581eaeeb1b818435b439a05822d9e02e80"
+    }
+  ]
+}

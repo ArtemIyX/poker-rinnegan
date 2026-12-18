@@ -1,6 +1,6 @@
 use rinnegan_game::{
-    Action, ActionError, Chips, Phase, PublicEvent, PublicState, RawRules, ReplayError, Seat,
-    Street, ValidatedRules, WalkTrace, apply,
+    Action, ActionError, ActionEvent, Chips, Phase, PublicEvent, PublicState, RawRules,
+    ReplayError, Seat, Street, ValidatedRules, WalkTrace, apply,
 };
 
 const FOLDS: [Seat; 5] = [Seat::Utg, Seat::Hj, Seat::Co, Seat::Btn, Seat::Sb];
@@ -35,10 +35,15 @@ fn walk() {
         })
     );
     assert_eq!(initial, unchanged);
+    // The full engine now allows calls. Keep the independent before-image
+    // check and prove an exact legal payment from the same genesis.
+    let called = apply(&initial, Seat::Utg, Action::Call).expect("legal call");
+    assert_eq!(called.snapshot().pot, Chips::new(250));
     assert_eq!(
-        apply(&initial, Seat::Utg, Action::Call),
-        Err(ActionError::UnsupportedAction(Action::Call))
+        called.snapshot().commitments[Seat::Utg.index()],
+        Chips::new(100)
     );
+    assert_eq!(initial, unchanged);
 
     let mut live_states = vec![initial];
     for seat in FOLDS {
@@ -79,8 +84,11 @@ fn walk() {
         assert_eq!(snapshot.street, Street::Preflop);
         assert_eq!(snapshot.rules, rules.fingerprint());
         assert_eq!(snapshot.commitments.map(Chips::get), expected_commitments);
-        assert_eq!(snapshot.history.len(), index);
-        for (sequence, event) in snapshot.history.iter().enumerate() {
+        assert_eq!(snapshot.history.len(), index + usize::from(index == 5));
+        for (sequence, event) in snapshot.history[..index].iter().enumerate() {
+            let PublicEvent::Action(event) = event else {
+                panic!("fold sequence contains a non-action");
+            };
             assert_eq!(event.sequence, sequence as u32);
             assert_eq!(event.street, Street::Preflop);
             assert_eq!(event.actor, FOLDS[sequence]);
@@ -107,7 +115,10 @@ fn walk() {
             let Phase::Terminal { settlement } = &snapshot.phase else {
                 panic!("final SB fold must settle immediately");
             };
-            assert_eq!(settlement.winner, Seat::Bb);
+            assert_eq!(snapshot.active, [false, false, true, false, false, false]);
+            assert!(
+                matches!(snapshot.history.last(), Some(PublicEvent::Settlement { settlement: recorded, .. }) if recorded == settlement)
+            );
             assert_eq!(settlement.refunds.map(Chips::get), [0, 0, 50, 0, 0, 0]);
             assert_eq!(settlement.awards.map(Chips::get), [0, 0, 100, 0, 0, 0]);
             let utilities = state
@@ -136,6 +147,16 @@ fn walk() {
     let json = serde_json::to_string_pretty(&trace).expect("serialize trace");
     let restored: WalkTrace = serde_json::from_str(&json).expect("read trace back");
     assert_eq!(restored, trace);
+    let archived: WalkTrace = serde_json::from_str(include_str!("fixtures/walk-v1.json"))
+        .expect("decode original schema-one receipt");
+    assert_eq!(
+        trace, archived,
+        "legacy wire fields and digests must match historical evidence"
+    );
+    assert_eq!(
+        archived.replay(&rules).expect("replay archived walk"),
+        live_states
+    );
     let replayed = restored.replay(&rules).expect("replay from fresh state");
     assert_eq!(replayed, live_states);
 
@@ -231,7 +252,7 @@ fn replay_rejects_tampered_events_and_states() {
 
     let mut extra = valid.clone();
     let mut step = extra.steps[4].clone();
-    step.event = PublicEvent {
+    step.event = ActionEvent {
         sequence: 5,
         actor: Seat::Bb,
         ..step.event
