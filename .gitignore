@@ -1,6 +1,7 @@
 # Cargo build artifacts (including nested crates and workspaces)
 target/
 # Keep Cargo.lock for reproducible builds.
+/runs/
 
 # Rust compiler and formatting artifacts
 *.rs.bk
