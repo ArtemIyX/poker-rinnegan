@@ -1,0 +1,159 @@
+use serde::Serialize;
+
+use crate::limits::{BudgetLedger, HostLimits};
+
+/// The validated configuration, with identity independent of host and output paths.
+#[derive(Debug, Serialize)]
+pub struct RunSpec {
+    pub(crate) status: &'static str,
+    pub(crate) schema: u32,
+    pub(crate) run_id: String,
+    pub(crate) profile: String,
+    pub(crate) seed: u64,
+    pub(crate) input_digest: String,
+    pub(crate) experiment_fingerprint: String,
+    pub(crate) fingerprint_schema: u32,
+    pub(crate) rules_fingerprint: String,
+    pub(crate) game: GameSpec,
+    pub(crate) menu: String,
+    pub(crate) buckets: [u32; 3],
+    pub(crate) recall: String,
+    pub(crate) artifact: ArtifactIdentity,
+    pub(crate) training: TrainingSpec,
+    pub(crate) ledger: BudgetLedger,
+    pub(crate) schedule: Schedule,
+    pub(crate) host: HostLimits,
+    pub(crate) storage: StorageSpec,
+}
+
+impl RunSpec {
+    pub fn experiment_fingerprint(&self) -> &str {
+        &self.experiment_fingerprint
+    }
+    pub fn input_digest(&self) -> &str {
+        &self.input_digest
+    }
+    pub fn ledger(&self) -> &BudgetLedger {
+        &self.ledger
+    }
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        canonical_bytes(self)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GameSpec {
+    pub(crate) rules: String,
+    pub(crate) seats: [rinnegan_game::Seat; 6],
+    pub(crate) players: u32,
+    pub(crate) stack_chips: u64,
+    pub(crate) small_blind: u64,
+    pub(crate) big_blind: u64,
+    pub(crate) ante: u64,
+    pub(crate) rake: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ArtifactIdentity {
+    pub(crate) path: String,
+    pub(crate) status: &'static str,
+    pub(crate) digest: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrainingSpec {
+    pub(crate) algorithm: String,
+    pub(crate) variant: String,
+    pub(crate) regret: String,
+    pub(crate) policy: String,
+    pub(crate) pruning: bool,
+    pub(crate) workers: u32,
+    pub(crate) logical_chunk: u64,
+    pub(crate) epoch_passes: u64,
+    pub(crate) stop_after_passes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Schedule {
+    pub epochs: u64,
+    pub passes_per_seat: u64,
+    pub passes_by_seat: [u64; 6],
+    pub scheduled_checkpoints: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StorageSpec {
+    pub(crate) mode: String,
+    pub(crate) run_root: String,
+    pub(crate) keep_generations: u32,
+    pub(crate) checkpoint_every_epochs: u64,
+    pub(crate) min_free_bytes: u64,
+}
+
+/// Schema 1 uses fixed field order, little-endian numeric fields, and length-prefixed UTF-8.
+/// Paths, probe results and display/run IDs are intentionally excluded.
+pub(crate) fn fingerprint(spec: &RunSpec) -> String {
+    blake3::hash(&canonical_bytes(spec)).to_hex().to_string()
+}
+
+fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
+    let mut hash = Vec::new();
+    hash.extend_from_slice(b"rinnegan-experiment\0");
+    hash.extend_from_slice(&spec.fingerprint_schema.to_le_bytes());
+    fn string(hash: &mut Vec<u8>, value: &str) {
+        hash.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        hash.extend_from_slice(value.as_bytes());
+    }
+    string(&mut hash, &spec.rules_fingerprint);
+    string(&mut hash, &spec.profile);
+    hash.extend_from_slice(&spec.seed.to_le_bytes());
+    string(&mut hash, &spec.menu);
+    for bucket in spec.buckets {
+        hash.extend_from_slice(&bucket.to_le_bytes());
+    }
+    string(&mut hash, &spec.recall);
+    match &spec.artifact.digest {
+        Some(digest) => {
+            hash.extend_from_slice(&[1]);
+            string(&mut hash, digest);
+        }
+        None => {
+            hash.extend_from_slice(&[0]);
+        }
+    }
+    let training = &spec.training;
+    for value in [
+        &training.algorithm,
+        &training.variant,
+        &training.regret,
+        &training.policy,
+    ] {
+        string(&mut hash, value);
+    }
+    hash.extend_from_slice(&[u8::from(training.pruning)]);
+    for value in [
+        u64::from(training.workers),
+        training.logical_chunk,
+        training.epoch_passes,
+        training.stop_after_passes,
+    ] {
+        hash.extend_from_slice(&value.to_le_bytes());
+    }
+    let ledger = &spec.ledger;
+    for bytes in [ledger.internal_bytes, ledger.environment_bytes]
+        .into_iter()
+        .chain(ledger.reservations.as_array())
+    {
+        hash.extend_from_slice(&bytes.to_le_bytes());
+    }
+    hash.extend_from_slice(&ledger.max_load.to_bits().to_le_bytes());
+    hash.extend_from_slice(&ledger.shards.to_le_bytes());
+    string(&mut hash, &spec.storage.mode);
+    hash.extend_from_slice(&spec.storage.keep_generations.to_le_bytes());
+    hash.extend_from_slice(&spec.storage.checkpoint_every_epochs.to_le_bytes());
+    hash.extend_from_slice(&spec.storage.min_free_bytes.to_le_bytes());
+    hash
+}

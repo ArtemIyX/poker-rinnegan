@@ -1,0 +1,53 @@
+schema = 1
+run_id = "micro-frozen-seed17"
+seed = 17
+profile = "micro"
+
+[game]
+players = 6
+stack_chips = 10000
+small_blind = 50
+big_blind = 100
+ante = 0
+rake = 0
+rules = "sixmax-v1"
+
+[abstraction]
+menu = "M-small-v1"
+buckets = [4, 4, 4]
+recall = "current-street"
+# Paths are relative to the directory containing this profile.
+artifact = "../data/cards/micro/manifest.json"
+
+[training]
+algorithm = "external-sampling"
+variant = "R1"
+regret = "f64"
+policy = "current-v1"
+pruning = false
+workers = 1
+logical_chunk = 6
+epoch_passes = 6
+stop_after_passes = 12
+
+# Smaller integer MiB units keep the fixture usable on Windows/Linux CI.
+[memory]
+environment_mib = 128
+internal_mib = 64
+payload_mib = 8
+index_mib = 8
+history_mib = 8
+average_mib = 8
+cards_mib = 8
+workers_mib = 8
+merge_mib = 8
+other_mib = 8
+max_load = 0.80
+shards = 4
+
+[storage]
+mode = "resident"
+run_root = "../runs"
+keep_generations = 2
+checkpoint_every_epochs = 1
+min_free_gib = 1
