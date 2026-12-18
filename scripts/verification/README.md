@@ -15,4 +15,4 @@ Native verification captures toolchain details, the target-specific dependency t
 
 The two platform artifacts contain `dependency-tree.log` for direct comparison. The shared lockfile can contain dependencies gated to a particular operating system. Cargo selects the dependencies appropriate to each reported host triple. Differences such as Windows-only system bindings and Linux-only native platform dependencies are legitimate when their target conditions explain them. The identical lock digest documents that this selection did not modify the workspace dependency resolution.
 
-A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output and expected/actual exit status. Preserve failed receipts alongside successful attempts.
+A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.

@@ -1,5 +1,6 @@
 """Milestone 1 native build/test and CPU Docker receipts (Python 3.11+)."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,15 +35,20 @@ class Evidence:
     def run(self, name, args, cwd=ROOT, env=None, expected=0):
         args = [str(arg) for arg in args]
         print(f"{name}: {shlex.join(args)}", flush=True)
+        started_at = datetime.now(timezone.utc).isoformat()
+        started = time.monotonic()
         result = subprocess.run(
             args, cwd=cwd, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, check=False,
         )
+        elapsed_seconds = time.monotonic() - started
         output = result.stdout.decode("utf-8", errors="replace")
         (self.path / f"{name}.log").write_bytes(result.stdout)
         record = {
             "argv": args,
             "cwd": str(cwd),
+            "started_at_utc": started_at,
+            "elapsed_seconds": elapsed_seconds,
             "exit": result.returncode,
             "expected_exit": expected,
         }
