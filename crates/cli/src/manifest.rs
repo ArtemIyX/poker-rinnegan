@@ -1,3 +1,4 @@
+use rinnegan_cards::ChanceIdentity;
 use serde::Serialize;
 
 use crate::limits::{BudgetLedger, HostLimits};
@@ -13,6 +14,7 @@ pub struct RunSpec {
     pub(crate) input_digest: String,
     pub(crate) experiment_fingerprint: String,
     pub(crate) fingerprint_schema: u32,
+    pub(crate) chance: ChanceIdentity,
     pub(crate) rules_fingerprint: String,
     pub(crate) game: GameSpec,
     pub(crate) menu: String,
@@ -29,6 +31,9 @@ pub struct RunSpec {
 impl RunSpec {
     pub fn experiment_fingerprint(&self) -> &str {
         &self.experiment_fingerprint
+    }
+    pub fn chance_identity(&self) -> ChanceIdentity {
+        self.chance
     }
     pub fn input_digest(&self) -> &str {
         &self.input_digest
@@ -93,7 +98,8 @@ pub struct StorageSpec {
     pub(crate) min_free_bytes: u64,
 }
 
-/// Schema 1 uses fixed field order, little-endian numeric fields, and length-prefixed UTF-8.
+/// Schema 2 retains the schema-1 field order and appends the six chance identifiers.
+/// Numeric fields are little-endian and strings are length-prefixed UTF-8.
 /// Paths, probe results and display/run IDs are intentionally excluded.
 pub(crate) fn fingerprint(spec: &RunSpec) -> String {
     blake3::hash(&canonical_bytes(spec)).to_hex().to_string()
@@ -155,5 +161,16 @@ fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
     hash.extend_from_slice(&spec.storage.keep_generations.to_le_bytes());
     hash.extend_from_slice(&spec.storage.checkpoint_every_epochs.to_le_bytes());
     hash.extend_from_slice(&spec.storage.min_free_bytes.to_le_bytes());
+    let chance = spec.chance;
+    for value in [
+        chance.generator,
+        chance.seed_derivation,
+        chance.card_encoding,
+        chance.shuffle,
+        chance.bounded_sampler,
+        chance.deal_order,
+    ] {
+        string(&mut hash, value);
+    }
     hash
 }

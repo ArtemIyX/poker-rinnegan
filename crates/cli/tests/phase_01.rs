@@ -165,13 +165,55 @@ fn semantic_hash() {
         first.experiment_fingerprint(),
         blake3::hash(&first.canonical_bytes()).to_hex().as_str()
     );
+    assert_eq!(first.chance_identity(), rinnegan_cards::CHANCE_IDENTITY);
+    assert_eq!(
+        first.input_digest(),
+        blake3::hash(LOCAL12.as_bytes()).to_hex().as_str()
+    );
+
+    // Milestone 1 fixture bytes are retained verbatim; schema 2 changes the
+    // version field and appends the six independently encoded chance IDs.
+    const HISTORICAL_SCHEMA_1: &str = concat!(
+        "72696e6e6567616e2d6578706572696d656e740001000000400000000000000062306438303139373130376139613663",
+        "666334303136663233613934636661623530336639616432636365626466393733653032396462623264626462663131",
+        "07000000000000006c6f63616c313211000000000000000a000000000000004d2d736d616c6c2d76310c0000000c0000",
+        "000c0000000e0000000000000063757272656e742d73747265657400110000000000000065787465726e616c2d73616d",
+        "706c696e670200000000000000523103000000000000006636340a0000000000000063757272656e742d763100100000",
+        "000000000006000000000000006000000000000000c086010000000000000000000a000000000000000c000000000000",
+        "000400000000000080020000000000000001000000000000800000000000000080000000000000008000000000000000",
+        "800000000000000080000000009a9999999999e93f0001000008000000000000007265736964656e7402000000fa0000",
+        "0000000000000000800c000000",
+    );
+    let historical = (0..HISTORICAL_SCHEMA_1.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&HISTORICAL_SCHEMA_1[index..index + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        blake3::hash(&historical).to_hex().as_str(),
+        "6a7f0b78bfe91dbd21939209445754a29370effc8e208175762c4d77b196cccd"
+    );
+    let mut expected = historical;
+    let schema_offset = b"rinnegan-experiment\0".len();
+    expected[schema_offset..schema_offset + 4].copy_from_slice(&2_u32.to_le_bytes());
+    for id in [
+        "rand_chacha-0.9.0/chacha12-rand_core-0.9.3-u64-le",
+        "rinnegan-stream-v1/blake3-u64le-u64le-u32le-label",
+        "card-v1/rank-deuce-to-ace-suit-cdhs",
+        "fisher-yates-descending-v1",
+        "u64-rejection-low-threshold-v1",
+        "sixmax-sb-first-two-rounds-board-no-burn-v1",
+    ] {
+        expected.extend_from_slice(&(id.len() as u64).to_le_bytes());
+        expected.extend_from_slice(id.as_bytes());
+    }
+    assert_eq!(first.canonical_bytes(), expected);
     assert_eq!(
         first.experiment_fingerprint(),
-        "6a7f0b78bfe91dbd21939209445754a29370effc8e208175762c4d77b196cccd"
+        "08aa010c371e4789c6d95114df9a3e30b12bafe9cc076abbc0f2ef7ac9ef51e4"
     );
 
     println!(
-        "canonical_schema_1={}",
+        "canonical_schema_2={}",
         first
             .canonical_bytes()
             .iter()
@@ -180,6 +222,13 @@ fn semantic_hash() {
             .join("")
     );
     println!("local12_semantic_hash={}", first.experiment_fingerprint());
+    println!(
+        "historical_local12_semantic_hash=6a7f0b78bfe91dbd21939209445754a29370effc8e208175762c4d77b196cccd"
+    );
+    println!(
+        "chance_identity={}",
+        serde_json::to_string(&first.chance_identity()).unwrap()
+    );
     println!("local12_source_hash={}", first.input_digest());
     println!("reordered_source_hash={}", reordered.input_digest());
     fs::write(&path, LOCAL12.replace("M-small-v1", "M-large-v1")).unwrap();

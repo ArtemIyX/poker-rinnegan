@@ -365,7 +365,8 @@ impl ValidatedConfig {
                 seed: raw.seed,
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
-                fingerprint_schema: 1,
+                fingerprint_schema: 2,
+                chance: rinnegan_cards::CHANCE_IDENTITY,
                 rules_fingerprint: self.rules.fingerprint().to_string(),
                 game: GameSpec {
                     rules: raw.game.rules,
