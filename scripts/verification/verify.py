@@ -1,4 +1,4 @@
-"""Milestone 1 native build/test and CPU Docker receipts (Python 3.11+)."""
+"""Milestone 2 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -104,10 +104,37 @@ def copy_workspace(destination):
         )
 
 
-def check_listing(output, required):
+def check_listing(output, required, exact=False):
     names = set(re.findall(r"^([^\r\n]+): test\s*$", output, re.MULTILINE))
     if not names or not required.issubset(names):
         raise RuntimeError(f"acceptance tests missing: {sorted(required - names)}")
+    if exact and names != required:
+        raise RuntimeError(f"unexpected acceptance tests: {sorted(names - required)}")
+
+
+def json_marker(output, label):
+    # Rust's test harness may prefix uncaptured output with a test name.
+    matches = list(re.finditer(re.escape(label + "="), output))
+    if len(matches) != 1:
+        raise RuntimeError(f"expected exactly one {label} evidence marker")
+    value, _ = json.JSONDecoder().raw_decode(output[matches[0].end():])
+    return value
+
+
+def manifest_identity(output):
+    manifest = json.loads(output)
+    if manifest["status"] != "ok" or manifest["fingerprint_schema"] != 2:
+        raise RuntimeError("expected admitted fingerprint schema 2 manifest")
+    chance = manifest["chance"]
+    required = {
+        "generator", "seed_derivation", "card_encoding", "shuffle",
+        "bounded_sampler", "deal_order",
+    }
+    if set(chance) != required or not all(isinstance(value, str) and value for value in chance.values()):
+        raise RuntimeError("invalid chance identity in manifest")
+    return {key: manifest[key] for key in (
+        "fingerprint_schema", "chance", "experiment_fingerprint", "rules_fingerprint", "input_digest",
+    )}
 
 
 def native(evidence):
@@ -143,12 +170,30 @@ def native(evidence):
             ("phase_00", "rinnegan-cli", {"build_receipt", "bad_command", "clean_build"}),
             ("phase_01", "rinnegan-cli", {"budget_sum", "bad_budget", "semantic_hash"}),
             ("walk", "rinnegan-game", {"walk"}),
+            ("phase_02", "rinnegan-cards", {"card_domain", "ordered_deal", "stream_isolation"}),
+            ("phase_03", "rinnegan-cards", {"wheel", "double_trips", "category_counts"}),
+            ("card_observation", "rinnegan-game", {
+                "reveal_prefix_is_owned_and_contains_only_visible_cards",
+                "hidden_cards_cannot_change_visible_observation",
+                "preflop_adapter_checks_actor_and_rejects_terminal",
+            }),
+            ("seeded_showdown", "rinnegan-game", {"seeded_showdown"}),
         )
+        results = {}
         for name, package, required in phases:
             args = ("cargo", "test", "--locked", "-p", package, "--test", name)
             listing = evidence.run(f"{name}-list", (*args, "--", "--list"), cwd=source, env=env)
-            check_listing(listing, required)
-            evidence.run(name, (*args, "--", "--nocapture"), cwd=source, env=env)
+            check_listing(listing, required, exact=name in {"phase_02", "phase_03"})
+            results[name] = evidence.run(name, (*args, "--", "--nocapture"), cwd=source, env=env)
+        evidence.write_json("chance-vectors.json", {
+            "ordered_deal": json_marker(results["phase_02"], "PHASE02_ORDERED"),
+            "stream_vectors": json_marker(results["phase_02"], "PHASE02_STREAMS"),
+            "category_census": json_marker(results["phase_03"], "PHASE03_CENSUS"),
+            "visibility": json_marker(results["card_observation"], "PHASE02_VISIBILITY"),
+            "seeded_showdown": json_marker(results["seeded_showdown"], "SEEDED_SHOWDOWN"),
+            "resolved_local12": json_marker(results["phase_01"], "resolved_local12"),
+            "resolved_micro": json_marker(results["phase_01"], "resolved_micro"),
+        })
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
         evidence.run("dependency-tree", (
             "cargo", "tree", "--locked", "-p", "rinnegan-cli",
@@ -187,9 +232,10 @@ def native(evidence):
         if builds[0]["version"] != builds[1]["version"]:
             raise RuntimeError("release builds reported different identities")
         evidence.write_json("clean-build.json", {"target": target, "builds": builds})
-        evidence.run("micro-manifest", (
+        manifest = evidence.run("micro-manifest", (
             executable, "doctor", "--config", source / "configs" / "micro.toml"
         ), cwd=source)
+        evidence.write_json("manifest-identity.json", manifest_identity(manifest))
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
         original = test_source.read_bytes()
@@ -215,7 +261,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-01"
+    image = "rinnegan:milestone-02"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -251,18 +297,69 @@ def docker(evidence):
     ))
     if (mounted / "version-readonly.json").read_bytes() != (mounted / "version-output.json").read_bytes():
         raise RuntimeError("Docker CLI version changed across working directories")
-    json.loads((mounted / "micro-manifest.json").read_text(encoding="utf-8"))
+    evidence.write_json("manifest-identity.json", manifest_identity(
+        (mounted / "micro-manifest.json").read_text(encoding="utf-8")
+    ))
     if source_digest(ROOT) != original_source:
         raise RuntimeError("workspace changed during Docker verification")
 
 
+def compare(evidence, windows, linux, container):
+    def read(directory, filename):
+        return json.loads((directory / filename).read_text(encoding="utf-8"))
+
+    receipts = (windows, linux, container)
+    for directory, mode in zip(receipts, ("native", "native", "docker")):
+        if read(directory, "completed.json") != {"mode": mode, "passed": True}:
+            raise RuntimeError(f"incomplete {mode} verification: {directory}")
+
+    sources = [read(directory, "source.json") for directory in receipts]
+    for key in ("workspace_sha256", "lockfile_sha256", "verification_script_sha256"):
+        if any(source[key] != sources[0][key] for source in sources):
+            raise RuntimeError(f"platform receipt mismatch in {key}")
+
+    expected_targets = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
+    for directory, expected in zip((windows, linux), expected_targets):
+        if read(directory, "clean-build.json")["target"] != expected:
+            raise RuntimeError(f"expected target {expected} in {directory}")
+
+    native_vectors = read(windows, "chance-vectors.json")
+    linux_vectors = read(linux, "chance-vectors.json")
+    for key, value in native_vectors.items():
+        if key not in linux_vectors or value != linux_vectors[key]:
+            raise RuntimeError(f"cross-platform chance evidence mismatch: {key}")
+    if native_vectors.keys() != linux_vectors.keys():
+        raise RuntimeError("cross-platform chance evidence keys mismatch")
+
+    identity = read(windows, "manifest-identity.json")
+    for directory in (linux, container):
+        if read(directory, "manifest-identity.json") != identity:
+            raise RuntimeError(f"micro manifest identity mismatch: {directory}")
+
+    evidence.write_json("platform-parity.json", {
+        "sources": sources,
+        "manifest_identity": identity,
+        "chance_vectors": native_vectors,
+        "native_targets": list(expected_targets),
+        "passed": True,
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("native", "docker"))
+    parser.add_argument("mode", choices=("native", "docker", "compare"))
     parser.add_argument("--out", type=Path, required=True, help="new directory for receipts")
+    parser.add_argument("--windows", type=Path, help="completed Windows native receipt")
+    parser.add_argument("--linux", type=Path, help="completed Linux native receipt")
+    parser.add_argument("--docker", type=Path, help="completed Docker receipt")
     args = parser.parse_args()
+    if args.mode == "compare" and not all((args.windows, args.linux, args.docker)):
+        parser.error("compare requires --windows, --linux and --docker")
     evidence = Evidence(args.out.resolve())
-    (native if args.mode == "native" else docker)(evidence)
+    if args.mode == "compare":
+        compare(evidence, args.windows, args.linux, args.docker)
+    else:
+        (native if args.mode == "native" else docker)(evidence)
     evidence.write_json("completed.json", {"mode": args.mode, "passed": True})
 
 
