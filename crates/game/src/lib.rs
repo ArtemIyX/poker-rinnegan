@@ -1,9 +1,11 @@
 //! Pure game rules and state transitions for Rinnegan.
 
+mod observe;
 mod replay;
 mod rules;
 mod settle;
 
+pub use observe::{Observation, ObservationError, VisibleCards, observe_actor, observe_cards};
 pub use replay::{ReplayError, TraceHeader, TraceStep, WalkTrace, state_digest};
 mod state;
 
