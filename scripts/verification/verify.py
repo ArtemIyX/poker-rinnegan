@@ -1,4 +1,4 @@
-"""Milestone 2 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 3 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -169,21 +169,36 @@ def native(evidence):
         phases = (
             ("phase_00", "rinnegan-cli", {"build_receipt", "bad_command", "clean_build"}),
             ("phase_01", "rinnegan-cli", {"budget_sum", "bad_budget", "semantic_hash"}),
-            ("walk", "rinnegan-game", {"walk"}),
+            ("walk", "rinnegan-game", {
+                "walk", "replay_rejects_tampered_events_and_states",
+                "rules_require_exact_sixmax_contract",
+            }),
             ("phase_02", "rinnegan-cards", {"card_domain", "ordered_deal", "stream_isolation"}),
             ("phase_03", "rinnegan-cards", {"wheel", "double_trips", "category_counts"}),
             ("card_observation", "rinnegan-game", {
                 "reveal_prefix_is_owned_and_contains_only_visible_cards",
                 "hidden_cards_cannot_change_visible_observation",
                 "preflop_adapter_checks_actor_and_rejects_terminal",
+                "bound_postflop_observation_excludes_hidden_cards",
+                "unbound_postflop_fixture_cannot_authorize_cards",
             }),
             ("seeded_showdown", "rinnegan-game", {"seeded_showdown"}),
+            ("phase_04", "rinnegan-game", {"limp_option", "cumulative_reopen", "invalid_raise"}),
+            ("phase_05", "rinnegan-game", {"walk", "side_pot", "odd_chip"}),
+            ("replay_v2", "rinnegan-game", {
+                "complete_trace_rejects_corruption",
+                "terminal_fold_requires_explicit_atomic_award",
+            }),
+            ("complete_hand", "rinnegan-game", {
+                "seeded_complete_hand", "all_in_runout",
+                "seeded_legal_traces", "immutable_branch_replay",
+            }),
         )
         results = {}
         for name, package, required in phases:
             args = ("cargo", "test", "--locked", "-p", package, "--test", name)
             listing = evidence.run(f"{name}-list", (*args, "--", "--list"), cwd=source, env=env)
-            check_listing(listing, required, exact=name in {"phase_02", "phase_03"})
+            check_listing(listing, required, exact=name in {"phase_02", "phase_03", "phase_04", "phase_05"})
             results[name] = evidence.run(name, (*args, "--", "--nocapture"), cwd=source, env=env)
         evidence.write_json("chance-vectors.json", {
             "ordered_deal": json_marker(results["phase_02"], "PHASE02_ORDERED"),
@@ -193,6 +208,25 @@ def native(evidence):
             "seeded_showdown": json_marker(results["seeded_showdown"], "SEEDED_SHOWDOWN"),
             "resolved_local12": json_marker(results["phase_01"], "resolved_local12"),
             "resolved_micro": json_marker(results["phase_01"], "resolved_micro"),
+        })
+        walk = results["walk"]
+        if walk.count("WALK_TRACE_BEGIN") != 1 or walk.count("WALK_TRACE_END") != 1:
+            raise RuntimeError("expected exactly one historical walk trace")
+        walk_trace = json.loads(walk.split("WALK_TRACE_BEGIN", 1)[1].split("WALK_TRACE_END", 1)[0].strip())
+        evidence.write_json("game-vectors.json", {
+            "legacy_walk": walk_trace,
+            "limp_option": json_marker(results["phase_04"], "PHASE04_LIMP"),
+            "cumulative_reopen": json_marker(results["phase_04"], "PHASE04_REOPEN"),
+            "invalid_raise": json_marker(results["phase_04"], "PHASE04_RAISE"),
+            "walk_settlement": json_marker(results["phase_05"], "PHASE05_WALK"),
+            "side_pot": json_marker(results["phase_05"], "PHASE05_SIDE_POT"),
+            "odd_chip": json_marker(results["phase_05"], "PHASE05_ODD_CHIP"),
+            "bound_visibility": json_marker(results["card_observation"], "PHASE04_BOUND_VISIBILITY"),
+            "complete_hand_trace": json_marker(results["complete_hand"], "COMPLETE_HAND_TRACE"),
+            "complete_hand_observations": json_marker(results["complete_hand"], "COMPLETE_HAND_OBSERVATIONS"),
+            "all_in_runout": json_marker(results["complete_hand"], "ALL_IN_RUNOUT"),
+            "seeded_legal_traces": json_marker(results["complete_hand"], "SEEDED_LEGAL_TRACES"),
+            "immutable_branch_replay": json_marker(results["complete_hand"], "IMMUTABLE_BRANCH_REPLAY"),
         })
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
         evidence.run("dependency-tree", (
@@ -261,7 +295,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-02"
+    image = "rinnegan:milestone-03"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -331,6 +365,14 @@ def compare(evidence, windows, linux, container):
     if native_vectors.keys() != linux_vectors.keys():
         raise RuntimeError("cross-platform chance evidence keys mismatch")
 
+    game_vectors = read(windows, "game-vectors.json")
+    linux_game_vectors = read(linux, "game-vectors.json")
+    for key, value in game_vectors.items():
+        if key not in linux_game_vectors or value != linux_game_vectors[key]:
+            raise RuntimeError(f"cross-platform game evidence mismatch: {key}")
+    if game_vectors.keys() != linux_game_vectors.keys():
+        raise RuntimeError("cross-platform game evidence keys mismatch")
+
     identity = read(windows, "manifest-identity.json")
     for directory in (linux, container):
         if read(directory, "manifest-identity.json") != identity:
@@ -340,6 +382,7 @@ def compare(evidence, windows, linux, container):
         "sources": sources,
         "manifest_identity": identity,
         "chance_vectors": native_vectors,
+        "game_vectors": game_vectors,
         "native_targets": list(expected_targets),
         "passed": True,
     })
