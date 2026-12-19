@@ -36,3 +36,48 @@ The row order is preflop stages 0, 1, 2, 3+, then all postflop streets stages 0,
 | M-wide-v1 | `b7a1be8f1fa066d93559e8145bffc62b55961540e502471e7110c114e6e25320` |
 
 Resolve an ordinal only after its expected menu identity matches the generated menu. Mismatch errors include the expected and actual digest and reconstructed actions. Ordered public history is replayed to reconstruct the specific decision. Menu names remain selected by the current `micro` and `local12` profiles. CLI fingerprint schema 3 intentionally changes the experiment fingerprint to bind the menu definition as well as its name. It appends the length-prefixed lowercase 64-character menu digest to the schema-2 canonical fields and changes the fingerprint schema from 2 to 3. Existing exact replay schemas and chip totals retain their own identity.
+
+## Card identity v1
+
+The preflop matrix uses ranks from deuce (0) through ace (12).
+For unequal ranks, suited hands occupy the lower triangle (high row, low
+column), and offsuit hands occupy the upper triangle (low row, high
+column). Pairs occupy the diagonal. The class ID is `13 * row + column`.
+It is independent of hole card order. Examples: 22 = 0, AKs = 167,
+AKo = 155, AA = 168. The class population is 13 pairs of six
+combinations, 78 suited classes of four and 78 offsuit classes of twelve.
+
+`CardInput` owns the acting player's two cards and board prefix; its
+constructor requires the legal length 0, 3, 4 or 5 for the specified street
+and unique physical cards across the pair and board. The game observation
+boundary validates the actor and bound deal before this copy. The card
+encoder receives only the validated visible cards. Players, deal identity,
+stacks, actions, previous bucket IDs and unrevealed cards stay outside it.
+
+The encoding uses a version byte of 1 followed by groups in this order:
+hole, flop, turn, river. Each group has a one-byte count followed by that
+many card IDs. Absent groups have a zero count. IDs are `4 * rank + suit`
+with suit indices 0 through 3. Apply each of the 24 suit permutations
+globally and sort hole and flop independently by renamed ID. Keep the
+singleton turn and river in reveal order. The lexicographically least
+candidate is the canonical byte sequence. Key lengths are 7, 10, 11 and
+12 bytes for preflop, flop, turn and river.
+
+Literal vectors for the visible fixture hole [47, 49], board prefix of
+[0, 1, 6, 18, 35]:
+
+| Street | Canonical bytes (decimal) |
+| --- | --- |
+| Preflop | `[1,2,44,49,0,0,0]` |
+| Flop | `[1,2,44,49,3,1,2,7,0,0]` |
+| Turn | `[1,2,44,49,3,1,2,7,1,19,0]` |
+| River | `[1,2,44,49,3,1,2,7,1,19,1,32]` |
+
+Card encoding has its own version, independent of menu identity and future
+bucket artifact identity. Changes to group order, lengths, card ID mapping,
+suit semantics or class matrix semantics require a new version. Future
+card-feature or bucket caches must pair the canonical observation with
+their model/artifact identity. A card key alone cannot identify a decision;
+actor and exact public betting history belong to the separate decision
+context.
+
