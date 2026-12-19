@@ -376,6 +376,7 @@ dependencies = [
  "rinnegan-abstraction",
  "rinnegan-cards",
  "rinnegan-game",
+ "rinnegan-trainer",
  "serde",
  "serde_json",
  "tempfile",
@@ -392,6 +393,22 @@ dependencies = [
  "rinnegan-cards",
  "serde",
  "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "rinnegan-trainer"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rinnegan-abstraction",
+ "rinnegan-cards",
+ "rinnegan-cfr",
+ "rinnegan-game",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "toml",
 ]

@@ -1,0 +1,19 @@
+[package]
+name = "rinnegan-trainer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rinnegan-abstraction = { path = "../abstraction" }
+rinnegan-cards = { path = "../cards" }
+rinnegan-cfr = { path = "../cfr" }
+rinnegan-game = { path = "../game" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
