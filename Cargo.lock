@@ -343,6 +343,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinnegan-cfr"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rinnegan-cards",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rinnegan-cli"
 version = "0.1.0"
 dependencies = [
