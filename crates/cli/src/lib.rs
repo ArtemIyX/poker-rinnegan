@@ -5,6 +5,7 @@ pub mod config;
 pub mod counts;
 pub mod limits;
 pub mod manifest;
+pub mod resident;
 pub mod restricted;
 pub mod size;
 pub mod training;

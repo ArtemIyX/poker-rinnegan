@@ -47,7 +47,7 @@ impl LifecycleError {
         match self {
             Self::Config(error) => error.exit_code(),
             Self::Io(_) => 4,
-            Self::Trainer(TrainError::Limit(_)) => 3,
+            Self::Trainer(TrainError::Limit(_) | TrainError::ResourceCapacity { .. }) => 3,
             Self::Trainer(TrainError::Io(_)) => 4,
             Self::Trainer(_) | Self::Receipt(_) => 5,
             Self::Checkpoint(_) | Self::Policy(_) => 2,
@@ -58,7 +58,9 @@ impl LifecycleError {
         match self {
             Self::Config(error) => error.code(),
             Self::Io(_) | Self::Trainer(TrainError::Io(_)) => "IO",
-            Self::Trainer(TrainError::Limit(_)) => "RESOURCE_LIMIT",
+            Self::Trainer(TrainError::Limit(_) | TrainError::ResourceCapacity { .. }) => {
+                "RESOURCE_LIMIT"
+            }
             Self::Trainer(_) => "TRAIN",
             Self::Receipt(_) => "INVARIANT",
             Self::Checkpoint(_) => "CHECKPOINT",

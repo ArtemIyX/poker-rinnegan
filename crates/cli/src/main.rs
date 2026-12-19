@@ -37,6 +37,32 @@ enum Command {
         #[arg(long)]
         until_pass: Option<u64>,
     },
+    /// Exercise the bounded resident micro R0 store without publishing a checkpoint.
+    Resident {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// End at this committed pass boundary (default: configured stop).
+        #[arg(long)]
+        until_pass: Option<u64>,
+        /// Read only a verified legacy micro checkpoint as initial state.
+        #[arg(long, value_name = "PATH")]
+        import_checkpoint: Option<PathBuf>,
+        /// Omit endpoint reference expansion and policy export from the memory experiment.
+        #[arg(long)]
+        measure_only: bool,
+        /// Override the resident payload slot capacity.
+        #[arg(long)]
+        payload_slots: Option<usize>,
+        /// Override the fixed slot capacity of each configured shard.
+        #[arg(long)]
+        slots_per_shard: Option<usize>,
+        /// Override the prefix node capacity.
+        #[arg(long)]
+        prefix_nodes: Option<usize>,
+        /// Override the fixed prefix lookup table slots.
+        #[arg(long)]
+        prefix_slots: Option<usize>,
+    },
     /// Verify or extend a previously committed run.
     Resume {
         #[arg(long, value_name = "PATH")]
@@ -154,6 +180,34 @@ fn main() -> ExitCode {
         }
         Command::Train { config, until_pass } => {
             write_lifecycle(rinnegan_cli::training::train(&config, until_pass))
+        }
+        Command::Resident {
+            config,
+            until_pass,
+            import_checkpoint,
+            measure_only,
+            payload_slots,
+            slots_per_shard,
+            prefix_nodes,
+            prefix_slots,
+        } => {
+            use rinnegan_cli::resident::{ResidentOptions, execute};
+            let options = ResidentOptions {
+                until_pass,
+                import_checkpoint,
+                measure_only,
+                payload_slots,
+                slots_per_shard,
+                prefix_nodes,
+                prefix_slots,
+            };
+            match execute(&config, &options) {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("{}: {}", error.code(), error.receipt());
+                    ExitCode::from(error.exit_code())
+                }
+            }
         }
         Command::Resume {
             run,
