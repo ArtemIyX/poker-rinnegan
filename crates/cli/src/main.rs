@@ -29,6 +29,43 @@ enum Command {
         #[command(subcommand)]
         command: CardsCommand,
     },
+    /// Train the bounded serial micro R0 reference.
+    Train {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Pause at a committed pass boundary without changing the schedule.
+        #[arg(long)]
+        until_pass: Option<u64>,
+    },
+    /// Verify or extend a previously committed run.
+    Resume {
+        #[arg(long, value_name = "PATH")]
+        run: PathBuf,
+        #[arg(long)]
+        additional_epochs: u64,
+    },
+    /// Export the current policy from a committed checkpoint.
+    Export {
+        #[arg(long, value_name = "PATH")]
+        run: PathBuf,
+        #[arg(long, default_value = "current-v1")]
+        policy: String,
+        #[arg(long, default_value = "f32")]
+        encoding: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Play a hand using only the verified model and exported policy.
+    Play {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        policy: PathBuf,
+        #[arg(long, default_value_t = 29)]
+        seed: u64,
+        #[arg(long, default_value_t = 0)]
+        deal_index: u64,
+    },
     /// Measure exact public betting trees for both production menus.
     Size {
         #[arg(long, value_name = "PATH")]
@@ -115,6 +152,32 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Train { config, until_pass } => {
+            write_lifecycle(rinnegan_cli::training::train(&config, until_pass))
+        }
+        Command::Resume {
+            run,
+            additional_epochs,
+        } => write_lifecycle(rinnegan_cli::training::resume(&run, additional_epochs)),
+        Command::Export {
+            run,
+            policy,
+            encoding,
+            output,
+        } => write_lifecycle(rinnegan_cli::training::export(
+            &run,
+            &policy,
+            &encoding,
+            output.as_deref(),
+        )),
+        Command::Play {
+            config,
+            policy,
+            seed,
+            deal_index,
+        } => write_lifecycle(rinnegan_cli::training::play(
+            &config, &policy, seed, deal_index,
+        )),
         Command::Size {
             config,
             max_nodes,
@@ -134,6 +197,18 @@ fn main() -> ExitCode {
                     ExitCode::from(error.exit_code())
                 }
             }
+        }
+    }
+}
+
+fn write_lifecycle(
+    result: Result<serde_json::Value, rinnegan_cli::training::LifecycleError>,
+) -> ExitCode {
+    match result {
+        Ok(report) => write_report(&report),
+        Err(error) => {
+            eprintln!("{}: {error}", error.code());
+            ExitCode::from(error.exit_code())
         }
     }
 }

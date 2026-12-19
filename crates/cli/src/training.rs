@@ -1,0 +1,403 @@
+//! Micro R0 command lifecycle. The trainer owns committed state and codecs.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use rinnegan_abstraction::cache::AssignmentCache;
+use rinnegan_trainer::{
+    SerialRun, TrainError,
+    digest::logical_digest,
+    micro_io::{load_checkpoint, load_checkpoint_with_receipt, save_checkpoint},
+    policy::{export_policy, load_policy},
+    simulate::play as simulate_play,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::config::{ConfigError, TrainingConfig, read_bounded, training_config};
+
+const SNAPSHOT: &str = "config/micro-r0.toml";
+const RULES: &str = "config/rules/sixmax-v1.toml";
+const CARD_MANIFEST: &str = "cards/manifest.json";
+const CHECKPOINTS: &str = "checkpoints";
+const COMPONENT_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum LifecycleError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Trainer(#[from] TrainError),
+    #[error("checkpoint operation failed: {0}")]
+    Checkpoint(String),
+    #[error("policy operation failed: {0}")]
+    Policy(String),
+    #[error("receipt serialization failed: {0}")]
+    Receipt(#[from] serde_json::Error),
+}
+
+impl LifecycleError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(error) => error.exit_code(),
+            Self::Io(_) => 4,
+            Self::Trainer(TrainError::Limit(_)) => 3,
+            Self::Trainer(TrainError::Io(_)) => 4,
+            Self::Trainer(_) | Self::Receipt(_) => 5,
+            Self::Checkpoint(_) | Self::Policy(_) => 2,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Config(error) => error.code(),
+            Self::Io(_) | Self::Trainer(TrainError::Io(_)) => "IO",
+            Self::Trainer(TrainError::Limit(_)) => "RESOURCE_LIMIT",
+            Self::Trainer(_) => "TRAIN",
+            Self::Receipt(_) => "INVARIANT",
+            Self::Checkpoint(_) => "CHECKPOINT",
+            Self::Policy(_) => "POLICY",
+        }
+    }
+}
+
+fn checkpoint(error: impl std::fmt::Display) -> LifecycleError {
+    LifecycleError::Checkpoint(error.to_string())
+}
+
+fn policy(error: impl std::fmt::Display) -> LifecycleError {
+    LifecycleError::Policy(error.to_string())
+}
+
+/// One writer per run. Read-only verification never creates this file.
+struct WriterLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl WriterLock {
+    fn acquire(run: &Path) -> Result<Self, LifecycleError> {
+        let path = run.join("writer.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Write one immutable trace or diagnostic. An interrupted writer may leave
+/// already-published evidence for a pass that was not checkpointed. Retry only
+/// accepts identical bytes from deterministic recomputation.
+fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if read_bounded(path, bytes.len())? == bytes {
+                Ok(())
+            } else {
+                Err(ConfigError::invalid(format!(
+                    "existing immutable receipt differs: {}",
+                    path.display()
+                ))
+                .into())
+            }
+        }
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), LifecycleError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Compare retry output without allocating another serialized trace.
+            let mut first = File::open(path)?;
+            let mut second = error.file.reopen()?;
+            let mut remaining = second.metadata()?.len();
+            if first.metadata()?.len() != remaining {
+                return Err(ConfigError::invalid(format!(
+                    "existing immutable receipt differs: {}",
+                    path.display()
+                ))
+                .into());
+            }
+            let mut left = [0u8; 8192];
+            let mut right = [0u8; 8192];
+            while remaining != 0 {
+                let read = usize::try_from(remaining.min(left.len() as u64))
+                    .expect("chunk limited by array capacity");
+                first.read_exact(&mut left[..read])?;
+                second.read_exact(&mut right[..read])?;
+                if left[..read] != right[..read] {
+                    return Err(ConfigError::invalid(format!(
+                        "existing immutable receipt differs: {}",
+                        path.display()
+                    ))
+                    .into());
+                }
+                remaining -= read as u64;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+/// A portable snapshot keeps the exact config inputs and required model files
+/// independent of the original fixture paths. Revalidate the copied artifact
+/// and rules before installing any trainer state.
+fn snapshot(run: &Path, config: &TrainingConfig) -> Result<TrainingConfig, LifecycleError> {
+    write_new_exact(&run.join(SNAPSHOT), config.snapshot_toml.as_bytes())?;
+    write_new_exact(
+        &run.join(RULES),
+        &read_bounded(&config.rules_path, 256 * 1024)?,
+    )?;
+
+    let parent = config
+        .manifest_path
+        .parent()
+        .ok_or_else(|| ConfigError::invalid("missing artifact parent"))?;
+    let manifest = read_bounded(&config.manifest_path, 256 * 1024)?;
+    if *blake3::hash(&manifest).as_bytes() != config.identity.artifact {
+        return Err(ConfigError::invalid("card manifest changed after validation").into());
+    }
+    let output = run.join(CARD_MANIFEST);
+    let cards_dir = output.parent().expect("fixed fixture path has a parent");
+    for street in &config.model.manifest().streets {
+        let component = Path::new(&street.component);
+        let bytes = read_bounded(&parent.join(component), COMPONENT_LIMIT)?;
+        if blake3::hash(&bytes).to_hex().as_str() != street.component_hash {
+            return Err(ConfigError::invalid("card component changed after validation").into());
+        }
+        write_new_exact(&cards_dir.join(component), &bytes)?;
+    }
+    write_new_exact(&output, &manifest)?;
+    let copy = training_config(&run.join(SNAPSHOT))?;
+    if copy.identity != config.identity || copy.limits != config.limits {
+        return Err(ConfigError::invalid("snapshotted experiment identity differs").into());
+    }
+    Ok(copy)
+}
+
+fn state_report(run: &SerialRun) -> Result<Value, LifecycleError> {
+    Ok(json!({
+        "next_pass": run.next_pass,
+        "seat_passes": run.seat_passes,
+        "logical_digest": logical_digest(run).map_err(checkpoint)?,
+        "counters": run.counters,
+        "rows": run.rows.len(),
+        "next_deal": run.next_deal().canonical_bytes(),
+    }))
+}
+
+fn finish_report(
+    run: &SerialRun,
+    directory: &Path,
+    config: &TrainingConfig,
+    started: Instant,
+    passes_this_invocation: u64,
+    checkpoint_receipt: Value,
+) -> Result<Value, LifecycleError> {
+    let mut report = state_report(run)?;
+    report["status"] = json!("ok");
+    report["run"] = json!(directory);
+    report["experiment_fingerprint"] = json!(config.spec.experiment_fingerprint);
+    report["card_artifact_identity"] = json!(
+        blake3::Hash::from(config.identity.artifact)
+            .to_hex()
+            .to_string()
+    );
+    report["resolved"] = json!({
+        "identity": config.identity,
+        "fingerprint_schema": config.spec.fingerprint_schema,
+        "rules": config.spec.rules_fingerprint,
+        "menu": config.spec.menu,
+        "menu_digest": config.spec.menu_digest,
+        "chance": config.spec.chance,
+        "algorithm": config.spec.training.algorithm,
+        "variant": config.spec.training.variant,
+        "estimator": "serial-micro-r0-v1",
+        "limits": config.limits,
+        "ledger": config.spec.ledger,
+        "schedule": config.spec.schedule,
+    });
+    report["qualification"] = json!(config.spec.host);
+    report["checkpoint"] = checkpoint_receipt;
+    report["passes_this_invocation"] = json!(passes_this_invocation);
+    report["timings"] = json!({"elapsed_nanos": started.elapsed().as_nanos().to_string()});
+    Ok(report)
+}
+
+fn execute(
+    mut run: SerialRun,
+    directory: &Path,
+    config: &TrainingConfig,
+    target: u64,
+    started: Instant,
+) -> Result<Value, LifecycleError> {
+    let previous = run.next_pass;
+    let mut saved = None;
+    while run.next_pass < target {
+        let pass = run.next_pass;
+        // A fresh cache per pass is bounded and keeps physical cache statistics
+        // reproducible at restart boundaries. Within each pass it is reused over branches.
+        let mut cache = AssignmentCache::new(run.limits.cache_bytes).map_err(TrainError::from)?;
+        let report = run.run_pass(&config.rules, &config.model, &mut cache, pass < 6)?;
+        if pass < 6 {
+            write_json(
+                &directory.join(format!("traces/pass-{pass:06}.json")),
+                &report,
+            )?;
+        }
+        let mut record = state_report(&run)?;
+        record["report"] = json!({
+            "pass": report.pass,
+            "target": report.target,
+            "utility": report.utility,
+            "counters": report.counters,
+            "map": report.map,
+            "peak_scratch_bytes": report.peak_scratch_bytes,
+            "trace_digest": report.trace_digest,
+        });
+        write_json(
+            &directory.join(format!("diagnostics/pass-{pass:06}.json")),
+            &record,
+        )?;
+        if run.next_pass == target
+            || run
+                .next_pass
+                .is_multiple_of(config.spec.storage.checkpoint_every_epochs)
+        {
+            saved = Some(serde_json::to_value(
+                save_checkpoint(&directory.join(CHECKPOINTS), &run).map_err(checkpoint)?,
+            )?);
+        }
+    }
+    let receipt = saved.ok_or_else(|| checkpoint("missing committed checkpoint"))?;
+    finish_report(&run, directory, config, started, target - previous, receipt)
+}
+
+pub fn train(config_path: &Path, until_pass: Option<u64>) -> Result<Value, LifecycleError> {
+    let started = Instant::now();
+    let config = training_config(config_path)?;
+    let stop = config.identity.stop_after_passes;
+    let target = until_pass.unwrap_or(stop);
+    if target == 0 || target > stop {
+        return Err(
+            ConfigError::invalid("until-pass must be within the validated schedule").into(),
+        );
+    }
+    let run = SerialRun::new(config.identity, config.limits)?;
+    let directory = config.run_root.join(&config.spec.run_id);
+    fs::create_dir_all(&config.run_root)?;
+    // New runs require an unused directory; never replace existing learning state.
+    fs::create_dir(&directory)?;
+    let _writer = WriterLock::acquire(&directory)?;
+    let copy = snapshot(&directory, &config)?;
+    execute(run, &directory, &copy, target, started)
+}
+
+fn read_checkpoint(directory: &Path, config: &TrainingConfig) -> Result<SerialRun, LifecycleError> {
+    load_checkpoint(
+        &directory.join(CHECKPOINTS),
+        &config.identity,
+        &config.limits,
+    )
+    .map_err(checkpoint)
+}
+
+pub fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, LifecycleError> {
+    let started = Instant::now();
+    let config = training_config(&directory.join(SNAPSHOT))?;
+    // A verification-only resume is entirely read-only.
+    if additional_epochs == 0 {
+        let (run, receipt) = load_checkpoint_with_receipt(
+            &directory.join(CHECKPOINTS),
+            &config.identity,
+            &config.limits,
+        )
+        .map_err(checkpoint)?;
+        return finish_report(
+            &run,
+            directory,
+            &config,
+            started,
+            0,
+            serde_json::to_value(receipt)?,
+        );
+    }
+    let _writer = WriterLock::acquire(directory)?;
+    let run = read_checkpoint(directory, &config)?;
+    let target = run
+        .next_pass
+        .checked_add(additional_epochs)
+        .filter(|&p| p <= config.identity.stop_after_passes)
+        .ok_or_else(|| ConfigError::invalid("resume would exceed the validated schedule"))?;
+    execute(run, directory, &config, target, started)
+}
+
+pub fn export(
+    directory: &Path,
+    policy_id: &str,
+    encoding: &str,
+    output: Option<&Path>,
+) -> Result<Value, LifecycleError> {
+    if policy_id != "current-v1" || encoding != "f32" {
+        return Err(ConfigError::invalid("reference export requires current-v1 and f32").into());
+    }
+    let config = training_config(&directory.join(SNAPSHOT))?;
+    let run = read_checkpoint(directory, &config)?;
+    let default = directory.join("policy.f32.bin");
+    let path = output.unwrap_or(&default);
+    let receipt = export_policy(path, &run).map_err(policy)?;
+    Ok(serde_json::to_value(receipt)?)
+}
+
+pub fn play(
+    config_path: &Path,
+    policy_path: &Path,
+    seed: u64,
+    deal_index: u64,
+) -> Result<Value, LifecycleError> {
+    let config = training_config(config_path)?;
+    let reader = load_policy(policy_path, &config.identity, &config.limits).map_err(policy)?;
+    let report =
+        simulate_play(&reader, &config.rules, &config.model, seed, deal_index).map_err(policy)?;
+    Ok(serde_json::to_value(report)?)
+}

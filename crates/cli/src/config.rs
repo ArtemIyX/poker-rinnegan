@@ -1,8 +1,16 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
-use rinnegan_abstraction::MenuId;
+use rinnegan_abstraction::{
+    MenuId,
+    artifact::{ArtifactSpec, VerifiedArtifact},
+};
 use rinnegan_game::{RawRules, ValidatedRules};
-use serde::Deserialize;
+use rinnegan_trainer::{RunIdentity, RunLimits};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -46,7 +54,7 @@ impl ConfigError {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     schema: u32,
@@ -60,7 +68,7 @@ struct RawConfig {
     storage: RawStorage,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawGame {
     players: u32,
@@ -72,7 +80,7 @@ struct RawGame {
     rules: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawAbstraction {
     menu: String,
@@ -81,7 +89,7 @@ struct RawAbstraction {
     artifact: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawTraining {
     algorithm: String,
@@ -95,14 +103,14 @@ struct RawTraining {
     stop_after_passes: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum RawMemory {
     GiB(RawMemoryGib),
     MiB(RawMemoryMib),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawMemoryGib {
     environment_gib: u64,
@@ -119,7 +127,7 @@ struct RawMemoryGib {
     shards: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawMemoryMib {
     environment_mib: u64,
@@ -177,7 +185,7 @@ impl RawMemory {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawStorage {
     mode: String,
@@ -294,8 +302,135 @@ pub(crate) fn sizing_config(
     ))
 }
 
+pub(crate) struct TrainingConfig {
+    pub spec: RunSpec,
+    pub rules: ValidatedRules,
+    pub model: VerifiedArtifact,
+    pub identity: RunIdentity,
+    pub limits: RunLimits,
+    pub run_root: PathBuf,
+    pub manifest_path: PathBuf,
+    pub rules_path: PathBuf,
+    pub snapshot_toml: String,
+}
+
+/// Validate the entire run before creating a directory or installing state.
+pub(crate) fn training_config(path: &Path) -> Result<TrainingConfig, ConfigError> {
+    let config = prepare(path)?;
+    let raw = &config.raw;
+    if raw.profile != "micro"
+        || raw.training.variant != "R0"
+        || raw.training.workers != 1
+        || raw.training.epoch_passes != 1
+        || raw.training.logical_chunk != 1
+    {
+        return Err(ConfigError::invalid(
+            "reference training requires micro R0, one worker and one pass per epoch",
+        ));
+    }
+    let host = HostLimits::detect()?;
+    config.ledger.admit(&host)?;
+
+    let reservations = &config.ledger.reservations;
+    let bytes = |n: u64| {
+        usize::try_from(n)
+            .map_err(|_| ConfigError::invalid("reference reservation exceeds addressable size"))
+    };
+    // The reference map divides its budget equally between the three
+    // categories. Use the smallest allowance for asymmetric configurations.
+    let map_budget = reservations
+        .payload_bytes
+        .min(reservations.index_bytes)
+        .min(reservations.history_bytes)
+        .checked_mul(3)
+        .ok_or_else(|| ConfigError::invalid("map reservation overflow"))?;
+    let artifact_spec = ArtifactSpec {
+        seed: raw.seed,
+        buckets: [4; 3],
+        training_count: 128,
+        held_out_count: 32,
+        card_budget_bytes: bytes(reservations.cards_bytes)?,
+    };
+    let manifest_path = config.directory.join(&raw.abstraction.artifact);
+    let model = VerifiedArtifact::load(&manifest_path, artifact_spec).map_err(|error| {
+        ConfigError::invalid(format!("verified card artifact required: {error}"))
+    })?;
+    let cache_budget = artifact_spec
+        .card_budget_bytes
+        .checked_sub(model.model_bytes())
+        .and_then(|n| n.checked_sub(model.scratch_bytes()))
+        .ok_or_else(|| ConfigError::invalid("model and scratch exceed card reservation"))?;
+    let mut limits = RunLimits::default();
+    limits.map_bytes = limits.map_bytes.min(bytes(map_budget)?);
+    limits.scratch_bytes = limits.scratch_bytes.min(bytes(reservations.workers_bytes)?);
+    limits.cache_bytes = limits.cache_bytes.min(cache_budget);
+    limits.max_slots = limits
+        .max_slots
+        .min(bytes(reservations.payload_bytes)? / size_of::<f64>());
+
+    // Snapshot config paths point only into the run or its containing directory.
+    // These display/storage paths do not alter the experiment fingerprint.
+    let mut snapshot =
+        toml::Value::try_from(raw).map_err(|e| ConfigError::invalid(e.to_string()))?;
+    snapshot["abstraction"]["artifact"] = toml::Value::String("../cards/manifest.json".into());
+    snapshot["storage"]["run_root"] = toml::Value::String("../..".into());
+    let snapshot_toml =
+        toml::to_string_pretty(&snapshot).map_err(|e| ConfigError::invalid(e.to_string()))?;
+    let run_root = config.directory.join(&raw.storage.run_root);
+    let rules_path = config.directory.join("rules/sixmax-v1.toml");
+    let rules = config.rules.clone();
+    let artifact = ArtifactIdentity {
+        path: raw.abstraction.artifact.clone(),
+        status: "verified",
+        digest: Some(blake3::Hash::from(model.identity()).to_hex().to_string()),
+    };
+    let menu = *config.menu.digest().as_bytes();
+    let spec = config.into_spec(&host, artifact)?;
+    let experiment = blake3::Hash::from_hex(&spec.experiment_fingerprint)
+        .map_err(|e| ConfigError::invalid(e.to_string()))?;
+    let identity = RunIdentity {
+        experiment: *experiment.as_bytes(),
+        rules: *rules.fingerprint().as_bytes(),
+        menu,
+        artifact: model.identity(),
+        seed: spec.seed,
+        stop_after_passes: spec.training.stop_after_passes,
+    };
+    Ok(TrainingConfig {
+        spec,
+        rules,
+        model,
+        identity,
+        limits,
+        run_root,
+        manifest_path,
+        rules_path,
+        snapshot_toml,
+    })
+}
+
+pub(crate) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ConfigError> {
+    let mut contents = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| ConfigError::invalid("file limit overflow"))?;
+    fs::File::open(path)
+        .map_err(ConfigError::io)?
+        .take(limit)
+        .read_to_end(&mut contents)
+        .map_err(ConfigError::io)?;
+    if contents.len() > max_bytes {
+        return Err(ConfigError::invalid(format!(
+            "file exceeds bounded fixture size: {}",
+            path.display()
+        )));
+    }
+    Ok(contents)
+}
+
 fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
-    let bytes = fs::read(path).map_err(ConfigError::io)?;
+    let bytes = read_bounded(path, 256 * 1024)?;
     let input_digest = blake3::hash(&bytes).to_hex().to_string();
     let raw: RawConfig = parse_toml(&bytes)?;
     if raw.schema != 1 {
@@ -321,7 +456,7 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let rules_path = directory.join("rules").join("sixmax-v1.toml");
-    let rules: RawRules = parse_toml(&fs::read(rules_path).map_err(ConfigError::io)?)?;
+    let rules: RawRules = parse_toml(&read_bounded(&rules_path, 256 * 1024)?)?;
     let rules = rules
         .validate()
         .map_err(|error| ConfigError::invalid(error.to_string()))?;
@@ -433,20 +568,28 @@ fn parse_toml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ConfigE
 impl ValidatedConfig {
     fn admit(self, host: &HostLimits) -> Result<RunSpec, ConfigError> {
         self.ledger.admit(host)?;
-        let raw = self.raw;
-        let artifact = match fs::read(self.directory.join(&raw.abstraction.artifact)) {
+        let artifact = match fs::read(self.directory.join(&self.raw.abstraction.artifact)) {
             Ok(bytes) => ArtifactIdentity {
-                path: raw.abstraction.artifact,
+                path: self.raw.abstraction.artifact.clone(),
                 status: "present-unverified",
                 digest: Some(blake3::hash(&bytes).to_hex().to_string()),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => ArtifactIdentity {
-                path: raw.abstraction.artifact,
+                path: self.raw.abstraction.artifact.clone(),
                 status: "pending",
                 digest: None,
             },
             Err(error) => return Err(ConfigError::io(error)),
         };
+        self.into_spec(host, artifact)
+    }
+
+    fn into_spec(
+        self,
+        host: &HostLimits,
+        artifact: ArtifactIdentity,
+    ) -> Result<RunSpec, ConfigError> {
+        let raw = self.raw;
         let mut spec =
             RunSpec {
                 status: "ok",
