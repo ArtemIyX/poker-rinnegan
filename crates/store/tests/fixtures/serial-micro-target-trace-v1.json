@@ -1,0 +1,515 @@
+{
+  "schema": "serial-micro-target-trace-v1",
+  "source": "CorePlan/Verification/Evidence/Milestone-07-2026-12-19/attempt-1/windows/serial-micro/training-evidence/uninterrupted/traces/pass-000000.json..pass-000005.json",
+  "source_revision": "a86d31d7cb3adc662090bb37deb8d02d7b704a13",
+  "passes": [
+    {
+      "pass": 0,
+      "rows": 1,
+      "slots": 2,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 2
+              },
+              {
+                "Action": 3
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 0,
+            "bucket": 64
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "c0cd970000000000",
+            "40cd970000000000"
+          ],
+          "after_bits": [
+            "c0cd970000000000",
+            "40cd970000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "pass": 1,
+      "rows": 2,
+      "slots": 4,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 3
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 1,
+            "bucket": 153
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b36f0000000000",
+            "c0b36f0000000000"
+          ],
+          "after_bits": [
+            "40b36f0000000000",
+            "c0b36f0000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "pass": 2,
+      "rows": 3,
+      "slots": 6,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 3
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 2,
+            "bucket": 17
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b3560000000000",
+            "c0b3560000000000"
+          ],
+          "after_bits": [
+            "40b3560000000000",
+            "c0b3560000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "pass": 3,
+      "rows": 6,
+      "slots": 14,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 3
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 0
+              }
+            ],
+            "street": 0,
+            "actor": 3,
+            "bucket": 36
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "c0cd970000000000",
+            "40cd970000000000"
+          ],
+          "after_bits": [
+            "c0cd970000000000",
+            "40cd970000000000"
+          ]
+        },
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 2
+              },
+              {
+                "Action": 3
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 3,
+            "bucket": 36
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "c0d3a74000000000",
+            "40d3a74000000000"
+          ],
+          "after_bits": [
+            "c0d3a74000000000",
+            "40d3a74000000000"
+          ]
+        },
+        {
+          "key": {
+            "path": [],
+            "street": 0,
+            "actor": 3,
+            "bucket": 36
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            },
+            {
+              "tag": 3,
+              "total": 250
+            },
+            {
+              "tag": 3,
+              "total": 10000
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000",
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "c0cad7e000000000",
+            "4094690000000000",
+            "40b7f34000000000",
+            "40b8a24000000000"
+          ],
+          "after_bits": [
+            "c0cad7e000000000",
+            "4094690000000000",
+            "40b7f34000000000",
+            "40b8a24000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "pass": 4,
+      "rows": 7,
+      "slots": 16,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 3
+              }
+            ],
+            "street": 0,
+            "actor": 4,
+            "bucket": 73
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b3880000000000",
+            "c0b3880000000000"
+          ],
+          "after_bits": [
+            "40b3880000000000",
+            "c0b3880000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "pass": 5,
+      "rows": 10,
+      "slots": 24,
+      "targets": [
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 2
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 3
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 5,
+            "bucket": 129
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b30b0000000000",
+            "c0b30b0000000000"
+          ],
+          "after_bits": [
+            "40b30b0000000000",
+            "c0b30b0000000000"
+          ]
+        },
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 2
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 2
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 0
+              },
+              {
+                "Action": 1
+              },
+              {
+                "Action": 2
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 5,
+            "bucket": 129
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b1490000000000",
+            "c0b1490000000000"
+          ],
+          "after_bits": [
+            "40b1490000000000",
+            "c0b1490000000000"
+          ]
+        },
+        {
+          "key": {
+            "path": [
+              {
+                "Action": 2
+              },
+              {
+                "Action": 1
+              }
+            ],
+            "street": 0,
+            "actor": 5,
+            "bucket": 129
+          },
+          "actions": [
+            {
+              "tag": 0,
+              "total": 0
+            },
+            {
+              "tag": 2,
+              "total": 0
+            },
+            {
+              "tag": 3,
+              "total": 1150
+            },
+            {
+              "tag": 3,
+              "total": 10000
+            }
+          ],
+          "before_bits": [
+            "0000000000000000",
+            "0000000000000000",
+            "0000000000000000",
+            "0000000000000000"
+          ],
+          "delta_bits": [
+            "40b4370000000000",
+            "4049000000000000",
+            "c079000000000000",
+            "c0b2d90000000000"
+          ],
+          "after_bits": [
+            "40b4370000000000",
+            "4049000000000000",
+            "c079000000000000",
+            "c0b2d90000000000"
+          ]
+        }
+      ]
+    }
+  ]
+}

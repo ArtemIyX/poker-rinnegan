@@ -1,0 +1,52 @@
+//! Exact compact public histories and bounded resident storage.
+#![forbid(unsafe_code)]
+
+pub mod arena;
+pub mod capacity;
+pub mod key;
+pub mod prefix;
+pub mod prepare;
+pub mod shard;
+
+pub use arena::{
+    ActionToken, Descriptor, LogicalKey, LogicalRow, Namespace, ResidentStore, StoreReport, Update,
+};
+pub use capacity::{Ledger, ResidentLimits};
+pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};
+pub use prefix::{Edge, PrefixDictionary, PrefixPlan, ROOT};
+pub use prepare::PreparedBatch;
+pub use shard::{Mixer, ShardIndex};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("invalid resident record: {0}")]
+    Invalid(&'static str),
+    #[error(
+        "resident capacity for {component} (shard {shard:?}): required {required}, available {available}"
+    )]
+    Capacity {
+        component: &'static str,
+        shard: Option<usize>,
+        required: u64,
+        available: u64,
+    },
+    #[error("resident numeric error: {0}")]
+    Numeric(&'static str),
+    #[error("stale resident preparation")]
+    Stale,
+    #[error("resident allocation failed")]
+    Allocation,
+}
+
+pub(crate) fn capacity_error(
+    component: &'static str,
+    required: usize,
+    available: usize,
+) -> StoreError {
+    StoreError::Capacity {
+        component,
+        shard: None,
+        required: required as u64,
+        available: available as u64,
+    }
+}

@@ -1,0 +1,903 @@
+//! Fixed-capacity resident rows. Physical addresses never leave this store.
+use std::{
+    cell::Cell,
+    mem::{align_of, size_of},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use serde::Serialize;
+
+use crate::{
+    Edge, PackedKey, PrefixDictionary, ShardIndex, StoreError,
+    capacity::{Ledger, ResidentLimits, add, check, product},
+    prefix::PrefixNode,
+    prepare::PreparedBatch,
+    shard::{IndexSlot, ProbeOutcome},
+};
+
+pub const MAX_WIDTH: usize = 5;
+const MAX_OFFSET: u64 = (1u64 << 48) - 1;
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Namespace has one fixed seat order, current-street recall and key encoding v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Namespace {
+    pub rules: [u8; 32],
+    pub menu: [u8; 32],
+    pub artifact: [u8; 32],
+    pub buckets: [u16; 4],
+}
+
+impl Namespace {
+    /// Namespace contract is fixed: exact keys v1, canonical seat order and current street recall.
+    pub fn digest(self) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"resident-namespace-v1/BTN-SB-BB-UTG-HJ-CO/current-street/packed-key-v1\0");
+        for bytes in [&self.rules, &self.menu, &self.artifact] {
+            hash.update(bytes);
+        }
+        for count in self.buckets {
+            hash.update(&count.to_le_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    fn validate(self) -> Result<(), StoreError> {
+        if self.buckets[0] != 169 || self.buckets.iter().any(|count| !(1..=256).contains(count)) {
+            return Err(StoreError::Invalid("namespace bucket counts"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct LogicalKey {
+    pub path: Vec<Edge>,
+    pub actor: u8,
+    pub street: u8,
+    pub bucket: u16,
+}
+
+/// Exact ordered action representation. Non-raise tags require total=0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct ActionToken {
+    pub tag: u8,
+    pub total: u64,
+}
+
+impl ActionToken {
+    pub(crate) fn validate(actions: &[Self]) -> Result<(), StoreError> {
+        if !(2..=MAX_WIDTH).contains(&actions.len()) {
+            return Err(StoreError::Invalid("decision menu width"));
+        }
+        for (index, action) in actions.iter().enumerate() {
+            if action.tag > 3
+                || (action.tag == 3) != (action.total != 0)
+                || actions[..index].contains(action)
+            {
+                return Err(StoreError::Invalid("action layout"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Update {
+    pub key: LogicalKey,
+    pub actions: Vec<ActionToken>,
+    pub deltas: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LogicalRow {
+    pub key: LogicalKey,
+    pub actions: Vec<ActionToken>,
+    pub regrets: Vec<f64>,
+}
+
+/// Low 48 bits are element offset; next byte is width; high byte flags=v1 zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Descriptor(u64);
+
+impl Descriptor {
+    pub fn pack(offset: usize, width: usize) -> Result<Self, StoreError> {
+        let offset = u64::try_from(offset).map_err(|_| StoreError::Invalid("descriptor offset"))?;
+        if offset > MAX_OFFSET || !(1..=MAX_WIDTH).contains(&width) {
+            return Err(StoreError::Invalid("descriptor offset or width"));
+        }
+        Ok(Self(offset | ((width as u64) << 48)))
+    }
+
+    pub fn decode(raw: u64) -> Result<Self, StoreError> {
+        let width = ((raw >> 48) & 255) as usize;
+        if raw >> 56 != 0
+            || !(1..=MAX_WIDTH).contains(&width)
+            || usize::try_from(raw & MAX_OFFSET).is_err()
+        {
+            return Err(StoreError::Invalid("descriptor flags or width"));
+        }
+        Ok(Self(raw))
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+    pub const fn offset(self) -> usize {
+        (self.0 & ((1u64 << 48) - 1)) as usize
+    }
+    pub const fn width(self) -> usize {
+        ((self.0 >> 48) & 255) as usize
+    }
+
+    pub fn span(self, initialized: usize) -> Result<std::ops::Range<usize>, StoreError> {
+        let start = self.offset();
+        let end = start
+            .checked_add(self.width())
+            .ok_or(StoreError::Numeric("span end"))?;
+        if end > initialized {
+            return Err(StoreError::Invalid("span exceeds initialized extent"));
+        }
+        Ok(start..end)
+    }
+}
+
+const _: () = assert!(size_of::<IndexSlot>() == 16);
+const _: () = assert!(align_of::<IndexSlot>() == 8);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProbeStats {
+    pub probes: u64,
+    pub max_probe: usize,
+    /// Bins 0 through 15 count exact lengths; bin 16 counts all longer probes.
+    pub probe_histogram: [u64; 17],
+    pub collisions: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl ProbeStats {
+    pub(crate) fn record(
+        &mut self,
+        probes: usize,
+        collisions: usize,
+        hit: bool,
+    ) -> Result<(), StoreError> {
+        self.probes = self
+            .probes
+            .checked_add(probes as u64)
+            .ok_or(StoreError::Numeric("probe stats"))?;
+        self.collisions = self
+            .collisions
+            .checked_add(collisions as u64)
+            .ok_or(StoreError::Numeric("collision stats"))?;
+        self.max_probe = self.max_probe.max(probes);
+        let bin = &mut self.probe_histogram[probes.min(16)];
+        *bin = bin
+            .checked_add(1)
+            .ok_or(StoreError::Numeric("probe histogram"))?;
+        let count = if hit {
+            &mut self.hits
+        } else {
+            &mut self.misses
+        };
+        *count = count
+            .checked_add(1)
+            .ok_or(StoreError::Numeric("lookup stats"))?;
+        Ok(())
+    }
+
+    pub(crate) fn checked_add(self, other: Self) -> Result<Self, StoreError> {
+        let mut probe_histogram = self.probe_histogram;
+        for (left, right) in probe_histogram.iter_mut().zip(other.probe_histogram) {
+            *left = left
+                .checked_add(right)
+                .ok_or(StoreError::Numeric("probe histogram"))?;
+        }
+        Ok(Self {
+            max_probe: self.max_probe.max(other.max_probe),
+            probe_histogram,
+            probes: self
+                .probes
+                .checked_add(other.probes)
+                .ok_or(StoreError::Numeric("probe stats"))?,
+            collisions: self
+                .collisions
+                .checked_add(other.collisions)
+                .ok_or(StoreError::Numeric("collision stats"))?,
+            hits: self
+                .hits
+                .checked_add(other.hits)
+                .ok_or(StoreError::Numeric("lookup stats"))?,
+            misses: self
+                .misses
+                .checked_add(other.misses)
+                .ok_or(StoreError::Numeric("lookup stats"))?,
+        })
+    }
+}
+
+/// Fixed-size exact action metadata per index slot, separately priced in index budget.
+pub(crate) type ActionLayout = [ActionToken; MAX_WIDTH];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StoreReport {
+    pub generation: u64,
+    pub next_pass: u64,
+    pub rows: usize,
+    pub payload_slots: usize,
+    pub prefix_count: usize,
+    pub occupancy: Vec<usize>,
+    pub slots_per_shard: usize,
+    pub warn_shards: Vec<usize>,
+    pub probes: u64,
+    pub max_probe: usize,
+    pub probe_histogram: [u64; 17],
+    pub collisions: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub reserved: Ledger,
+    pub allocated: Ledger,
+    pub live: Ledger,
+    pub peak_merge: usize,
+    pub physical_digest: String,
+}
+
+pub struct ResidentStore {
+    pub(crate) namespace: Namespace,
+    pub(crate) limits: ResidentLimits,
+    pub(crate) prefixes: PrefixDictionary,
+    pub(crate) index: ShardIndex,
+    pub(crate) layouts: Vec<ActionLayout>,
+    pub(crate) payload: Vec<f64>,
+    pub(crate) used: usize,
+    pub(crate) rows: usize,
+    pub(crate) generation: u64,
+    pub(crate) next_pass: u64,
+    pub(crate) instance: u64,
+    pub(crate) preparation: Arc<AtomicBool>,
+    pub(crate) stats: Cell<ProbeStats>,
+    pub(crate) peak_merge: usize,
+    allocated: Ledger,
+}
+
+// The reservation token adds a small shared allocation: two Arc refcounts,
+// one flag and conservative padding to a word boundary.
+const OTHER_METADATA: usize =
+    size_of::<ResidentStore>() - size_of::<PrefixDictionary>() - size_of::<ShardIndex>()
+        + 3 * size_of::<usize>();
+
+fn copy_slice<T: Copy>(values: &[T]) -> Result<Vec<T>, StoreError> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(values.len())
+        .map_err(|_| StoreError::Allocation)?;
+    result.extend_from_slice(values);
+    Ok(result)
+}
+
+fn filled<T: Copy>(count: usize, value: T) -> Result<Vec<T>, StoreError> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(count)
+        .map_err(|_| StoreError::Allocation)?;
+    result.resize(count, value);
+    Ok(result)
+}
+
+impl ResidentStore {
+    pub fn new(namespace: Namespace, limits: ResidentLimits) -> Result<Self, StoreError> {
+        namespace.validate()?;
+        limits.validate()?;
+        let slots = product(limits.shard_count, limits.slots_per_shard)?;
+        let payload_bytes = product(limits.payload_slots, size_of::<f64>())?;
+        let index_bytes = add(
+            add(
+                product(slots, size_of::<IndexSlot>() + size_of::<ActionLayout>())?,
+                product(limits.shard_count, size_of::<usize>())?,
+            )?,
+            size_of::<ShardIndex>(),
+        )?;
+        let history_bytes = add(
+            add(
+                product(limits.prefix_nodes, size_of::<PrefixNode>())?,
+                product(limits.prefix_slots, size_of::<u64>())?,
+            )?,
+            size_of::<PrefixDictionary>(),
+        )?;
+        limits.ledger.check(Ledger {
+            payload: payload_bytes,
+            index: index_bytes,
+            history: history_bytes,
+            other: OTHER_METADATA,
+            ..Ledger::default()
+        })?;
+        let prefixes = PrefixDictionary::new(
+            limits.prefix_nodes,
+            limits.prefix_slots,
+            limits.max_depth,
+            limits.mixer,
+        )?;
+        let index = ShardIndex::new(limits.shard_count, limits.slots_per_shard, limits.mixer)?;
+        let layouts = filled(slots, [ActionToken::default(); MAX_WIDTH])?;
+        let payload = filled(limits.payload_slots, 0.0)?;
+        let allocated = Ledger {
+            payload: product(payload.capacity(), size_of::<f64>())?,
+            index: add(
+                index.allocated_bytes(),
+                product(layouts.capacity(), size_of::<ActionLayout>())?,
+            )?,
+            history: prefixes.allocated_bytes(),
+            other: OTHER_METADATA,
+            ..Ledger::default()
+        };
+        limits.ledger.check(allocated)?;
+        let instance = NEXT_STORE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| StoreError::Numeric("store instance id exhausted"))?;
+        Ok(Self {
+            namespace,
+            limits,
+            prefixes,
+            index,
+            layouts,
+            payload,
+            used: 0,
+            rows: 0,
+            generation: 0,
+            next_pass: 0,
+            instance,
+            preparation: Arc::new(AtomicBool::new(false)),
+            stats: Cell::new(ProbeStats::default()),
+            peak_merge: 0,
+            allocated,
+        })
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub const fn next_pass(&self) -> u64 {
+        self.next_pass
+    }
+    pub const fn row_count(&self) -> usize {
+        self.rows
+    }
+
+    /// Exact metadata charge for the Other ledger, including ownership state.
+    pub const fn other_metadata_bytes() -> usize {
+        OTHER_METADATA
+    }
+    pub const fn namespace(&self) -> Namespace {
+        self.namespace
+    }
+    pub const fn limits(&self) -> ResidentLimits {
+        self.limits
+    }
+
+    pub(crate) fn flat_slot(&self, shard: usize, slot: usize) -> usize {
+        shard * self.limits.slots_per_shard + slot
+    }
+
+    pub(crate) fn validate_key(&self, key: &LogicalKey) -> Result<(), StoreError> {
+        PackedKey::pack(1, key.bucket, key.actor, key.street, self.namespace.buckets)?;
+        if key.path.len() > self.limits.max_depth {
+            return Err(StoreError::Invalid("path depth"));
+        }
+        let mut street = 0u8;
+        for edge in &key.path {
+            match *edge {
+                Edge::Action(ordinal) if usize::from(ordinal) < MAX_WIDTH => {}
+                Edge::Street(next) if next == street + 1 && next < 4 => street = next,
+                _ => return Err(StoreError::Invalid("path edge or street sequence")),
+            }
+        }
+        if street != key.street {
+            return Err(StoreError::Invalid("path street mismatch"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn existing_span(
+        &self,
+        shard: usize,
+        slot: usize,
+        descriptor: u64,
+        actions: &[ActionToken],
+    ) -> Result<std::ops::Range<usize>, StoreError> {
+        let desc = Descriptor::decode(descriptor)?;
+        if desc.width() != actions.len()
+            || self.layouts[self.flat_slot(shard, slot)][..desc.width()] != *actions
+        {
+            return Err(StoreError::Invalid("regenerated action layout mismatch"));
+        }
+        desc.span(self.used)
+    }
+
+    pub fn read(
+        &self,
+        key: &LogicalKey,
+        actions: &[ActionToken],
+    ) -> Result<Option<&[f64]>, StoreError> {
+        self.validate_key(key)?;
+        ActionToken::validate(actions)?;
+        let mut stats = self.stats.get();
+        let Some(history) = self.prefixes.lookup_path(&key.path)? else {
+            stats.record(0, 0, false)?;
+            self.stats.set(stats);
+            return Ok(None);
+        };
+        let packed = PackedKey::pack(
+            history,
+            key.bucket,
+            key.actor,
+            key.street,
+            self.namespace.buckets,
+        )?;
+        let probe = self.index.probe(packed, &[]);
+        let result = match probe.outcome {
+            ProbeOutcome::Hit { slot, descriptor } => {
+                Some(&self.payload[self.existing_span(probe.shard, slot, descriptor, actions)?])
+            }
+            ProbeOutcome::Vacant { .. } => None,
+            ProbeOutcome::Exhausted => {
+                return Err(StoreError::Invalid("resident probe cycle exhausted"));
+            }
+        };
+        stats.record(probe.probes, probe.collisions, result.is_some())?;
+        self.stats.set(stats);
+        Ok(result)
+    }
+
+    /// Comparison-only expansion. No expanded map is held by the training store.
+    pub fn expand(&self) -> Result<Vec<LogicalRow>, StoreError> {
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(self.rows)
+            .map_err(|_| StoreError::Allocation)?;
+        let mut spans = Vec::new();
+        spans
+            .try_reserve_exact(self.rows)
+            .map_err(|_| StoreError::Allocation)?;
+        for (flat, entry) in self.index.slots().iter().enumerate() {
+            if entry.key == 0 {
+                continue;
+            }
+            let packed = PackedKey::decode(entry.key, self.namespace.buckets)?;
+            let desc = Descriptor::decode(entry.descriptor)?;
+            let span = desc.span(self.used)?;
+            spans.push(span.clone());
+            let actions = self.layouts[flat][..desc.width()].to_vec();
+            ActionToken::validate(&actions)?;
+            let key = LogicalKey {
+                path: self.prefixes.expand(packed.history())?,
+                actor: packed.actor(),
+                street: packed.street(),
+                bucket: packed.bucket(),
+            };
+            self.validate_key(&key)?;
+            result.push(LogicalRow {
+                key,
+                actions,
+                regrets: self.payload[span].to_vec(),
+            });
+        }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut cursor = 0;
+        for span in spans {
+            if span.start != cursor {
+                return Err(StoreError::Invalid("overlapping or gapped live spans"));
+            }
+            cursor = span.end;
+        }
+        if cursor != self.used || result.len() != self.rows {
+            return Err(StoreError::Invalid("resident extent or row count"));
+        }
+        // Stable full-path ordering by typed ordinal/street edge, street, actor, bucket.
+        result.sort_unstable_by(|a, b| {
+            a.key
+                .path
+                .cmp(&b.key.path)
+                .then(a.key.street.cmp(&b.key.street))
+                .then(a.key.actor.cmp(&b.key.actor))
+                .then(a.key.bucket.cmp(&b.key.bucket))
+        });
+        Ok(result)
+    }
+
+    pub fn prepare(
+        &self,
+        updates: &[Update],
+        expected_generation: u64,
+        expected_pass: u64,
+    ) -> Result<PreparedBatch, StoreError> {
+        crate::prepare::prepare(self, updates, expected_generation, expected_pass, false)
+    }
+
+    pub fn commit(&mut self, batch: PreparedBatch) -> Result<(), StoreError> {
+        crate::prepare::commit(self, batch)
+    }
+
+    /// Import validated logical records into an otherwise-empty store. The import
+    /// uses absolute regret bits, including signed zero, rather than delta addition.
+    pub fn import(
+        namespace: Namespace,
+        limits: ResidentLimits,
+        rows: &[LogicalRow],
+        generation: u64,
+        next_pass: u64,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::new(namespace, limits)?;
+        let mut scratch = product(rows.len(), size_of::<Update>())?;
+        for row in rows {
+            scratch = add(scratch, product(row.key.path.len(), size_of::<Edge>())?)?;
+            scratch = add(
+                scratch,
+                product(row.actions.len(), size_of::<ActionToken>())?,
+            )?;
+            scratch = add(scratch, product(row.regrets.len(), size_of::<f64>())?)?;
+        }
+        check("merge", scratch, limits.ledger.merge)?;
+        let mut updates = Vec::new();
+        updates
+            .try_reserve_exact(rows.len())
+            .map_err(|_| StoreError::Allocation)?;
+        scratch = product(updates.capacity(), size_of::<Update>())?;
+        check("merge", scratch, limits.ledger.merge)?;
+        for row in rows {
+            let path = copy_slice(&row.key.path)?;
+            let actions = copy_slice(&row.actions)?;
+            let deltas = copy_slice(&row.regrets)?;
+            scratch = add(scratch, product(path.capacity(), size_of::<Edge>())?)?;
+            scratch = add(
+                scratch,
+                product(actions.capacity(), size_of::<ActionToken>())?,
+            )?;
+            scratch = add(scratch, product(deltas.capacity(), size_of::<f64>())?)?;
+            check("merge", scratch, limits.ledger.merge)?;
+            updates.push(Update {
+                key: LogicalKey {
+                    path,
+                    actor: row.key.actor,
+                    street: row.key.street,
+                    bucket: row.key.bucket,
+                },
+                actions,
+                deltas,
+            });
+        }
+        // Keep duplicate records and transient import updates within the merge budget.
+        store.limits.ledger.merge = limits.ledger.merge - scratch;
+        let batch = crate::prepare::prepare(&store, &updates, 0, 0, true)?;
+        crate::prepare::commit(&mut store, batch)?;
+        store.peak_merge = add(store.peak_merge, scratch)?;
+        store.limits = limits;
+        store.generation = generation;
+        store.next_pass = next_pass;
+        Ok(store)
+    }
+
+    /// Canonical physical-state digest independent of probe accounting.
+    pub fn physical_digest(&self) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"resident-store-physical-v1\0");
+        for value in [
+            self.generation,
+            self.next_pass,
+            self.rows as u64,
+            self.used as u64,
+        ] {
+            hash.update(&value.to_le_bytes());
+        }
+        hash.update(&self.namespace.digest());
+        hash.update(&self.prefixes.digest());
+        for capacity in [
+            self.payload.len(),
+            self.limits.shard_count,
+            self.limits.slots_per_shard,
+        ] {
+            hash.update(&(capacity as u64).to_le_bytes());
+        }
+        for occupancy in self.index.occupancy() {
+            hash.update(&(*occupancy as u64).to_le_bytes());
+        }
+        for (entry, layout) in self.index.slots().iter().zip(&self.layouts) {
+            hash.update(&entry.key.to_le_bytes());
+            hash.update(&entry.descriptor.to_le_bytes());
+            for token in layout {
+                hash.update(&[token.tag]);
+                hash.update(&token.total.to_le_bytes());
+            }
+        }
+        for regret in &self.payload[..self.used] {
+            hash.update(&regret.to_bits().to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    pub fn report(&self) -> StoreReport {
+        let stats = self.stats.get();
+        let occupancy = self.index.occupancy().to_vec();
+        let warn_shards = occupancy
+            .iter()
+            .enumerate()
+            .filter_map(|(id, count)| {
+                ((*count as u128) * 10 >= (self.limits.slots_per_shard as u128) * 7).then_some(id)
+            })
+            .collect();
+        StoreReport {
+            generation: self.generation,
+            next_pass: self.next_pass,
+            rows: self.rows,
+            payload_slots: self.used,
+            prefix_count: self.prefixes.count(),
+            occupancy,
+            slots_per_shard: self.limits.slots_per_shard,
+            warn_shards,
+            probes: stats.probes,
+            max_probe: stats.max_probe,
+            probe_histogram: stats.probe_histogram,
+            collisions: stats.collisions,
+            hits: stats.hits,
+            misses: stats.misses,
+            reserved: self.limits.ledger,
+            allocated: self.allocated,
+            live: Ledger {
+                payload: self.used * size_of::<f64>(),
+                index: size_of::<ShardIndex>()
+                    + self.limits.shard_count * size_of::<usize>()
+                    + self.rows * (size_of::<IndexSlot>() + size_of::<ActionLayout>()),
+                history: size_of::<PrefixDictionary>()
+                    + self.prefixes.count() * size_of::<PrefixNode>()
+                    + (self.prefixes.count() - 1) * size_of::<u64>(),
+                merge: 0,
+                other: OTHER_METADATA,
+                ..Ledger::default()
+            },
+            peak_merge: self.peak_merge,
+            physical_digest: self.physical_digest(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn namespace() -> Namespace {
+        Namespace {
+            rules: [1; 32],
+            menu: [2; 32],
+            artifact: [3; 32],
+            buckets: [169, 4, 4, 4],
+        }
+    }
+    fn key(bucket: u16) -> LogicalKey {
+        LogicalKey {
+            path: vec![],
+            actor: 3,
+            street: 0,
+            bucket,
+        }
+    }
+    fn actions() -> Vec<ActionToken> {
+        vec![
+            ActionToken { tag: 0, total: 0 },
+            ActionToken { tag: 2, total: 0 },
+        ]
+    }
+    fn update(bucket: u16, delta: f64) -> Update {
+        Update {
+            key: key(bucket),
+            actions: actions(),
+            deltas: vec![delta; 2],
+        }
+    }
+    fn apply(store: &mut ResidentStore, changes: &[Update]) {
+        let plan = store
+            .prepare(changes, store.generation(), store.next_pass())
+            .unwrap();
+        store.commit(plan).unwrap();
+    }
+    fn new() -> ResidentStore {
+        ResidentStore::new(namespace(), ResidentLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn stale_and_foreign_preparations_are_refused() {
+        let mut a = new();
+        let mut b = new();
+        let plan = a.prepare(&[update(1, 1.0)], 0, 0).unwrap();
+        let foreign = b.prepare(&[update(3, 3.0)], 0, 0).unwrap();
+        let initial = b.physical_digest();
+        assert_eq!(b.commit(plan), Err(StoreError::Stale));
+        assert_eq!(initial, b.physical_digest());
+        let stale = a.prepare(&[update(2, 2.0)], 0, 0).unwrap();
+        // Simulate a changed generation without exposing a mutable production API.
+        a.generation = 1;
+        let first = a.physical_digest();
+        assert_eq!(a.commit(stale), Err(StoreError::Stale));
+        assert_eq!(a.commit(foreign), Err(StoreError::Stale));
+        assert_eq!(first, a.physical_digest());
+        // Both failure paths dropped and released their respective reservations.
+        apply(&mut a, &[update(4, 4.0)]);
+        apply(&mut b, &[update(3, 3.0)]);
+    }
+
+    #[test]
+    fn single_preparation_reservation_releases_on_drop_and_failure() {
+        let mut store = new();
+        let before = store.physical_digest();
+        let first = store.prepare(&[update(1, 1.0)], 0, 0).unwrap();
+        assert!(matches!(
+            store.prepare(&[update(2, 2.0)], 0, 0),
+            Err(StoreError::Invalid(
+                "resident preparation already outstanding"
+            ))
+        ));
+        assert_eq!(store.physical_digest(), before);
+        drop(first);
+        // Failed preparation itself also releases the reservation.
+        assert!(matches!(
+            store.prepare(&[update(2, f64::NAN)], 0, 0),
+            Err(StoreError::Numeric(_))
+        ));
+        assert_eq!(store.physical_digest(), before);
+        apply(&mut store, &[update(2, 2.0)]);
+        // Success consumes the reservation; subsequent generation can prepare.
+        apply(&mut store, &[update(2, 3.0)]);
+        assert_eq!(
+            store.read(&key(2), &actions()).unwrap(),
+            Some(&[5.0, 5.0][..])
+        );
+        assert_eq!(store.next_pass(), 2);
+    }
+
+    #[test]
+    fn prefix_and_merge_refusals_do_not_publish() {
+        let limits = ResidentLimits {
+            prefix_nodes: 1,
+            ..ResidentLimits::default()
+        };
+        let mut store = ResidentStore::new(namespace(), limits).unwrap();
+        apply(&mut store, &[update(1, 1.0)]);
+        let before = store.report();
+        let mut child = update(2, 2.0);
+        child.key.path.push(Edge::Action(0));
+        child.key.actor = 4;
+        assert!(matches!(
+            store.prepare(&[update(1, 3.0), child], 1, 1),
+            Err(StoreError::Capacity { .. })
+        ));
+        let after = store.report();
+        assert_eq!(before.physical_digest, after.physical_digest);
+        assert_eq!(before.probe_histogram, after.probe_histogram);
+        let mut ledger = Ledger::micro();
+        ledger.merge = 1;
+        let store = ResidentStore::new(
+            namespace(),
+            ResidentLimits {
+                ledger,
+                ..ResidentLimits::default()
+            },
+        )
+        .unwrap();
+        let before = store.physical_digest();
+        assert!(matches!(
+            store.prepare(&[update(1, 1.0)], 0, 0),
+            Err(StoreError::Capacity {
+                component: "merge",
+                ..
+            })
+        ));
+        assert_eq!(before, store.physical_digest());
+    }
+
+    #[test]
+    fn numeric_and_exact_action_layout_faults_are_atomic() {
+        let mut store = new();
+        apply(&mut store, &[update(1, f64::MAX)]);
+        let before = store.physical_digest();
+        assert!(matches!(
+            store.prepare(&[update(1, f64::MAX)], 1, 1),
+            Err(StoreError::Numeric(_))
+        ));
+        let mut mismatch = update(1, 1.0);
+        mismatch.actions[1] = ActionToken { tag: 3, total: 250 };
+        assert!(matches!(
+            store.prepare(&[mismatch.clone()], 1, 1),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.read(&mismatch.key, &mismatch.actions),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(before, store.physical_digest());
+    }
+
+    #[test]
+    fn descriptor_fields_and_overlapping_live_spans_are_checked() {
+        assert_eq!(Descriptor::pack(4, 2).unwrap().span(6).unwrap(), 4..6);
+        assert!(Descriptor::pack(4, 2).unwrap().span(5).is_err());
+        assert!(Descriptor::pack(0, 0).is_err());
+        assert!(Descriptor::decode(1u64 << 56).is_err());
+        let mut store = new();
+        apply(&mut store, &[update(1, 1.0), update(2, 2.0)]);
+        let packed = PackedKey::pack(1, 2, 3, 0, [169, 4, 4, 4]).unwrap();
+        let probe = store.index.probe(packed, &[]);
+        let ProbeOutcome::Hit { slot, .. } = probe.outcome else {
+            panic!("missing row")
+        };
+        store.index.publish(crate::shard::Placement {
+            shard: probe.shard,
+            slot,
+            entry: IndexSlot {
+                key: packed.raw(),
+                descriptor: Descriptor::pack(0, 2).unwrap().raw(),
+            },
+        });
+        assert!(matches!(
+            store.expand(),
+            Err(StoreError::Invalid("overlapping or gapped live spans"))
+        ));
+    }
+
+    #[test]
+    fn import_keeps_signed_zero_and_deltas_merge_before_prior() {
+        let rows = [LogicalRow {
+            key: key(1),
+            actions: actions(),
+            regrets: vec![-0.0, 1.0e16],
+        }];
+        let mut store =
+            ResidentStore::import(namespace(), ResidentLimits::default(), &rows, 48, 48).unwrap();
+        let observed = store.read(&key(1), &actions()).unwrap().unwrap();
+        assert_eq!(observed[0].to_bits(), (-0.0f64).to_bits());
+        let mut a = update(1, 0.0);
+        a.deltas[1] = -1e16;
+        let mut b = update(1, 0.0);
+        b.deltas[1] = 1.0;
+        apply(&mut store, &[a, b]);
+        let observed = store.read(&key(1), &actions()).unwrap().unwrap();
+        assert_eq!(observed[1], 0.0); // (0 + (-1e16) + 1) + 1e16 = 0, not 1.
+        assert_eq!(store.next_pass(), 49);
+    }
+
+    #[test]
+    fn category_limits_are_independent() {
+        let mut ledger = Ledger::micro();
+        ledger.payload = 8;
+        ledger.index = 1;
+        ledger.history = 1;
+        let mut limits = ResidentLimits {
+            ledger,
+            ..ResidentLimits::default()
+        };
+        assert!(matches!(
+            ResidentStore::new(namespace(), limits),
+            Err(StoreError::Capacity {
+                component: "payload",
+                ..
+            })
+        ));
+        limits.ledger.payload = Ledger::micro().payload;
+        assert!(matches!(
+            ResidentStore::new(namespace(), limits),
+            Err(StoreError::Capacity {
+                component: "index",
+                ..
+            })
+        ));
+        limits.ledger.index = Ledger::micro().index;
+        assert!(matches!(
+            ResidentStore::new(namespace(), limits),
+            Err(StoreError::Capacity {
+                component: "history",
+                ..
+            })
+        ));
+    }
+}
