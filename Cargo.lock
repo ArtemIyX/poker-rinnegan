@@ -337,7 +337,9 @@ dependencies = [
  "blake3",
  "rinnegan-cards",
  "rinnegan-game",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "toml",
 ]

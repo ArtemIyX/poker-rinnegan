@@ -1,7 +1,12 @@
 //! Deterministic action and visible-card abstractions over the exact game.
 #![forbid(unsafe_code)]
 
+pub mod artifact;
+pub mod cache;
 mod canonical;
+pub mod cluster;
+pub mod corpus;
+pub mod features;
 mod fractions;
 mod menu;
 mod observation;
