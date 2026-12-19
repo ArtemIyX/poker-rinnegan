@@ -1,10 +1,10 @@
-# Milestone 4 local verification receipts
+# Milestone 5 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
 ```sh
-python scripts/verification/verify.py native --out target/verification/milestone-04-native
-python scripts/verification/verify.py docker --out target/verification/milestone-04-docker
+python scripts/verification/verify.py native --out target/verification/milestone-05-native
+python scripts/verification/verify.py docker --out target/verification/milestone-05-docker
 ```
 
 Docker verification needs a running Linux-container engine. Both builder and runtime use immutable linux/amd64 base image digests. The CLI runs without root privileges, with a read-only root filesystem and a writable output bind mount. The micro doctor run uses a 2 GiB environment limit without extra swap. The same container must refuse local12 with exit 3 and a HOST_LIMIT diagnostic, including when its fixture is copied to the writable output mount. Neither run may create a run directory.
@@ -15,19 +15,21 @@ Native verification captures toolchain details, the target-specific dependency t
 
 The two platform artifacts contain `dependency-tree.log` for direct comparison. The shared lockfile can contain dependencies gated to a particular operating system. Cargo selects the dependencies appropriate to each reported host triple. Differences such as Windows-only system bindings and Linux-only native platform dependencies are legitimate when their target conditions explain them. The identical lock digest documents that this selection did not modify the workspace dependency resolution.
 
-Native acceptance requires the exact named Phase 02–05 tests, the updated visibility and seeded showdown suites, historical and schema-2 replay checks, and four complete-hand tests. The exact category census is always run. The harness writes deterministic card, stream, observation, rank and census evidence to `chance-vectors.json`. The new `game-vectors.json` captures the historical walk, betting descriptors, settlement ledgers, complete public trace, observations, all-in runout and seeded legal/branch replay evidence. Both native and Docker modes record the schema-2 micro manifest host-independent identity to `manifest-identity.json`; host capacity observations remain in their original receipts.
+Native acceptance requires the exact named Phase 02–05 tests, the updated visibility and seeded showdown suites, historical and schema-2 replay checks, and four complete-hand tests. The exact category census is always run. The harness writes deterministic card, stream, observation, rank and census evidence to `chance-vectors.json`. The new `game-vectors.json` captures the historical walk, betting descriptors, settlement ledgers, complete public trace, observations, all-in runout and seeded legal/branch replay evidence. Both native and Docker modes record the schema-3 micro manifest host-independent identity (including its frozen menu digest) to `manifest-identity.json`; host capacity observations remain in their original receipts.
 
 The native harness discovers the three exact named tests in each CFR phase. It runs Phase 06 in release mode first, checks the equilibrium and convergence tests and requires all 100,000 ordered compact iteration digests. Phase 07 then runs in release mode, covering exhaustive external-sampling expectation, zero reach and double weighting. Both phases write `cfr-vectors.json` with numerical and discrete evidence. Their test evidence directory contains `phase06-iterations.jsonl`, `phase07-traces.json` and `phase07-r0.json`, with SHA-256 receipts in `cfr-evidence-sha256.json`. The latter two files preserve complete sampling enumerations, comparison tables and seeded R0 replay details. Rust tests still work without this output directory.
 
-A second disposable-copy probe changes the sampled advantage calculation to multiply by opponent reach again. It requires the targeted `double_weight` test to fail with its expected diagnostic and Cargo exit 101, restores the exact source bytes, then requires the test to pass. The original workspace failure/restoration probe is retained. Docker continues to verify the existing CPU-only CLI admission and refusal behavior.
+Native abstraction checks run Phase 08 before Phase 09. They require `half_pot`, `jam_alias`, `cap`, `class_census`, `suit_orbit`, `hidden_swap` and the `decision_replay` integration demonstration in the listed test suites. Their deterministic markers produce `abstraction-vectors.json`, retaining exact menu definitions, normalization data and ordered actions, the preflop census, canonical observation corpus, negative controls and public replay traces. Both platforms must produce identical parsed JSON evidence, including list order and the menu definition digests.
+
+A second disposable-copy probe changes the sampled advantage calculation to multiply by opponent reach again. It requires the targeted `double_weight` test to fail with its expected diagnostic and Cargo exit 101, restores the exact source bytes, then requires the test to pass. The original workspace failure/restoration probe is retained. Two further disposable-copy probes change the rational increment from half-up to truncating and incorrectly treat the turn and river as interchangeable. Each requires Cargo exit 101 and the targeted decision replay or suit-orbit assertion to fail, restores the exact source bytes and requires its test to pass. Docker continues to verify the existing CPU-only CLI admission and refusal behavior.
 
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-04-windows --linux target/verification/milestone-04-linux --docker target/verification/milestone-04-docker --out target/verification/milestone-04-parity
+python scripts/verification/verify.py compare --windows target/verification/milestone-05-windows --linux target/verification/milestone-05-linux --docker target/verification/milestone-05-docker --out target/verification/milestone-05-parity
 ```
 
-The comparison requires the same workspace and lock digests, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance/experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
+The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
 
 For CFR-only focused runs, set the optional `CFR_EVIDENCE_DIR` to an existing writable directory to retain evidence. Run Phase 06 before Phase 07:
 
@@ -36,6 +38,17 @@ cargo test --locked -p rinnegan-cfr --test phase_06 -- --list
 cargo test --release --locked -p rinnegan-cfr --test phase_06 -- --nocapture
 cargo test --locked -p rinnegan-cfr --test phase_07 -- --list
 cargo test --release --locked -p rinnegan-cfr --test phase_07 -- --nocapture
+```
+
+For focused abstraction runs, use the following commands in order:
+
+```sh
+cargo test --locked -p rinnegan-abstraction --test phase_08 -- --list
+cargo test --locked -p rinnegan-abstraction --test phase_08 -- --nocapture
+cargo test --locked -p rinnegan-abstraction --test phase_09 -- --list
+cargo test --locked -p rinnegan-abstraction --test phase_09 -- --nocapture
+cargo test --locked -p rinnegan-abstraction --test decision_replay -- --list
+cargo test --locked -p rinnegan-abstraction --test decision_replay -- --nocapture
 ```
 
 A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.
