@@ -1,5 +1,6 @@
 use std::{fs, path::Path};
 
+use rinnegan_abstraction::MenuId;
 use rinnegan_game::{RawRules, ValidatedRules};
 use serde::Deserialize;
 use thiserror::Error;
@@ -189,6 +190,7 @@ struct RawStorage {
 struct ValidatedConfig {
     raw: RawConfig,
     rules: ValidatedRules,
+    menu: MenuId,
     ledger: BudgetLedger,
     schedule: Schedule,
     input_digest: String,
@@ -254,8 +256,10 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
         "local12" => [12; 3],
         _ => return Err(ConfigError::invalid("unsupported experiment profile")),
     };
+    let menu = MenuId::parse(&raw.abstraction.menu)
+        .map_err(|error| ConfigError::invalid(error.to_string()))?;
     if raw.abstraction.buckets != expected_buckets
-        || raw.abstraction.menu != "M-small-v1"
+        || menu != MenuId::SmallV1
         || raw.abstraction.recall != "current-street"
         || raw.abstraction.artifact.trim().is_empty()
     {
@@ -326,6 +330,7 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     Ok(ValidatedConfig {
         raw,
         rules,
+        menu,
         ledger,
         schedule,
         input_digest,
@@ -365,7 +370,7 @@ impl ValidatedConfig {
                 seed: raw.seed,
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
-                fingerprint_schema: 2,
+                fingerprint_schema: manifest::FINGERPRINT_SCHEMA,
                 chance: rinnegan_cards::CHANCE_IDENTITY,
                 rules_fingerprint: self.rules.fingerprint().to_string(),
                 game: GameSpec {
@@ -379,6 +384,7 @@ impl ValidatedConfig {
                     rake: raw.game.rake,
                 },
                 menu: raw.abstraction.menu,
+                menu_digest: self.menu.digest().to_string(),
                 buckets: raw.abstraction.buckets,
                 recall: raw.abstraction.recall,
                 artifact,

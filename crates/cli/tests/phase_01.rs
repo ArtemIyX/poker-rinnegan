@@ -1,5 +1,6 @@
 use std::{fs, path::PathBuf, process::Command};
 
+use rinnegan_abstraction::MenuId;
 use rinnegan_cli::{config::resolve_config, limits::HostLimits};
 use tempfile::TempDir;
 
@@ -49,6 +50,7 @@ fn budget_sum() {
     assert_eq!(spec.schedule().passes_per_seat, 16672);
     assert_eq!(spec.schedule().passes_by_seat, [16672; 6]);
     assert_eq!(spec.schedule().scheduled_checkpoints, 4);
+    assert_eq!(spec.menu_digest(), MenuId::SmallV1.digest().to_string());
     println!("resolved_local12={}", serde_json::to_string(&spec).unwrap());
 
     let (_directory, path) = fixture(MICRO);
@@ -57,6 +59,7 @@ fn budget_sum() {
     assert_eq!(spec.ledger().environment_bytes, 128 * (1 << 20));
     assert_eq!(spec.ledger().reserved_bytes, 64 * (1 << 20));
     assert_eq!(spec.schedule().epochs, 2);
+    assert_eq!(spec.menu_digest(), MenuId::SmallV1.digest().to_string());
     println!("resolved_micro={}", serde_json::to_string(&spec).unwrap());
 }
 
@@ -171,8 +174,8 @@ fn semantic_hash() {
         blake3::hash(LOCAL12.as_bytes()).to_hex().as_str()
     );
 
-    // Milestone 1 fixture bytes are retained verbatim; schema 2 changes the
-    // version field and appends the six independently encoded chance IDs.
+    // Milestone 1 fixture bytes are retained verbatim. Schema 2 changes the
+    // version and appends six chance IDs; schema 3 appends the menu digest.
     const HISTORICAL_SCHEMA_1: &str = concat!(
         "72696e6e6567616e2d6578706572696d656e740001000000400000000000000062306438303139373130376139613663",
         "666334303136663233613934636661623530336639616432636365626466393733653032396462623264626462663131",
@@ -206,14 +209,33 @@ fn semantic_hash() {
         expected.extend_from_slice(&(id.len() as u64).to_le_bytes());
         expected.extend_from_slice(id.as_bytes());
     }
+    assert_eq!(
+        blake3::hash(&expected).to_hex().as_str(),
+        "08aa010c371e4789c6d95114df9a3e30b12bafe9cc076abbc0f2ef7ac9ef51e4"
+    );
+    let schema_2 = expected.clone();
+    expected[schema_offset..schema_offset + 4].copy_from_slice(&3_u32.to_le_bytes());
+    let digest = "b39c8db4ccf6f4bbd42a30a4d178a4709f206137d7814aed825918200ac811d1";
+    assert_eq!(MenuId::SmallV1.digest().to_string(), digest);
+    assert_eq!(first.menu_digest(), digest);
+    expected.extend_from_slice(&(digest.len() as u64).to_le_bytes());
+    expected.extend_from_slice(digest.as_bytes());
     assert_eq!(first.canonical_bytes(), expected);
     assert_eq!(
         first.experiment_fingerprint(),
-        "08aa010c371e4789c6d95114df9a3e30b12bafe9cc076abbc0f2ef7ac9ef51e4"
+        "cca3bd4531ece0cd1c584781920222c3db1bd831adbcbf034a7346384b9b1ce0"
     );
 
     println!(
         "canonical_schema_2={}",
+        schema_2
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join("")
+    );
+    println!(
+        "canonical_schema_3={}",
         first
             .canonical_bytes()
             .iter()
@@ -231,8 +253,10 @@ fn semantic_hash() {
     );
     println!("local12_source_hash={}", first.input_digest());
     println!("reordered_source_hash={}", reordered.input_digest());
-    fs::write(&path, LOCAL12.replace("M-small-v1", "M-large-v1")).unwrap();
-    assert_eq!(resolve_config(&path, &host()).unwrap_err().exit_code(), 2);
+    for invalid_menu in ["M-large-v1", MenuId::WideV1.name()] {
+        fs::write(&path, LOCAL12.replace(MenuId::SmallV1.name(), invalid_menu)).unwrap();
+        assert_eq!(resolve_config(&path, &host()).unwrap_err().exit_code(), 2);
+    }
 
     fs::write(&path, LOCAL12.replace("seed = 17", "seed = 18")).unwrap();
     assert_ne!(

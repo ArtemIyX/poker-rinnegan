@@ -1,0 +1,15 @@
+[package]
+name = "rinnegan-abstraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rinnegan-cards = { path = "../cards" }
+rinnegan-game = { path = "../game" }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+toml.workspace = true

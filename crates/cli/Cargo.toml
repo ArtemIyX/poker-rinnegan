@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
+rinnegan-abstraction = { path = "../abstraction" }
 rinnegan-game = { path = "../game" }
 rinnegan-cards = { path = "../cards" }
 serde.workspace = true

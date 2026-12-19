@@ -3,6 +3,8 @@ use serde::Serialize;
 
 use crate::limits::{BudgetLedger, HostLimits};
 
+pub(crate) const FINGERPRINT_SCHEMA: u32 = 3;
+
 /// The validated configuration, with identity independent of host and output paths.
 #[derive(Debug, Serialize)]
 pub struct RunSpec {
@@ -18,6 +20,7 @@ pub struct RunSpec {
     pub(crate) rules_fingerprint: String,
     pub(crate) game: GameSpec,
     pub(crate) menu: String,
+    pub(crate) menu_digest: String,
     pub(crate) buckets: [u32; 3],
     pub(crate) recall: String,
     pub(crate) artifact: ArtifactIdentity,
@@ -31,6 +34,9 @@ pub struct RunSpec {
 impl RunSpec {
     pub fn experiment_fingerprint(&self) -> &str {
         &self.experiment_fingerprint
+    }
+    pub fn menu_digest(&self) -> &str {
+        &self.menu_digest
     }
     pub fn chance_identity(&self) -> ChanceIdentity {
         self.chance
@@ -98,7 +104,8 @@ pub struct StorageSpec {
     pub(crate) min_free_bytes: u64,
 }
 
-/// Schema 2 retains the schema-1 field order and appends the six chance identifiers.
+/// Schema 3 retains the schema-2 field order and appends the lowercase menu
+/// digest. Schema 2 introduced the six chance identifiers.
 /// Numeric fields are little-endian and strings are length-prefixed UTF-8.
 /// Paths, probe results and display/run IDs are intentionally excluded.
 pub(crate) fn fingerprint(spec: &RunSpec) -> String {
@@ -172,5 +179,6 @@ fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
     ] {
         string(&mut hash, value);
     }
+    string(&mut hash, &spec.menu_digest);
     hash
 }
