@@ -1,4 +1,4 @@
-"""Milestone 7 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 8 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -69,6 +69,16 @@ PHASE13_MARKERS = {
     "split_run": "PHASE13_SPLIT_RUN",
     "bad_resume": "PHASE13_BAD_RESUME",
     "independent_play": "PHASE13_INDEPENDENT_PLAY",
+}
+PHASE14_MARKERS = {
+    "collision": "PHASE14_COLLISION",
+    "worker_remap": "PHASE14_WORKER_REMAP",
+    "field_limit": "PHASE14_FIELD_LIMIT",
+}
+PHASE15_MARKERS = {
+    "map_parity": "PHASE15_MAP_PARITY",
+    "last_slot": "PHASE15_LAST_SLOT",
+    "shard_skew": "PHASE15_SHARD_SKEW",
 }
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
@@ -1002,6 +1012,215 @@ def compare_micro_round_trip(windows, linux):
     return {field: left[field] for field in fields}
 
 
+def resident_receipt(output, reference, measure_only, imported=False):
+    receipt = object_receipt(output, "bounded resident store")
+    boundary = reference["boundary_120"]
+    if receipt["status"] != "ok" or receipt["backend"] != "resident-v1" or receipt["measure_only"] != measure_only:
+        raise RuntimeError("resident run did not complete with the requested backend")
+    if receipt["checkpoint_published"]:
+        raise RuntimeError("resident experiment must not publish a checkpoint")
+    if receipt["passes_this_invocation"] != (72 if imported else 120):
+        raise RuntimeError("incorrect resident execution boundary")
+    require_matching(receipt["last_durable_pass"], 48 if imported else None, "resident durable input boundary")
+    require_matching(receipt["imported_logical_digest"],
+                     reference["boundary_48"]["logical_digest"] if imported else None,
+                     "resident imported logical identity")
+    if not re.fullmatch(r"[0-9a-f]{64}", receipt["native_state_digest"]):
+        raise RuntimeError("invalid native store digest")
+    for field in ("next_pass", "seat_passes", "counters", "next_deal"):
+        require_matching(receipt[field], boundary[field], f"resident/reference {field}")
+    if receipt["rows"] != 277 or receipt["slots"] != 705:
+        raise RuntimeError("resident row or initialized span count differs from accepted micro reference")
+    if measure_only:
+        if any(receipt[field] is not None for field in ("logical_digest", "policy_digest", "policy_checksum")):
+            raise RuntimeError("standalone measurement used a reference expansion")
+        if receipt["external_memory"]["comparison_reference_map_bytes"] != 0:
+            raise RuntimeError("standalone measurement allocated an expanded comparison map")
+    else:
+        require_matching(receipt["logical_digest"], boundary["logical_digest"], "expanded resident logical digest")
+        require_matching(receipt["policy_digest"], reference["policy_export"]["policy_digest"], "resident policy bits")
+        require_matching(receipt["policy_checksum"], reference["policy_export"]["file_checksum"], "resident policy file checksum")
+    store = receipt["store"]
+    require_matching(store["physical_digest"], receipt["native_state_digest"], "native store identity")
+    if store["next_pass"] != 120 or store["generation"] != 120 or store["rows"] != 277 or store["payload_slots"] != 705:
+        raise RuntimeError("resident store metadata disagrees with trainer boundary")
+    if sum(store["occupancy"]) != store["rows"] or any(
+        count * 10 > store["slots_per_shard"] * 8 for count in store["occupancy"]
+    ):
+        raise RuntimeError("resident shard occupancy exceeds capacity")
+    warnings = [i for i, count in enumerate(store["occupancy"]) if count * 10 >= store["slots_per_shard"] * 7]
+    require_matching(store["warn_shards"], warnings, "resident shard occupancy warnings")
+    histogram = store["probe_histogram"]
+    if len(histogram) != 17 or sum(histogram) != store["hits"] + store["misses"]:
+        raise RuntimeError("resident probe histogram does not cover all recorded probes")
+    if store["max_probe"] > store["slots_per_shard"] or store["probes"] < sum(
+        length * count for length, count in enumerate(histogram)
+    ):
+        raise RuntimeError("resident probe distribution violates fixed shard bounds")
+    categories = {"payload", "index", "history", "average", "cards", "workers", "merge", "other"}
+    reserved = store["reserved"]
+    if set(reserved) != categories or sum(reserved.values()) != 64 * 2**20:
+        raise RuntimeError("resident reservation ledger differs from micro")
+    for costs in (store["allocated"], store["live"], receipt["peak_category_charge"]):
+        if set(costs) != categories or any(not 0 <= costs[key] <= reserved[key] for key in categories):
+            raise RuntimeError("resident category accounting exceeds reservation")
+    if store["live"]["payload"] != 705 * 8 or store["live"]["average"] != 0:
+        raise RuntimeError("resident active payload accounting mismatch")
+    if imported and receipt["external_memory"]["restore_overlap_charge"] <= 0:
+        raise RuntimeError("resident restore peak lacks transient overlap accounting")
+    return receipt
+
+
+def verify_resident_store(evidence, source, executable, env):
+    args = ("cargo", "test", "--release", "--locked", "-p", "rinnegan-trainer", "--test", "resident_parity")
+    evidence.run("resident-parity-list", (*args, "--", "--list"), cwd=source, env=env)
+    output = evidence.run("resident-parity", (*args, "--", "--nocapture"), cwd=source, env=env)
+    parity = json_marker(output, "RESIDENT_PARITY")
+    if not isinstance(parity, dict) or not parity:
+        raise RuntimeError("missing independent resident parity evidence")
+    canonical_json(parity)
+
+    reference = json.loads((evidence.path / "micro-round-trip.json").read_text(encoding="utf-8"))
+    require_matching(parity["pass_digests"], [row["logical_digest"] for row in reference["pass_reports"]],
+                     "every resident commit against the serial CLI oracle")
+    require_matching(parity["trace_digests"], [row["report"]["trace_digest"] for row in reference["pass_reports"]],
+                     "every resident pass trace against the serial CLI oracle")
+    require_matching(parity["policy_digest"], reference["policy_export"]["policy_digest"], "resident parity policy digest")
+    require_matching(parity["next_deal"], reference["boundary_120"]["next_deal"], "resident parity next deal")
+    checkpoint = evidence.path / "serial-micro" / "boundary-48" / "checkpoints" / "gen-000048.bin"
+    require_matching(sha256(checkpoint), "9b09fd28bbda055c919f14b91eebc11f92b7d8e83111ffe13c2dab6c432b4cb7",
+                     "accepted Milestone 7 boundary-48 checkpoint")
+    require_matching(reference["boundary_48"]["logical_digest"],
+                     "d026a960dc47c553cdcc791bacfbb381195a24f2d29248cbac1ea03d45f510a4",
+                     "accepted Milestone 7 boundary-48 digest")
+    require_matching(reference["boundary_120"]["logical_digest"],
+                     "9393318721663fac9772592d187b8c41c23ec028e191a56f53614ac19e987645",
+                     "accepted Milestone 7 boundary-120 digest")
+    require_matching(reference["checkpoint_sha256"], "7ef290ebd3433c09ff5bdf0eaecc420afee7b771a639ac3fbdccff2ecac07170",
+                     "accepted Milestone 7 final checkpoint")
+    require_matching(reference["policy_sha256"], "35a1a23dc361c399bc69f85ad998cc874add3b6f9896c78b6b472cae62af6f4d",
+                     "accepted Milestone 7 policy bytes")
+    fixture = evidence.path / "resident-fixture"
+    model = evidence.path / "card-artifacts" / "micro" / "build-1"
+    config = setup_micro_fixture(source, fixture, model)
+    before = inventory(fixture)
+    checkpoint_before = sha256(checkpoint)
+    environment_bytes = tomllib.loads(config.read_text(encoding="utf-8"))["memory"]["environment_mib"] * 2**20
+    results = {}
+    for label, flags, measure_only in (
+        ("resident-uninterrupted", (), False),
+        ("resident-import-48", ("--import-checkpoint", checkpoint), False),
+        ("resident-measure-120", ("--measure-only",), True),
+        ("resident-measure-import", ("--import-checkpoint", checkpoint, "--measure-only"), True),
+    ):
+        result = evidence.run(label, (
+            executable, "resident", "--config", config, *flags,
+        ), cwd=fixture, sample_memory=True)
+        results[label] = resident_receipt(result, reference, measure_only, imported="import" in label)
+        measurement = json.loads((evidence.path / f"{label}.json").read_text(encoding="utf-8"))["process_memory"]
+        if not 0 < measurement["sampled_peak_working_set_bytes"] <= environment_bytes:
+            raise RuntimeError(f"{label} process memory observation missing or exceeds fixture environment")
+
+    for normal, measured in (("resident-uninterrupted", "resident-measure-120"),
+                             ("resident-import-48", "resident-measure-import")):
+        for field in ("native_state_digest", "trace_digest", "next_deal", "counters"):
+            require_matching(results[normal][field], results[measured][field], f"{normal} measurement parity")
+    empty = object_receipt(evidence.run("resident-capacity-baseline", (
+        executable, "resident", "--config", config, "--payload-slots", "1",
+        "--until-pass", "0", "--measure-only",
+    ), cwd=fixture), "resident capacity baseline")
+    if empty["next_pass"] != 0 or empty["rows"] != 0 or empty["slots"] != 0:
+        raise RuntimeError("resident refusal baseline is not empty")
+    failure = evidence.run("resident-capacity-refusal", (
+        executable, "resident", "--config", config, "--payload-slots", "1",
+    ), cwd=fixture, expected=3, sample_memory=True)
+    if not failure.startswith("CAPACITY: "):
+        raise RuntimeError("expected classified resident capacity refusal")
+    rejection = object_receipt(failure.removeprefix("CAPACITY: "), "resident capacity refusal")
+    if (rejection["code"] != "CAPACITY" or rejection["component"] != "payload"
+            or rejection["attempted_pass"] != 0 or rejection["last_committed_pass"] != 0
+            or rejection["last_durable_pass"] is not None or rejection["checkpoint_published"]
+            or rejection["available"] != 1 or rejection["required"] <= rejection["available"]):
+        raise RuntimeError("unclassified or inconsistent failed resident commit")
+    require_matching(rejection["last_state_digest"], empty["native_state_digest"],
+                     "resident capacity refusal leaves native state unchanged")
+    require_matching(rejection["last_rows"], empty["rows"], "resident refusal leaves row count unchanged")
+    require_matching(rejection["last_payload_slots"], empty["slots"], "resident refusal leaves payload cursor unchanged")
+    require_matching(rejection["last_prefix_count"], empty["store"]["prefix_count"],
+                     "resident refusal leaves prefix cursor unchanged")
+    require_matching(before, inventory(fixture), "resident operations preserve fixture input bytes")
+    require_matching(checkpoint_before, sha256(checkpoint), "resident import preserves reference checkpoint")
+    pressure_fixture = evidence.path / "resident-worker-pressure"
+    pressure_config = setup_micro_fixture(source, pressure_fixture, model)
+    input_text = pressure_config.read_text(encoding="utf-8")
+    if input_text.count("workers_mib = 8") != 1 or input_text.count("other_mib = 8") != 1:
+        raise RuntimeError("unexpected worker pressure fixture layout")
+    # Keep the 64 MiB reservation total while forcing traversal scratch below
+    # the fixed depth allowance. No training schedule or artifact is changed.
+    pressure_config.write_text(input_text.replace("workers_mib = 8", "workers_mib = 1")
+                               .replace("other_mib = 8", "other_mib = 15"), encoding="utf-8")
+    pressure_before = inventory(pressure_fixture)
+    worker_output = evidence.run("resident-worker-scratch-refusal", (
+        executable, "resident", "--config", pressure_config, "--measure-only",
+    ), cwd=pressure_fixture, expected=3)
+    if not worker_output.startswith("CAPACITY: "):
+        raise RuntimeError("expected classified worker scratch refusal")
+    worker_rejection = object_receipt(worker_output.removeprefix("CAPACITY: "), "resident worker scratch refusal")
+    if (worker_rejection["code"] != "CAPACITY" or worker_rejection["component"] != "scratch bytes"
+            or worker_rejection["last_committed_pass"] != 0
+            or worker_rejection["attempted_pass"] != 0 or worker_rejection["checkpoint_published"]
+            or worker_rejection["available"] != 2**20
+            or worker_rejection["required"] <= worker_rejection["available"]):
+        raise RuntimeError("worker scratch refusal lacks exact capacity quantities")
+    require_matching(pressure_before, inventory(pressure_fixture), "worker refusal preserves fixture")
+    evidence.write_json("resident-store.json", {
+        "parity": parity,
+        "reference_checkpoint_sha256": checkpoint_before,
+        "fixture_inventory": before,
+        "resident_runs": results,
+        "capacity_failure": rejection,
+        "worker_capacity_failure": worker_rejection,
+        "worker_pressure_inventory": pressure_before,
+    })
+
+
+def compare_resident_store(windows, linux):
+    left, right = [
+        json.loads((directory / "resident-store.json").read_text(encoding="utf-8"))
+        for directory in (windows, linux)
+    ]
+    require_matching(left["parity"], right["parity"], "Windows/Linux live independent resident parity")
+    require_matching(left["reference_checkpoint_sha256"], right["reference_checkpoint_sha256"],
+                     "Windows/Linux accepted reference checkpoint")
+    for directory, receipt in ((windows, left), (linux, right)):
+        require_matching(inventory(directory / "resident-fixture"), receipt["fixture_inventory"],
+                         "archived resident fixture")
+        checkpoint = directory / "serial-micro" / "boundary-48" / "checkpoints" / "gen-000048.bin"
+        require_matching(sha256(checkpoint), receipt["reference_checkpoint_sha256"],
+                         "archived resident import source")
+    fields = ("status", "next_pass", "seat_passes", "counters", "rows", "slots", "next_deal",
+              "logical_digest", "policy_digest", "policy_checksum", "native_state_digest", "trace_digest",
+              "imported_logical_digest", "experiment_fingerprint", "resolved")
+    require_matching(left["capacity_failure"], right["capacity_failure"], "Windows/Linux capacity refusal")
+    require_matching(left["worker_capacity_failure"], right["worker_capacity_failure"], "Windows/Linux worker scratch refusal")
+    for directory, receipt in ((windows, left), (linux, right)):
+        require_matching(inventory(directory / "resident-worker-pressure"),
+                         receipt["worker_pressure_inventory"], "archived worker pressure fixture")
+    compared = {}
+    for label, first in left["resident_runs"].items():
+        second = right["resident_runs"][label]
+        compared[label] = {field: first[field] for field in fields}
+        require_matching(compared[label], {field: second[field] for field in fields}, f"Windows/Linux {label}")
+        metrics = ("generation", "next_pass", "rows", "payload_slots", "prefix_count",
+                   "occupancy", "slots_per_shard", "warn_shards", "probes", "collisions", "hits", "misses",
+                   "max_probe", "probe_histogram")
+        for field in metrics:
+            require_matching(first["store"][field], second["store"][field], f"{label} {field}")
+    if set(left["resident_runs"]) != set(right["resident_runs"]):
+        raise RuntimeError("missing standalone resident runs")
+    return {"parity": left["parity"], "runs": compared}
+
+
 def native(evidence, local12=False, restricted_reference=None):
     if restricted_reference is not None:
         output = evidence.run("restricted-design-reference", ("node", restricted_reference.resolve()))
@@ -1164,6 +1383,13 @@ def native(evidence, local12=False, restricted_reference=None):
             evidence, source, env, "phase_12", "rinnegan-trainer", PHASE12_MARKERS,
         )
         verify_micro_round_trip(evidence, source, executable, env)
+        verify_milestone_phase(
+            evidence, source, env, "phase_14", "rinnegan-store", PHASE14_MARKERS,
+        )
+        verify_milestone_phase(
+            evidence, source, env, "phase_15", "rinnegan-store", PHASE15_MARKERS,
+        )
+        verify_resident_store(evidence, source, executable, env)
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
@@ -1208,7 +1434,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-07"
+    image = "rinnegan:milestone-08"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -1311,6 +1537,7 @@ def compare(evidence, windows, linux, container):
     for suite, markers in (
         ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
+        ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1355,6 +1582,8 @@ def compare(evidence, windows, linux, container):
         "abstraction_vectors": abstraction_vectors,
         "milestone_06_vectors": {key: milestone_vectors[key] for key in ("phase_10", "phase_11")},
         "milestone_07_vectors": {key: milestone_vectors[key] for key in ("phase_12", "phase_13")},
+        "milestone_08_vectors": {key: milestone_vectors[key] for key in ("phase_14", "phase_15")},
+        "resident_store": compare_resident_store(windows, linux),
         "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,

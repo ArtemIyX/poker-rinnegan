@@ -1,11 +1,11 @@
-# Milestone 7 local verification receipts
+# Milestone 8 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
 ```sh
-python scripts/verification/verify.py native --local12 --out target/verification/milestone-07-windows
-python scripts/verification/verify.py native --out target/verification/milestone-07-linux
-python scripts/verification/verify.py docker --out target/verification/milestone-07-docker
+python scripts/verification/verify.py native --local12 --out target/verification/milestone-08-windows
+python scripts/verification/verify.py native --out target/verification/milestone-08-linux
+python scripts/verification/verify.py docker --out target/verification/milestone-08-docker
 ```
 
 Run native verification with `--local12` on a host admitted for the 2 GiB local12 card stage. Its two complete local12 artifact builds can be expensive. Full-profile admission still requires the 48 GiB environment reservation and is recorded separately in the card receipts. The other native host can run the standard micro verification. Final platform comparison requires both native micro receipts and the complete local12 artifact evidence from at least one host.
@@ -41,12 +41,24 @@ cargo test --locked -p rinnegan-trainer --test phase_13 -- --list
 cargo test --release --locked -p rinnegan-trainer --test phase_13 -- --nocapture
 ```
 
+Phase 14 and Phase 15 follow the serial micro regression. The native harness requires the six new named store scenarios, then runs the live trainer resident-parity test. It verifies the recreated Milestone 7 boundary-48 and final checkpoint/policy bytes against the accepted hashes, and independently imports the exact boundary-48 checkpoint into a new resident store. The resident and reference walkers each read their own committed regrets and generate their own updates. Their expanded logical and current-policy digests must match across 120 commits and across Windows/Linux.
+
+Standalone resident commands run in separate processes, with no comparison map in their training path. The endpoint parity runs explicitly expand only after training. The `--measure-only` runs omit that expansion to capture standalone working-set observations, including a separate legacy checkpoint restore measurement and its temporary overlap. Every run reports per-category reservations, allocated/live data, transient preparation and restore charges, and shard occupancy/probe metrics. A one-slot payload capacity probe must fail with exit 3 and preserve all fixture inputs. The prior 48 GiB full-profile admission gate and constrained Docker refusal remain unchanged.
+
+```sh
+cargo test --locked -p rinnegan-store --test phase_14 -- --list
+cargo test --release --locked -p rinnegan-store --test phase_14 -- --nocapture
+cargo test --locked -p rinnegan-store --test phase_15 -- --list
+cargo test --release --locked -p rinnegan-store --test phase_15 -- --nocapture
+cargo test --release --locked -p rinnegan-trainer --test resident_parity -- --nocapture
+```
+
 Raw command receipts retain machine-specific timings and sampled OS process working-set high-water marks for card commands at 100 ms intervals. The local12 experiment requires an observed peak at most 2 GiB. Sampling can miss an increase at process exit, so the model's allocation reservation remains a separate bound. Phase 10 assignments and Phase 11 named test markers use deterministic JSON evidence, while cache latency markers and production sizing elapsed time remain separate.
 
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-07-windows --linux target/verification/milestone-07-linux --docker target/verification/milestone-07-docker --out target/verification/milestone-07-parity
+python scripts/verification/verify.py compare --windows target/verification/milestone-08-windows --linux target/verification/milestone-08-linux --docker target/verification/milestone-08-docker --out target/verification/milestone-08-parity
 ```
 
 The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
