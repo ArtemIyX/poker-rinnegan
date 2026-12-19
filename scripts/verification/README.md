@@ -1,11 +1,11 @@
-# Milestone 6 local verification receipts
+# Milestone 7 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
 ```sh
-python scripts/verification/verify.py native --local12 --out target/verification/milestone-06-windows
-python scripts/verification/verify.py native --out target/verification/milestone-06-linux
-python scripts/verification/verify.py docker --out target/verification/milestone-06-docker
+python scripts/verification/verify.py native --local12 --out target/verification/milestone-07-windows
+python scripts/verification/verify.py native --out target/verification/milestone-07-linux
+python scripts/verification/verify.py docker --out target/verification/milestone-07-docker
 ```
 
 Run native verification with `--local12` on a host admitted for the 2 GiB local12 card stage. Its two complete local12 artifact builds can be expensive. Full-profile admission still requires the 48 GiB environment reservation and is recorded separately in the card receipts. The other native host can run the standard micro verification. Final platform comparison requires both native micro receipts and the complete local12 artifact evidence from at least one host.
@@ -30,12 +30,23 @@ Native Phase 10 acceptance discovers and runs the three named release tests. The
 
 Phase 11 follows Phase 10 and runs the three named release tests. On the host containing the design reference, pass `--restricted-reference PATH` to archive the independent Node output and check the two reference counts and 50-bucket GiB displays. The production size command captures both real menus with a deterministic 10,000-node cap, 120-second time cap and 16 MiB memo cap per menu. Reports retain completion status, partial counts, frontier, limits, and capacity estimates. A node-limited report provides reproducible partial evidence; a time-limited report records the actual incomplete result. A partial count cannot establish dense or sparse fit. A disposable suffix undercount probe requires the tiny-tree equality gate to detect counting a shared suffix only once, then restores the source and reruns the gate.
 
+Phase 12 and Phase 13 follow Phase 11. The native harness requires all six named tests and runs true CLI processes for uninterrupted 120 passes, 48 passes, a zero-work restore, then 72 additional passes. It compares the ordered deterministic pass reports at every boundary, initial six public traces, final checkpoint bytes, policy bytes, exact logical state, counters and the next deal. It archives the unchanged boundary-48 run before resuming. The harness also flips a finite regret bit and confirms refusal, restoration and an unchanged failed-run inventory. Identical policy export is idempotent and an attempted export over a checkpoint must refuse without changing any run files. Both final run directories are moved to an evidence archive before independent play starts from a separate fixture with only configuration, rules, model and policy. The fixture must remain byte-identical across two fixed independent deals. One exercises postflop betting and the other a learned nonuniform exact row. Platform comparison revalidates the archived files and every pass report. Full local12 training is outside this micro fixture.
+
+For focused training and round-trip tests, run the phases in order:
+
+```sh
+cargo test --locked -p rinnegan-trainer --test phase_12 -- --list
+cargo test --release --locked -p rinnegan-trainer --test phase_12 -- --nocapture
+cargo test --locked -p rinnegan-trainer --test phase_13 -- --list
+cargo test --release --locked -p rinnegan-trainer --test phase_13 -- --nocapture
+```
+
 Raw command receipts retain machine-specific timings and sampled OS process working-set high-water marks for card commands at 100 ms intervals. The local12 experiment requires an observed peak at most 2 GiB. Sampling can miss an increase at process exit, so the model's allocation reservation remains a separate bound. Phase 10 assignments and Phase 11 named test markers use deterministic JSON evidence, while cache latency markers and production sizing elapsed time remain separate.
 
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-06-windows --linux target/verification/milestone-06-linux --docker target/verification/milestone-06-docker --out target/verification/milestone-06-parity
+python scripts/verification/verify.py compare --windows target/verification/milestone-07-windows --linux target/verification/milestone-07-linux --docker target/verification/milestone-07-docker --out target/verification/milestone-07-parity
 ```
 
 The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.

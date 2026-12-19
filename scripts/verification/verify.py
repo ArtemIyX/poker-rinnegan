@@ -1,4 +1,4 @@
-"""Milestone 6 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 7 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,6 +60,16 @@ PHASE11_MARKERS = {
     "restricted": "PHASE11_RESTRICTED",
     "overflow": "PHASE11_OVERFLOW",
 }
+PHASE12_MARKERS = {
+    "rotation": "PHASE12_ROTATION",
+    "read_miss": "PHASE12_READ_MISS",
+    "replay_pass": "PHASE12_REPLAY_PASS",
+}
+PHASE13_MARKERS = {
+    "split_run": "PHASE13_SPLIT_RUN",
+    "bad_resume": "PHASE13_BAD_RESUME",
+    "independent_play": "PHASE13_INDEPENDENT_PLAY",
+}
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
     "--max-memo-bytes", "16777216",
@@ -66,7 +77,8 @@ SIZING_LIMITS = (
 
 
 def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def peak_working_set(pid):
@@ -721,6 +733,275 @@ def verify_sizing(evidence, source, executable, local12):
     evidence.write_json("sizing-reports.json", reports)
 
 
+def inventory(directory):
+    return {
+        path.relative_to(directory).as_posix(): sha256(path)
+        for path in sorted(directory.rglob("*")) if path.is_file()
+    }
+
+
+def setup_micro_fixture(source, destination, model_directory):
+    (destination / "configs" / "rules").mkdir(parents=True)
+    shutil.copy2(source / "configs" / "micro-r0.toml", destination / "configs" / "micro-r0.toml")
+    shutil.copy2(source / "configs" / "rules" / "sixmax-v1.toml",
+                 destination / "configs" / "rules" / "sixmax-v1.toml")
+    shutil.copytree(model_directory, destination / "data" / "cards" / "micro")
+    return destination / "configs" / "micro-r0.toml"
+
+
+def training_receipt(output, boundary):
+    receipt = object_receipt(output, "micro training/resume")
+    if receipt["status"] != "ok" or receipt["next_pass"] != boundary:
+        raise RuntimeError(f"unexpected committed boundary: {boundary}")
+    expected_seats = [boundary // 6 + int(seat < boundary % 6) for seat in range(6)]
+    if receipt["seat_passes"] != expected_seats:
+        raise RuntimeError("incorrect round-robin seat passes")
+    if not re.fullmatch(r"[0-9a-f]{64}", receipt["logical_digest"]):
+        raise RuntimeError("invalid logical state digest")
+    if not receipt["next_deal"] or not receipt["counters"]:
+        raise RuntimeError("missing deterministic run state")
+    fields = ("next_pass", "seat_passes", "logical_digest", "next_deal", "counters")
+    return {key: receipt[key] for key in fields}
+
+
+def read_pass_reports(run, boundary):
+    reports = []
+    for pass_id in range(boundary):
+        path = run / "diagnostics" / f"pass-{pass_id:06}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["next_pass"] != pass_id + 1 or not re.fullmatch(r"[0-9a-f]{64}", data["logical_digest"]):
+            raise RuntimeError(f"invalid pass evidence: {pass_id}")
+        canonical_json(data)
+        reports.append(data)
+    if len(list((run / "diagnostics").glob("pass-*.json"))) != boundary:
+        raise RuntimeError("extra or missing pass diagnostics")
+    return reports
+
+
+def compare_pass_reports(left, right, description):
+    if len(left) != len(right):
+        raise RuntimeError(f"pass evidence length mismatch: {description}")
+    for pass_id, (a, b) in enumerate(zip(left, right)):
+        require_matching(a, b, f"{description}, first differing pass {pass_id}")
+
+
+def check_independent_play(play, require_exact=False):
+    if play["source_boundary"] != 120 or len(play["final_stacks"]) != 6 or len(play["utilities"]) != 6:
+        raise RuntimeError("incorrect independent play boundary or seat count")
+    if sum(play["final_stacks"]) != 60_000 or sum(play["utilities"]) != 0:
+        raise RuntimeError("independent play violates chip conservation")
+    if [stack - 10_000 for stack in play["final_stacks"]] != play["utilities"]:
+        raise RuntimeError("independent play utilities do not match stacks")
+    if not play["actions"] or play["action_count"] != len(play["actions"]):
+        raise RuntimeError("missing independent play action trace")
+    for action in play["actions"]:
+        ordinal = action["ordinal"]
+        if not 0 <= ordinal < len(action["actions"]) or action["chosen"] != action["actions"][ordinal]:
+            raise RuntimeError("independent play choice does not match exact action ordinal")
+    if require_exact and not any(
+        action["category"] == "Exact" and len(set(action["probabilities"])) > 1
+        for action in play["actions"]
+    ):
+        raise RuntimeError("independent play did not exercise a learned nonuniform exact row")
+    if len(play["coverage"]) != 4:
+        raise RuntimeError("missing independent play street coverage")
+    for street in play["coverage"]:
+        denominator = street["exact"] + street["unseen_history"] + street["unseen_bucket"]
+        expected_rate = street["exact"] / denominator if denominator else None
+        if street["rate"] != expected_rate:
+            raise RuntimeError("incorrect independent play coverage denominator")
+    return play
+
+
+def verify_micro_round_trip(evidence, source, executable, env):
+    root = evidence.path / "serial-micro"
+    root.mkdir()
+    model_directory = evidence.path / "card-artifacts" / "micro" / "build-1"
+    card_reports = json.loads((evidence.path / "card-artifact-vectors.json").read_text(encoding="utf-8"))
+    accepted = "4b389f854d201be83b17490def1ca99010519d45d4dd075fcccd9a5a64e80d04"
+    if card_reports["micro"][0]["artifact_identity"] != accepted:
+        raise RuntimeError("serial training requires the accepted Milestone 6 micro artifact")
+    a_config = setup_micro_fixture(source, root / "uninterrupted", model_directory)
+    b_config = setup_micro_fixture(source, root / "restarted", model_directory)
+    a_run = root / "uninterrupted" / "runs" / "micro-r0-seed17"
+    b_run = root / "restarted" / "runs" / "micro-r0-seed17"
+    a = training_receipt(evidence.run("micro-train-120", (
+        executable, "train", "--config", a_config,
+    ), cwd=a_config.parent.parent, sample_memory=True), 120)
+    environment_bytes = tomllib.loads(a_config.read_text(encoding="utf-8"))["memory"]["environment_mib"] * 2**20
+    working_set = json.loads((evidence.path / "micro-train-120.json").read_text(encoding="utf-8"))["process_memory"]
+    if not 0 < working_set["sampled_peak_working_set_bytes"] <= environment_bytes:
+        raise RuntimeError("serial training process memory observation missing or exceeds fixture environment")
+    a_passes = read_pass_reports(a_run, 120)
+    verify_milestone_phase(
+        evidence, source, env, "phase_13", "rinnegan-trainer", PHASE13_MARKERS,
+    )
+    b1 = training_receipt(evidence.run("micro-train-48", (
+        executable, "train", "--config", b_config, "--until-pass", "48",
+    ), cwd=b_config.parent.parent, sample_memory=True), 48)
+    b1_passes = read_pass_reports(b_run, 48)
+    compare_pass_reports(a_passes[:48], b1_passes, "initial 48 passes")
+    require_matching(b1, {key: a_passes[47][key] for key in b1}, "committed boundary 48")
+    before = inventory(b_run)
+    restored = training_receipt(evidence.run("micro-resume-zero", (
+        executable, "resume", "--run", b_run, "--additional-epochs", "0",
+    ), cwd=b_config.parent.parent, sample_memory=True), 48)
+    require_matching(b1, restored, "zero-work restore")
+    require_matching(before, inventory(b_run), "zero-work generation and file inventory")
+    # Keep the actual boundary-48 generation, config and model before further work.
+    shutil.copytree(b_run, root / "boundary-48")
+    probe = root / "checkpoint-corruption-probe"
+    shutil.copytree(b_run, probe)
+    checkpoint = probe / "checkpoints" / "gen-000048.bin"
+    with checkpoint.open("r+b") as stream:
+        # The final payload field is the last binary64 regret; toggle its
+        # low mantissa bit before the 32-byte checksum so it stays finite.
+        offset = checkpoint.stat().st_size - 32 - 8
+        stream.seek(offset)
+        original_byte = stream.read(1)
+        if len(original_byte) != 1:
+            raise RuntimeError("empty checkpoint corruption fixture")
+        stream.seek(offset)
+        stream.write(bytes([original_byte[0] ^ 1]))
+    damaged = inventory(probe)
+    failure = evidence.run("micro-checkpoint-corruption-failure", (
+        executable, "resume", "--run", probe, "--additional-epochs", "1",
+    ), cwd=probe, expected=2)
+    if "CHECKPOINT" not in failure or not any(word in failure.lower() for word in ("checksum", "digest", "hash")):
+        raise RuntimeError("bad checkpoint rejected for an unexpected reason")
+    require_matching(damaged, inventory(probe), "failed restore leaves every file unchanged")
+    with checkpoint.open("r+b") as stream:
+        stream.seek(offset)
+        stream.write(original_byte)
+    recovered = training_receipt(evidence.run("micro-checkpoint-corruption-restored", (
+        executable, "resume", "--run", probe, "--additional-epochs", "0",
+    ), cwd=probe), 48)
+    require_matching(b1, recovered, "restored checkpoint state")
+    require_matching(before, inventory(probe), "restored checkpoint file inventory")
+    b = training_receipt(evidence.run("micro-resume-72", (
+        executable, "resume", "--run", b_run, "--additional-epochs", "72",
+    ), cwd=b_config.parent.parent, sample_memory=True), 120)
+    b_passes = read_pass_reports(b_run, 120)
+    compare_pass_reports(a_passes, b_passes, "uninterrupted/restarted")
+    require_matching(a, b, "committed boundary 120 and next deal")
+    a_trace = inventory(a_run / "traces")
+    if len(a_trace) != 6:
+        raise RuntimeError("expected six initial pass trace files")
+    require_matching(a_trace, inventory(b_run / "traces"), "initial six public traces")
+    a_checkpoint = a_run / "checkpoints" / "gen-000120.bin"
+    b_checkpoint = b_run / "checkpoints" / "gen-000120.bin"
+    require_matching(sha256(a_checkpoint), sha256(b_checkpoint), "final checkpoint bytes")
+    policies = []
+    exports = []
+    for label, run in (("uninterrupted", a_run), ("restarted", b_run)):
+        policy = run / "policy.f32.bin"
+        report = object_receipt(evidence.run(f"micro-export-{label}", (
+            executable, "export", "--run", run, "--policy", "current-v1",
+            "--encoding", "f32", "--output", policy,
+        ), cwd=run, sample_memory=True), "current policy export")
+        if report["next_pass"] != 120 or report["rows"] != sum(report["rows_by_street"]):
+            raise RuntimeError("export boundary or row count mismatch")
+        if not re.fullmatch(r"[0-9a-f]{64}", report["policy_digest"]):
+            raise RuntimeError("invalid policy digest")
+        exports.append({key: report[key] for key in ("next_pass", "rows", "rows_by_street",
+                                                      "policy_digest", "file_checksum")})
+        policies.append(policy)
+    policy_hash = sha256(policies[0])
+    require_matching(policy_hash, sha256(policies[1]), "current policy bytes")
+    require_matching(exports[0], exports[1], "current policy export metadata")
+    exported_inventory = inventory(a_run)
+    evidence.run("micro-export-idempotent", (
+        executable, "export", "--run", a_run, "--policy", "current-v1",
+        "--encoding", "f32", "--output", policies[0],
+    ), cwd=a_run)
+    require_matching(exported_inventory, inventory(a_run), "identical export leaves checkpoint and policy bytes unchanged")
+    collision = evidence.run("micro-export-checkpoint-refusal", (
+        executable, "export", "--run", a_run, "--policy", "current-v1",
+        "--encoding", "f32", "--output", a_checkpoint,
+    ), cwd=a_run, expected=2)
+    if "POLICY" not in collision:
+        raise RuntimeError("export overwrite refused for an unexpected reason")
+    require_matching(exported_inventory, inventory(a_run), "failed export preserves checkpoint and model bytes")
+    # Archive training state under distinct paths, so the original run paths
+    # are absent while the reader starts from its independent inputs.
+    archive = root / "training-evidence"
+    archive.mkdir()
+    for run, label in ((a_run, "uninterrupted"), (b_run, "restarted")):
+        target = archive / label
+        if not run.resolve().is_relative_to(root.resolve()) or not target.resolve().is_relative_to(root.resolve()):
+            raise RuntimeError("archive path escapes disposable fixture")
+        run.rename(target)
+    if a_run.exists() or b_run.exists():
+        raise RuntimeError("training run remained accessible in its original fixture")
+    reader = root / "isolated-reader"
+    reader_config = setup_micro_fixture(source, reader, model_directory)
+    reader_policy = reader / "policy.f32.bin"
+    shutil.copy2(archive / "uninterrupted" / "policy.f32.bin", reader_policy)
+    reader_before = inventory(reader)
+    play = check_independent_play(object_receipt(evidence.run("micro-independent-play", (
+        executable, "play", "--config", reader_config, "--policy", reader_policy,
+        "--seed", "29", "--deal-index", "0",
+    ), cwd=reader, sample_memory=True), "independent micro play"))
+    exact_play = check_independent_play(object_receipt(evidence.run("micro-independent-exact-play", (
+        executable, "play", "--config", reader_config, "--policy", reader_policy,
+        "--seed", "29", "--deal-index", "1",
+    ), cwd=reader, sample_memory=True), "independent learned-row play"), require_exact=True)
+    require_matching(reader_before, inventory(reader), "independent reader input inventory")
+    require_matching(play["policy_digest"], exports[0]["policy_digest"], "independent reader policy identity")
+    require_matching(exact_play["policy_digest"], exports[0]["policy_digest"], "independent exact policy identity")
+    resolved = []
+    for label in ("micro-train-120", "micro-train-48", "micro-resume-zero", "micro-resume-72"):
+        raw = object_receipt((evidence.path / f"{label}.log").read_text(encoding="utf-8"), label)
+        resolved.append(raw["resolved"])
+    for other in resolved[1:]:
+        require_matching(resolved[0], other, "resolved serial experiment across invocations")
+    evidence.write_json("micro-round-trip.json", {
+        "artifact_identity": accepted,
+        "resolved": resolved[0],
+        "boundary_48": b1,
+        "boundary_120": a,
+        "checkpoint_sha256": sha256(archive / "uninterrupted" / "checkpoints" / "gen-000120.bin"),
+        "policy_sha256": policy_hash,
+        "policy_export": exports[0],
+        "trace_sha256": a_trace,
+        "pass_reports": a_passes,
+        "zero_work_inventory": before,
+        "reader_input_inventory": reader_before,
+        "independent_play": play,
+        "exact_inference_play": exact_play,
+    })
+
+
+def compare_micro_round_trip(windows, linux):
+    left, right = [
+        json.loads((directory / "micro-round-trip.json").read_text(encoding="utf-8"))
+        for directory in (windows, linux)
+    ]
+    compare_pass_reports(left["pass_reports"], right["pass_reports"], "Windows/Linux serial execution")
+    fields = (
+        "artifact_identity", "resolved", "boundary_48", "boundary_120", "checkpoint_sha256",
+        "policy_sha256", "policy_export", "trace_sha256", "independent_play", "exact_inference_play",
+    )
+    for field in fields:
+        require_matching(left[field], right[field], f"Windows/Linux serial {field}")
+    for directory, receipt in ((windows, left), (linux, right)):
+        check_independent_play(receipt["independent_play"])
+        check_independent_play(receipt["exact_inference_play"], require_exact=True)
+        root = directory / "serial-micro"
+        for label in ("uninterrupted", "restarted"):
+            run = root / "training-evidence" / label
+            require_matching(sha256(run / "checkpoints" / "gen-000120.bin"),
+                             receipt["checkpoint_sha256"], f"{label} archived checkpoint bytes")
+            require_matching(sha256(run / "policy.f32.bin"),
+                             receipt["policy_sha256"], f"{label} archived policy bytes")
+            require_matching(inventory(run / "traces"), receipt["trace_sha256"], f"{label} archived traces")
+            compare_pass_reports(read_pass_reports(run, 120), receipt["pass_reports"], f"{label} archived passes")
+        require_matching(inventory(root / "boundary-48"), receipt["zero_work_inventory"], "archived boundary 48")
+        require_matching(inventory(root / "checkpoint-corruption-probe"), receipt["zero_work_inventory"], "archived restored checkpoint")
+        require_matching(inventory(root / "isolated-reader"), receipt["reader_input_inventory"], "archived reader inputs")
+    return {field: left[field] for field in fields}
+
+
 def native(evidence, local12=False, restricted_reference=None):
     if restricted_reference is not None:
         output = evidence.run("restricted-design-reference", ("node", restricted_reference.resolve()))
@@ -879,6 +1160,10 @@ def native(evidence, local12=False, restricted_reference=None):
             evidence, source, env, "phase_11", "rinnegan-cli", PHASE11_MARKERS,
         )
         verify_sizing(evidence, source, executable, local12)
+        verify_milestone_phase(
+            evidence, source, env, "phase_12", "rinnegan-trainer", PHASE12_MARKERS,
+        )
+        verify_micro_round_trip(evidence, source, executable, env)
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
@@ -923,7 +1208,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-06"
+    image = "rinnegan:milestone-07"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -1023,7 +1308,10 @@ def compare(evidence, windows, linux, container):
 
     check_abstraction_vectors(abstraction_vectors)
     milestone_vectors = {}
-    for suite, markers in (("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS)):
+    for suite, markers in (
+        ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
+        ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
+    ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
         right = read(linux, filename)
@@ -1065,7 +1353,9 @@ def compare(evidence, windows, linux, container):
         "game_vectors": game_vectors,
         "cfr_vectors": native_cfr,
         "abstraction_vectors": abstraction_vectors,
-        "milestone_06_vectors": milestone_vectors,
+        "milestone_06_vectors": {key: milestone_vectors[key] for key in ("phase_10", "phase_11")},
+        "milestone_07_vectors": {key: milestone_vectors[key] for key in ("phase_12", "phase_13")},
+        "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,
         "cfr_float_absolute_tolerance": CFR_FLOAT_TOLERANCE,
