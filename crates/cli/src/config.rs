@@ -208,6 +208,92 @@ pub fn doctor_config(path: &Path) -> Result<RunSpec, ConfigError> {
     config.admit(&HostLimits::detect()?)
 }
 
+/// Inputs to the card artifact lifecycle. Admission is independent of the
+/// presence of the target manifest; a build can replace a corrupt manifest
+/// only after its staged artifact has passed verification.
+pub(crate) struct CardBuildConfig {
+    pub profile: String,
+    pub manifest_path: std::path::PathBuf,
+    pub artifact_spec: rinnegan_abstraction::artifact::ArtifactSpec,
+    pub host: HostLimits,
+    pub full_profile_admitted: bool,
+    pub full_profile_error: Option<String>,
+}
+
+pub(crate) fn card_config(
+    path: &Path,
+    output: Option<&Path>,
+) -> Result<CardBuildConfig, ConfigError> {
+    let config = prepare(path)?;
+    card_stage_config(config, HostLimits::detect()?, output)
+}
+
+fn card_stage_config(
+    config: ValidatedConfig,
+    host: HostLimits,
+    output: Option<&Path>,
+) -> Result<CardBuildConfig, ConfigError> {
+    // The offline cards stage reserves only the card budget. Admission of
+    // the complete training profile remains a separate, stricter check.
+    let full_profile_error = config
+        .ledger
+        .admit(&host)
+        .err()
+        .map(|error| error.to_string());
+    let card_bytes = config.ledger.reservations.cards_bytes;
+    if card_bytes > host.process_bytes || card_bytes > host.environment_bytes {
+        return Err(ConfigError::HostLimit(format!(
+            "card reservation {card_bytes} exceeds effective process/environment ceiling"
+        )));
+    }
+    let (training_count, held_out_count) = match config.raw.profile.as_str() {
+        "micro" => (128, 32),
+        "local12" => (10_000, 2_000),
+        _ => return Err(ConfigError::invalid("unsupported experiment profile")),
+    };
+    let card_budget_bytes = usize::try_from(config.ledger.reservations.cards_bytes)
+        .map_err(|_| ConfigError::invalid("card reservation exceeds addressable size"))?;
+    let buckets = config.raw.abstraction.buckets;
+    let buckets = [
+        u16::try_from(buckets[0]).map_err(|_| ConfigError::invalid("invalid flop bucket count"))?,
+        u16::try_from(buckets[1]).map_err(|_| ConfigError::invalid("invalid turn bucket count"))?,
+        u16::try_from(buckets[2])
+            .map_err(|_| ConfigError::invalid("invalid river bucket count"))?,
+    ];
+    let manifest_path = output.map_or_else(
+        || config.directory.join(config.raw.abstraction.artifact),
+        Path::to_path_buf,
+    );
+    Ok(CardBuildConfig {
+        profile: config.raw.profile,
+        manifest_path,
+        host,
+        full_profile_admitted: full_profile_error.is_none(),
+        full_profile_error,
+        artifact_spec: rinnegan_abstraction::artifact::ArtifactSpec {
+            seed: config.raw.seed,
+            buckets,
+            training_count,
+            held_out_count,
+            card_budget_bytes,
+        },
+    })
+}
+
+/// Validate the profile for a bounded sizing experiment without admitting its
+/// full training reservation.
+pub(crate) fn sizing_config(
+    path: &Path,
+) -> Result<(String, ValidatedRules, [u32; 3], BudgetLedger), ConfigError> {
+    let config = prepare(path)?;
+    Ok((
+        config.raw.profile,
+        config.rules,
+        config.raw.abstraction.buckets,
+        config.ledger,
+    ))
+}
+
 fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     let bytes = fs::read(path).map_err(ConfigError::io)?;
     let input_digest = blake3::hash(&bytes).to_hex().to_string();
@@ -414,5 +500,44 @@ impl ValidatedConfig {
             };
         spec.experiment_fingerprint = manifest::fingerprint(&spec);
         Ok(spec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_card_stage_preserves_full_profile_admission() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/local12.toml");
+        let gib = 1_u64 << 30;
+        let host = HostLimits::new(40 * gib, 40 * gib);
+        let stage = card_stage_config(prepare(&path).unwrap(), host.clone(), None).unwrap();
+        assert_eq!(stage.artifact_spec.card_budget_bytes, 2 << 30);
+        assert_eq!(stage.artifact_spec.buckets, [12; 3]);
+        assert_eq!(stage.artifact_spec.training_count, 10_000);
+        assert_eq!(stage.artifact_spec.held_out_count, 2_000);
+        assert!(!stage.full_profile_admitted);
+        assert!(
+            stage
+                .full_profile_error
+                .unwrap()
+                .contains("environment budget")
+        );
+        assert!(matches!(
+            resolve_config(&path, &host),
+            Err(ConfigError::HostLimit(_))
+        ));
+
+        let constrained = HostLimits::new(gib, gib);
+        assert!(matches!(
+            card_stage_config(prepare(&path).unwrap(), constrained, None),
+            Err(ConfigError::HostLimit(_))
+        ));
+        let qualified = HostLimits::new(40 * gib, 48 * gib);
+        let stage = card_stage_config(prepare(&path).unwrap(), qualified.clone(), None).unwrap();
+        assert!(stage.full_profile_admitted);
+        assert!(stage.full_profile_error.is_none());
+        assert!(resolve_config(&path, &qualified).is_ok());
     }
 }

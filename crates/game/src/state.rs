@@ -269,6 +269,19 @@ impl PublicState {
         Ok(state)
     }
 
+    /// Checked isolated street fixture with a representative private deal.
+    /// This does not bypass the production genesis or transition rules.
+    pub fn from_bound_round_fixture(
+        rules: &ValidatedRules,
+        fixture: RoundFixture,
+        context: &HandContext,
+    ) -> Result<Self, ActionError> {
+        let mut state = Self::from_round_fixture(rules, fixture)?;
+        state.binding = Some(context.binding.clone());
+        state.check_context(context)?;
+        Ok(state)
+    }
+
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
