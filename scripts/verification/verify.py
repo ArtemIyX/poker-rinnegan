@@ -1,8 +1,9 @@
-"""Milestone 3 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 4 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,24 @@ FAILURE_TEST = "ci_deliberate_failure_probe"
 FAILURE_ASSERTION = (
     '\n#[test]\nfn ci_deliberate_failure_probe() {\n'
     '    assert!(false, "CI deliberate failure probe");\n}\n'
+)
+CFR_FLOAT_TOLERANCE = 1e-10
+CFR_PROBABILITY_TOLERANCE = 1e-12
+CFR_PROBABILITY_FIELDS = {
+    "policy", "probability", "probabilities", "mass", "trace_mass",
+    "total_mass", "opponent_reach", "chance_reach", "own_reach",
+}
+CFR_ITERATIONS = 100_000
+CFR_PHASES = (
+    ("phase_06", {"kuhn_deals", "regret_vector", "kuhn_value"}, "PHASE06_CFR"),
+    ("phase_07", {"frozen_expectation", "zero_reach", "double_weight"}, "PHASE07_CFR"),
+)
+CFR_EVIDENCE_FILES = (
+    "phase06-iterations.jsonl", "phase07-traces.json", "phase07-r0.json",
+)
+DOUBLE_WEIGHT_ORIGINAL = "let conditional_advantage = action_value - node_value;"
+DOUBLE_WEIGHT_MUTATION = (
+    "let conditional_advantage = opponent_reach * (action_value - node_value);"
 )
 
 
@@ -121,6 +140,115 @@ def json_marker(output, label):
     return value
 
 
+def compare_cfr_values(windows, linux, path="cfr", field=None):
+    """Match discrete identities exactly and compare probability and chip values separately."""
+    if type(windows) is not type(linux):
+        raise RuntimeError(f"cross-platform CFR type mismatch: {path}")
+    if isinstance(windows, float):
+        if not (math.isfinite(windows) and math.isfinite(linux)):
+            raise RuntimeError(f"nonfinite CFR evidence: {path}")
+        absolute = CFR_FLOAT_TOLERANCE
+        relative = 0.0
+        if field in CFR_PROBABILITY_FIELDS:
+            absolute = CFR_PROBABILITY_TOLERANCE
+            if not all(0 <= value <= 1 + absolute for value in (windows, linux)):
+                raise RuntimeError(f"out-of-range CFR probability: {path}")
+            if (windows == 0) != (linux == 0):
+                raise RuntimeError(f"cross-platform CFR probability support mismatch: {path}")
+        elif field == "denominator":
+            # Average-policy denominators accumulate up to 100,000 own-reach terms.
+            # Compare normalized differences while preserving zero-reach identity.
+            relative = CFR_PROBABILITY_TOLERANCE
+            if windows < 0 or linux < 0 or (windows == 0) != (linux == 0):
+                raise RuntimeError(f"invalid or mismatched CFR average denominator: {path}")
+        if not math.isclose(windows, linux, rel_tol=relative, abs_tol=absolute):
+            raise RuntimeError(f"cross-platform CFR value mismatch: {path}: {windows} vs {linux}")
+    elif isinstance(windows, dict):
+        if windows.keys() != linux.keys():
+            raise RuntimeError(f"cross-platform CFR key mismatch: {path}")
+        for key in windows:
+            compare_cfr_values(windows[key], linux[key], f"{path}.{key}", field=key)
+    elif isinstance(windows, list):
+        if len(windows) != len(linux):
+            raise RuntimeError(f"cross-platform CFR row count mismatch: {path}")
+        for index, (left, right) in enumerate(zip(windows, linux)):
+            compare_cfr_values(left, right, f"{path}[{index}]", field=field)
+    elif windows != linux:
+        raise RuntimeError(f"cross-platform CFR identity mismatch: {path}: {windows!r} vs {linux!r}")
+
+
+def check_iteration_trace(path):
+    with path.open(encoding="utf-8") as records:
+        count = 0
+        for line in records:
+            count += 1
+            record = json.loads(line)
+            digest = record.get("digest")
+            if (
+                type(record.get("iteration")) is not int
+                or record["iteration"] != count
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            ):
+                raise RuntimeError(f"invalid CFR iteration evidence at line {count}")
+    if count != CFR_ITERATIONS:
+        raise RuntimeError(f"expected {CFR_ITERATIONS} iteration records, got {count}")
+
+
+def cfr_receipt(directory):
+    check_iteration_trace(directory / CFR_EVIDENCE_FILES[0])
+    for filename in CFR_EVIDENCE_FILES[1:]:
+        data = json.loads((directory / filename).read_text(encoding="utf-8"))
+        if not isinstance(data, (list, dict)) or not data:
+            raise RuntimeError(f"empty or invalid CFR evidence: {filename}")
+        compare_cfr_values(data, data, filename)
+    return {name: sha256(directory / name) for name in CFR_EVIDENCE_FILES}
+
+
+def verify_cfr(evidence, source, env):
+    cfr_env = env.copy()
+    cfr_env["CFR_EVIDENCE_DIR"] = str(evidence.path)
+    vectors = {}
+    for phase, required, marker in CFR_PHASES:
+        args = ("cargo", "test", "--locked", "-p", "rinnegan-cfr", "--test", phase)
+        listing = evidence.run(f"{phase}-list", (*args, "--", "--list"), cwd=source, env=env)
+        check_listing(listing, required, exact=True)
+        output = evidence.run(
+            phase, ("cargo", "test", "--release", *args[2:], "--", "--nocapture"),
+            cwd=source, env=cfr_env,
+        )
+        vectors[phase] = json_marker(output, marker)
+        if not isinstance(vectors[phase], dict) or not vectors[phase]:
+            raise RuntimeError(f"expected nonempty {phase} CFR marker")
+        compare_cfr_values(vectors[phase], vectors[phase], phase)
+        if phase == "phase_06":
+            check_iteration_trace(evidence.path / CFR_EVIDENCE_FILES[0])
+    evidence.write_json("cfr-vectors.json", vectors)
+    evidence.write_json("cfr-evidence-sha256.json", cfr_receipt(evidence.path))
+
+
+def probe_double_weight(evidence, source, env):
+    estimator = source / "crates" / "cfr" / "src" / "sample.rs"
+    original = estimator.read_bytes()
+    needle = DOUBLE_WEIGHT_ORIGINAL.encode("utf-8")
+    if original.count(needle) != 1:
+        raise RuntimeError("expected exactly one external-sampling mutation target")
+    args = (
+        "cargo", "test", "--release", "--locked", "-p", "rinnegan-cfr",
+        "--test", "phase_07", "--", "--exact", "double_weight", "--nocapture",
+    )
+    try:
+        estimator.write_bytes(original.replace(needle, DOUBLE_WEIGHT_MUTATION.encode("utf-8")))
+        output = evidence.run("double-weight-failure", args, cwd=source, env=env, expected=101)
+        if "double_weight ... FAILED" not in output or "external sampling weighs reach twice" not in output:
+            raise RuntimeError("double-weight oracle failed for an unexpected reason")
+    finally:
+        estimator.write_bytes(original)
+    restored = evidence.run("double-weight-restored", args, cwd=source, env=env)
+    if "double_weight ... ok" not in restored:
+        raise RuntimeError("restored double-weight gate did not execute")
+
+
 def manifest_identity(output):
     manifest = json.loads(output)
     if manifest["status"] != "ok" or manifest["fingerprint_schema"] != 2:
@@ -160,6 +288,7 @@ def native(evidence):
         if source_digest(source) != original_source:
             raise RuntimeError("copied workspace differs from verification source")
         env = os.environ.copy()
+        env.pop("CFR_EVIDENCE_DIR", None)
         env["CARGO_TARGET_DIR"] = str(work / "tests")
         for name, args in (
             ("format", ("cargo", "fmt", "--all", "--", "--check")),
@@ -228,6 +357,7 @@ def native(evidence):
             "seeded_legal_traces": json_marker(results["complete_hand"], "SEEDED_LEGAL_TRACES"),
             "immutable_branch_replay": json_marker(results["complete_hand"], "IMMUTABLE_BRANCH_REPLAY"),
         })
+        verify_cfr(evidence, source, env)
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
         evidence.run("dependency-tree", (
             "cargo", "tree", "--locked", "-p", "rinnegan-cli",
@@ -285,6 +415,7 @@ def native(evidence):
         restored = evidence.run("restored-passing", TEST_COMMAND, cwd=source, env=env)
         if FAILURE_TEST in restored:
             raise RuntimeError("deliberate test remained in the restored suite")
+        probe_double_weight(evidence, source, env)
         if sha256(source / "Cargo.lock") != source_lock or sha256(ROOT / "Cargo.lock") != source_lock:
             raise RuntimeError("Cargo.lock changed during verification")
         if source_digest(source) != original_source or source_digest(ROOT) != original_source:
@@ -295,7 +426,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-03"
+    image = "rinnegan:milestone-04"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -373,6 +504,15 @@ def compare(evidence, windows, linux, container):
     if game_vectors.keys() != linux_game_vectors.keys():
         raise RuntimeError("cross-platform game evidence keys mismatch")
 
+    native_cfr = read(windows, "cfr-vectors.json")
+    linux_cfr = read(linux, "cfr-vectors.json")
+    compare_cfr_values(native_cfr, linux_cfr)
+    for directory in (windows, linux):
+        if read(directory, "cfr-evidence-sha256.json") != cfr_receipt(directory):
+            raise RuntimeError(f"CFR evidence changed after verification: {directory}")
+    for filename in CFR_EVIDENCE_FILES[1:]:
+        compare_cfr_values(read(windows, filename), read(linux, filename), filename)
+
     identity = read(windows, "manifest-identity.json")
     for directory in (linux, container):
         if read(directory, "manifest-identity.json") != identity:
@@ -383,6 +523,14 @@ def compare(evidence, windows, linux, container):
         "manifest_identity": identity,
         "chance_vectors": native_vectors,
         "game_vectors": game_vectors,
+        "cfr_vectors": native_cfr,
+        "cfr_float_absolute_tolerance": CFR_FLOAT_TOLERANCE,
+        "cfr_probability_absolute_tolerance": CFR_PROBABILITY_TOLERANCE,
+        "cfr_average_denominator_relative_tolerance": CFR_PROBABILITY_TOLERANCE,
+        "cfr_evidence_sha256": {
+            "windows": read(windows, "cfr-evidence-sha256.json"),
+            "linux": read(linux, "cfr-evidence-sha256.json"),
+        },
         "native_targets": list(expected_targets),
         "passed": True,
     })
