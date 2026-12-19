@@ -6,6 +6,7 @@ pub mod digest;
 pub mod map;
 pub mod micro_io;
 pub mod policy;
+pub mod resident;
 pub mod serial;
 pub mod simulate;
 
@@ -18,6 +19,14 @@ pub enum TrainError {
     Invalid(&'static str),
     #[error("micro trainer resource limit: {0}")]
     Limit(&'static str),
+    #[error(
+        "micro trainer resource limit for {component}: required {required}, available {available}"
+    )]
+    ResourceCapacity {
+        component: &'static str,
+        required: u64,
+        available: u64,
+    },
     #[error("micro trainer numeric error: {0}")]
     Numeric(&'static str),
     #[error(transparent)]
@@ -38,4 +47,6 @@ pub enum TrainError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Store(#[from] rinnegan_store::StoreError),
 }

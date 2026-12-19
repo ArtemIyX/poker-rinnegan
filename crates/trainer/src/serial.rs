@@ -44,6 +44,17 @@ pub struct RunCounters {
     pub showdowns: u64,
 }
 
+fn capacity_error(component: &'static str, required: usize, available: usize) -> TrainError {
+    match (u64::try_from(required), u64::try_from(available)) {
+        (Ok(required), Ok(available)) => TrainError::ResourceCapacity {
+            component,
+            required,
+            available,
+        },
+        _ => TrainError::Numeric("resource capacity width"),
+    }
+}
+
 fn add(target: &mut u64, value: u64) -> Result<(), TrainError> {
     *target = target
         .checked_add(value)
@@ -235,61 +246,28 @@ impl SerialRun {
         trace: bool,
     ) -> Result<PassReport, TrainError> {
         self.validate_run()?;
-        if self.next_pass >= self.identity.stop_after_passes {
-            return Err(TrainError::Invalid("pass exceeds stop boundary"));
-        }
-        if self.identity.rules != *rules.fingerprint().as_bytes()
-            || self.identity.artifact != model.identity()
-            || model
-                .manifest()
-                .streets
-                .iter()
-                .any(|street| street.buckets != 4)
-            || cache.stats().bytes > self.limits.cache_bytes
-        {
-            return Err(TrainError::Invalid("incompatible trainer input"));
-        }
-        let pass = self.next_pass;
-        let target = Seat::ORDER[(pass % 6) as usize];
-        let context = HandContext::new(format!("micro-pass-{pass}"), self.next_deal())?;
-        let root = PublicState::with_context(rules, &context)?;
-        cache.clear_deal();
-        let mut walk = Walk {
-            rows: &self.rows,
-            context: &context,
+        let mut draft = walk_pass(
+            &self.rows,
+            self.identity,
+            self.limits,
+            self.next_pass,
+            rules,
             model,
             cache,
-            target,
-            draws: SeededDraws::new(self.identity.seed, pass),
-            limits: self.limits,
-            counters: RunCounters::default(),
-            nodes: 0,
-            scratch_used: 0,
-            updates: Vec::new(),
-            trace: Vec::new(),
-            retain_trace: trace,
-            trace_hash: blake3::Hasher::new(),
-        };
-        // Account for bounded recursion, public-state clones, and path per frame.
-        // The exact game depth itself is capped independently.
-        walk.charge(
-            self.limits
-                .max_path
-                .checked_mul(4096 + self.limits.max_path * 64)
-                .ok_or(TrainError::Limit("scratch depth"))?,
+            trace,
         )?;
-        let mut path = Vec::with_capacity(self.limits.max_path);
-        let utility = walk.visit(root, &mut path)?;
+        let pass = self.next_pass;
+        let target = Seat::ORDER[(pass % 6) as usize];
         let map::Prepared {
             rows: prepared,
             usage: map,
             new_rows,
             peak_scratch: peak_scratch_bytes,
-        } = map::prepare(&self.rows, &walk.updates, self.limits, walk.scratch_used)?;
-        for (counter, rows) in walk.counters.streets.iter_mut().zip(new_rows) {
+        } = map::prepare(&self.rows, &draft.updates, self.limits, draft.scratch_used)?;
+        for (counter, rows) in draft.counters.streets.iter_mut().zip(new_rows) {
             counter.new_rows = rows;
         }
-        let counters = self.counters.checked_add(walk.counters)?;
+        let counters = self.counters.checked_add(draft.counters)?;
         let next_pass = pass
             .checked_add(1)
             .ok_or(TrainError::Numeric("pass overflow"))?;
@@ -298,12 +276,12 @@ impl SerialRun {
         let report = PassReport {
             pass,
             target,
-            utility,
-            counters: walk.counters,
+            utility: draft.utility,
+            counters: draft.counters,
             map,
             peak_scratch_bytes,
-            trace_digest: walk.trace_hash.finalize().to_hex().to_string(),
-            trace: walk.trace,
+            trace_digest: draft.trace_digest,
+            trace: draft.trace,
         };
         // All semantic errors, bounded resource checks and counter validation
         // precede mutation. BTreeMap insertion is bounded by the validated
@@ -318,8 +296,99 @@ impl SerialRun {
     }
 }
 
+/// Narrow frozen policy boundary: return a borrowed exact regret row after
+/// checking the regenerated ordered actions. A miss does not allocate storage.
+pub(crate) trait FrozenRows {
+    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError>;
+}
+
+impl FrozenRows for BTreeMap<DecisionKey, Row> {
+    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError> {
+        match self.get(key) {
+            Some(row) if row.actions == actions => Ok(Some(&row.regrets)),
+            Some(_) => Err(TrainError::Invalid("action ordering mismatch")),
+            None => Ok(None),
+        }
+    }
+}
+
+pub(crate) struct PassDraft {
+    pub utility: f64,
+    pub counters: RunCounters,
+    pub updates: Vec<DeltaRow>,
+    pub scratch_used: usize,
+    pub trace_digest: String,
+    pub trace: Vec<TraceEvent>,
+}
+
+#[allow(clippy::too_many_arguments)] // Shared logical inputs are independent of storage.
+pub(crate) fn walk_pass(
+    rows: &dyn FrozenRows,
+    identity: RunIdentity,
+    limits: RunLimits,
+    pass: u64,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+    cache: &mut AssignmentCache,
+    trace: bool,
+) -> Result<PassDraft, TrainError> {
+    if pass >= identity.stop_after_passes {
+        return Err(TrainError::Invalid("pass exceeds stop boundary"));
+    }
+    if identity.rules != *rules.fingerprint().as_bytes()
+        || identity.artifact != model.identity()
+        || model
+            .manifest()
+            .streets
+            .iter()
+            .any(|street| street.buckets != 4)
+        || cache.stats().bytes > limits.cache_bytes
+    {
+        return Err(TrainError::Invalid("incompatible trainer input"));
+    }
+    let target = Seat::ORDER[(pass % 6) as usize];
+    let context = HandContext::new(format!("micro-pass-{pass}"), deal(identity.seed, pass))?;
+    let root = PublicState::with_context(rules, &context)?;
+    cache.clear_deal();
+    let mut walk = Walk {
+        rows,
+        context: &context,
+        model,
+        cache,
+        target,
+        draws: SeededDraws::new(identity.seed, pass),
+        limits,
+        counters: RunCounters::default(),
+        nodes: 0,
+        scratch_used: 0,
+        updates: Vec::new(),
+        trace: Vec::new(),
+        retain_trace: trace,
+        trace_hash: blake3::Hasher::new(),
+    };
+    // Same bounded recursion and state/path accounting for both backends.
+    walk.charge(
+        limits
+            .max_path
+            .checked_mul(4096 + limits.max_path * 64)
+            .ok_or(TrainError::Numeric("scratch depth"))?,
+    )?;
+    let mut path = Vec::new();
+    path.try_reserve_exact(limits.max_path)
+        .map_err(|_| TrainError::Limit("path allocation"))?;
+    let utility = walk.visit(root, &mut path)?;
+    Ok(PassDraft {
+        utility,
+        counters: walk.counters,
+        updates: walk.updates,
+        scratch_used: walk.scratch_used,
+        trace_digest: walk.trace_hash.finalize().to_hex().to_string(),
+        trace: walk.trace,
+    })
+}
+
 struct Walk<'a> {
-    rows: &'a BTreeMap<DecisionKey, Row>,
+    rows: &'a dyn FrozenRows,
     context: &'a HandContext,
     model: &'a VerifiedArtifact,
     cache: &'a mut AssignmentCache,
@@ -340,9 +409,13 @@ impl Walk<'_> {
         self.scratch_used = self
             .scratch_used
             .checked_add(bytes)
-            .ok_or(TrainError::Limit("scratch bytes"))?;
+            .ok_or(TrainError::Numeric("scratch bytes"))?;
         if self.scratch_used > self.limits.scratch_bytes {
-            return Err(TrainError::Limit("scratch bytes"));
+            return Err(capacity_error(
+                "scratch bytes",
+                self.scratch_used,
+                self.limits.scratch_bytes,
+            ));
         }
         Ok(())
     }
@@ -356,7 +429,7 @@ impl Walk<'_> {
                     .len()
                     .checked_mul(2)
                     .and_then(|n| n.checked_add(256))
-                    .ok_or(TrainError::Limit("trace bytes"))?,
+                    .ok_or(TrainError::Numeric("trace bytes"))?,
             )?;
             self.trace
                 .try_reserve(1)
@@ -372,7 +445,11 @@ impl Walk<'_> {
         edge: PathEdge,
     ) -> Result<f64, TrainError> {
         if path.len() == self.limits.max_path {
-            return Err(TrainError::Limit("path depth"));
+            let required = path
+                .len()
+                .checked_add(1)
+                .ok_or(TrainError::Numeric("path depth"))?;
+            return Err(capacity_error("path depth", required, self.limits.max_path));
         }
         path.push(edge);
         let result = self.visit(state, path);
@@ -382,7 +459,11 @@ impl Walk<'_> {
     fn visit(&mut self, state: PublicState, path: &mut Vec<PathEdge>) -> Result<f64, TrainError> {
         add(&mut self.nodes, 1)?;
         if self.nodes > self.limits.max_nodes {
-            return Err(TrainError::Limit("node count"));
+            return Err(TrainError::ResourceCapacity {
+                component: "node count",
+                required: self.nodes,
+                available: self.limits.max_nodes,
+            });
         }
         let street = street_index(state.snapshot().street);
         match &state.snapshot().phase {
@@ -450,7 +531,13 @@ impl Walk<'_> {
                 visible.update(input.canonical().as_bytes());
                 visible.update(&serde_json::to_vec(&key)?);
                 let visible_digest = visible.finalize().to_hex().to_string();
-                let (policy, miss) = map::policy(self.rows, &key, actions)?;
+                let frozen = self.rows.regrets(&key, actions)?;
+                let miss = frozen.is_none();
+                let policy = if let Some(regrets) = frozen {
+                    rinnegan_cfr::full::regret_matching(regrets)?
+                } else {
+                    vec![1.0 / actions.len() as f64; actions.len()]
+                };
                 add(&mut self.counters.streets[street].assignments, 1)?;
                 if actor != self.target {
                     add(&mut self.counters.streets[street].opponent_reads, 1)?;
@@ -499,8 +586,8 @@ impl Walk<'_> {
                 }
                 let before = self
                     .rows
-                    .get(&key)
-                    .map_or_else(|| vec![0.0; actions.len()], |row| row.regrets.clone());
+                    .regrets(&key, actions)?
+                    .map_or_else(|| vec![0.0; actions.len()], <[f64]>::to_vec);
                 let after = before.iter().zip(&delta).map(|(a, b)| a + b).collect();
                 self.event(TraceEvent::Target {
                     key: key.clone(),
@@ -520,7 +607,7 @@ impl Walk<'_> {
                 self.charge(
                     map::row_charge(&key, &row)?
                         .checked_mul(2)
-                        .ok_or(TrainError::Limit("update bytes"))?,
+                        .ok_or(TrainError::Numeric("update bytes"))?,
                 )?;
                 self.updates
                     .try_reserve(1)

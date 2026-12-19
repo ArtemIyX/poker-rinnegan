@@ -150,6 +150,43 @@ fn read_miss() {
     assert_eq!(malformed.next_pass, 0);
     assert!(malformed.rows.is_empty());
     assert_eq!(malformed.counters, original.counters);
+    // Explicit traversal ceilings report the exact requested and available
+    // quantities while leaving the committed boundary unchanged.
+    let mut bounded = original.clone();
+    bounded.limits.scratch_bytes = 1;
+    let required = (bounded.limits.max_path * (4096 + bounded.limits.max_path * 64)) as u64;
+    let digest = logical_digest(&bounded).unwrap();
+    assert!(matches!(
+        bounded.run_pass(&rules, model(), &mut cache, false),
+        Err(rinnegan_trainer::TrainError::ResourceCapacity {
+            component: "scratch bytes", required: bytes, available: 1,
+        }) if bytes == required
+    ));
+    assert_eq!(logical_digest(&bounded).unwrap(), digest);
+    bounded.limits = original.limits;
+    bounded.limits.max_nodes = 1;
+    let digest = logical_digest(&bounded).unwrap();
+    assert!(matches!(
+        bounded.run_pass(&rules, model(), &mut cache, false),
+        Err(rinnegan_trainer::TrainError::ResourceCapacity {
+            component: "node count",
+            required: 2,
+            available: 1,
+        })
+    ));
+    assert_eq!(logical_digest(&bounded).unwrap(), digest);
+    bounded.limits = original.limits;
+    bounded.limits.max_path = 1;
+    let digest = logical_digest(&bounded).unwrap();
+    assert!(matches!(
+        bounded.run_pass(&rules, model(), &mut cache, false),
+        Err(rinnegan_trainer::TrainError::ResourceCapacity {
+            component: "path depth",
+            required: 2,
+            available: 1,
+        })
+    ));
+    assert_eq!(logical_digest(&bounded).unwrap(), digest);
     let mut limited = original.clone();
     limited.limits.max_slots = 1;
     let before = logical_digest(&limited).unwrap();
