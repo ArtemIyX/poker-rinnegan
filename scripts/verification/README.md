@@ -1,15 +1,18 @@
-# Milestone 5 local verification receipts
+# Milestone 6 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
 ```sh
-python scripts/verification/verify.py native --out target/verification/milestone-05-native
-python scripts/verification/verify.py docker --out target/verification/milestone-05-docker
+python scripts/verification/verify.py native --local12 --out target/verification/milestone-06-windows
+python scripts/verification/verify.py native --out target/verification/milestone-06-linux
+python scripts/verification/verify.py docker --out target/verification/milestone-06-docker
 ```
+
+Run native verification with `--local12` on a host admitted for the 2 GiB local12 card stage. Its two complete local12 artifact builds can be expensive. Full-profile admission still requires the 48 GiB environment reservation and is recorded separately in the card receipts. The other native host can run the standard micro verification. Final platform comparison requires both native micro receipts and the complete local12 artifact evidence from at least one host.
 
 Docker verification needs a running Linux-container engine. Both builder and runtime use immutable linux/amd64 base image digests. The CLI runs without root privileges, with a read-only root filesystem and a writable output bind mount. The micro doctor run uses a 2 GiB environment limit without extra swap. The same container must refuse local12 with exit 3 and a HOST_LIMIT diagnostic, including when its fixture is copied to the writable output mount. Neither run may create a run directory.
 
-Use a new receipt directory for each attempt. Set the optional `RINNEGAN_BUILD_REVISION` environment variable to a committed source revision to embed in each binary. The local harness records both this optional revision and a digest of its workspace inputs.
+Use a new receipt directory for each attempt. Use `--revision` or set the optional `RINNEGAN_BUILD_REVISION` environment variable to a committed source revision to embed in each binary. The local harness records both this optional revision and a digest of its workspace inputs.
 
 Native verification captures toolchain details, the target-specific dependency tree and license metadata, the workspace input digest, integration test listings and uncaptured results, two clean locked release builds with pre/post lockfile checks, version output and a micro manifest. It also runs the exact workspace test gate with a deliberately failing assertion in a disposable copy, requires Cargo exit 101 and the named assertion failure, restores the original file and requires a passing rerun. The checkout is never modified by the probe.
 
@@ -23,10 +26,16 @@ Native abstraction checks run Phase 08 before Phase 09. They require `half_pot`,
 
 A second disposable-copy probe changes the sampled advantage calculation to multiply by opponent reach again. It requires the targeted `double_weight` test to fail with its expected diagnostic and Cargo exit 101, restores the exact source bytes, then requires the test to pass. The original workspace failure/restoration probe is retained. Two further disposable-copy probes change the rational increment from half-up to truncating and incorrectly treat the turn and river as interchangeable. Each requires Cargo exit 101 and the targeted decision replay or suit-orbit assertion to fail, restores the exact source bytes and requires its test to pass. Docker continues to verify the existing CPU-only CLI admission and refusal behavior.
 
+Native Phase 10 acceptance discovers and runs the three named release tests. The harness builds the micro artifact twice in independent receipt directories and reloads each through the CLI in a fresh process. The optional local12 run repeats the same checks for the full local12 corpus. It archives the manifest and immutable component bytes under `card-artifacts/`, checks their SHA-256 receipts and compares their verified model identities and held-out reports. The independent corruption probe modifies a fitted center in a disposable copy while leaving the manifest unchanged, requires verification to fail with the component integrity diagnostic, restores the exact bytes and verifies the restored artifact.
+
+Phase 11 follows Phase 10 and runs the three named release tests. On the host containing the design reference, pass `--restricted-reference PATH` to archive the independent Node output and check the two reference counts and 50-bucket GiB displays. The production size command captures both real menus with a deterministic 10,000-node cap, 120-second time cap and 16 MiB memo cap per menu. Reports retain completion status, partial counts, frontier, limits, and capacity estimates. A node-limited report provides reproducible partial evidence; a time-limited report records the actual incomplete result. A partial count cannot establish dense or sparse fit. A disposable suffix undercount probe requires the tiny-tree equality gate to detect counting a shared suffix only once, then restores the source and reruns the gate.
+
+Raw command receipts retain machine-specific timings and sampled OS process working-set high-water marks for card commands at 100 ms intervals. The local12 experiment requires an observed peak at most 2 GiB. Sampling can miss an increase at process exit, so the model's allocation reservation remains a separate bound. Phase 10 assignments and Phase 11 named test markers use deterministic JSON evidence, while cache latency markers and production sizing elapsed time remain separate.
+
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-05-windows --linux target/verification/milestone-05-linux --docker target/verification/milestone-05-docker --out target/verification/milestone-05-parity
+python scripts/verification/verify.py compare --windows target/verification/milestone-06-windows --linux target/verification/milestone-06-linux --docker target/verification/milestone-06-docker --out target/verification/milestone-06-parity
 ```
 
 The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
@@ -49,6 +58,15 @@ cargo test --locked -p rinnegan-abstraction --test phase_09 -- --list
 cargo test --locked -p rinnegan-abstraction --test phase_09 -- --nocapture
 cargo test --locked -p rinnegan-abstraction --test decision_replay -- --list
 cargo test --locked -p rinnegan-abstraction --test decision_replay -- --nocapture
+```
+
+For focused artifact and sizing acceptance runs, run the phases in order:
+
+```sh
+cargo test --locked -p rinnegan-abstraction --test phase_10 -- --list
+cargo test --release --locked -p rinnegan-abstraction --test phase_10 -- --nocapture
+cargo test --locked -p rinnegan-cli --test phase_11 -- --list
+cargo test --release --locked -p rinnegan-cli --test phase_11 -- --nocapture
 ```
 
 A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.

@@ -1,4 +1,4 @@
-"""Milestone 5 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 6 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -49,9 +49,86 @@ ABSTRACTION_SUITES = (
     ("decision_replay", {"decision_replay"}, ("DECISION_REPLAY",)),
 )
 
+PHASE10_MARKERS = {
+    "no_leak": "PHASE10_NO_LEAK",
+    "tie_board": "PHASE10_TIE_BOARD",
+    "cache_parity": "PHASE10_CACHE_PARITY",
+}
+PHASE11_MARKERS = {
+    "tiny_tree": "PHASE11_TINY_TREE",
+    "restricted": "PHASE11_RESTRICTED",
+    "overflow": "PHASE11_OVERFLOW",
+}
+SIZING_LIMITS = (
+    "--max-nodes", "10000", "--max-seconds", "120",
+    "--max-memo-bytes", "16777216",
+)
+
 
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def peak_working_set(pid):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("faults", wintypes.DWORD),
+                *[(name, ctypes.c_size_t) for name in (
+                    "peak_working_set", "working_set", "peak_paged_pool", "paged_pool",
+                    "peak_nonpaged_pool", "nonpaged_pool", "pagefile", "peak_pagefile",
+                )],
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD,
+        ]
+        handle = kernel.OpenProcess(0x0400 | 0x0010, False, pid)
+        if not handle:
+            return 0
+        try:
+            counters = Counters()
+            counters.cb = ctypes.sizeof(counters)
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return counters.peak_working_set
+            return 0
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def run_with_memory_sample(args, cwd, env):
+    # The OS reports a high-water mark to date rather than instantaneous RSS.
+    # An exit between observations can hide a final increase; retain the sample
+    # interval and do not claim this is a hard OS memory cap.
+    peak = 0
+    interval = 0.1
+    with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as process:
+        while True:
+            peak = max(peak, peak_working_set(process.pid))
+            try:
+                output, _ = process.communicate(timeout=interval)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        peak = max(peak, peak_working_set(process.pid))
+        result = subprocess.CompletedProcess(args, process.returncode, output)
+    return result, {"sampled_peak_working_set_bytes": peak, "sample_interval_seconds": interval}
 
 
 class Evidence:
@@ -59,15 +136,19 @@ class Evidence:
         self.path = path
         path.mkdir(parents=True, exist_ok=False)
 
-    def run(self, name, args, cwd=ROOT, env=None, expected=0):
+    def run(self, name, args, cwd=ROOT, env=None, expected=0, sample_memory=False):
         args = [str(arg) for arg in args]
         print(f"{name}: {shlex.join(args)}", flush=True)
         started_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
-        result = subprocess.run(
-            args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, check=False,
-        )
+        memory = None
+        if sample_memory:
+            result, memory = run_with_memory_sample(args, cwd, env)
+        else:
+            result = subprocess.run(
+                args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False,
+            )
         elapsed_seconds = time.monotonic() - started
         output = result.stdout.decode("utf-8", errors="replace")
         (self.path / f"{name}.log").write_bytes(result.stdout)
@@ -79,6 +160,8 @@ class Evidence:
             "exit": result.returncode,
             "expected_exit": expected,
         }
+        if memory is not None:
+            record["process_memory"] = memory
         (self.path / f"{name}.json").write_text(
             json.dumps(record, indent=2) + "\n", encoding="utf-8"
         )
@@ -320,14 +403,14 @@ def check_menu_identity(vectors, *identities):
 
 
 def probe_abstraction(evidence, source, env, name, relative_path, original_code,
-                      mutated_code, suite, test_name, diagnostic):
+                      mutated_code, suite, test_name, diagnostic, package="rinnegan-abstraction"):
     path = source / relative_path
     original = path.read_bytes()
     needle = original_code.encode("utf-8")
     if original.count(needle) != 1:
         raise RuntimeError(f"expected exactly one {name} mutation target")
     args = (
-        "cargo", "test", "--locked", "-p", "rinnegan-abstraction",
+        "cargo", "test", "--locked", "-p", package,
         "--test", suite, "--", "--exact", test_name, "--nocapture",
     )
     try:
@@ -362,7 +445,290 @@ def manifest_identity(manifest):
     )}
 
 
-def native(evidence):
+def verify_milestone_phase(evidence, source, env, suite, package, markers):
+    args = ("cargo", "test", "--locked", "-p", package, "--test", suite)
+    listing = evidence.run(f"{suite}-list", (*args, "--", "--list"), cwd=source, env=env)
+    check_listing(listing, set(markers), exact=True)
+    output = evidence.run(
+        suite, ("cargo", "test", "--release", *args[2:], "--", "--nocapture"),
+        cwd=source, env=env,
+    )
+    vectors = {}
+    for test, marker in markers.items():
+        value = json_marker(output, marker)
+        if not isinstance(value, dict) or not value:
+            raise RuntimeError(f"expected nonempty {marker} receipt")
+        json.dumps(value, allow_nan=False)
+        vectors[test] = value
+    evidence.write_json(f"{suite}-vectors.json", vectors)
+    return vectors, output
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def require_matching(left, right, description):
+    if canonical_json(left) != canonical_json(right):
+        raise RuntimeError(f"deterministic evidence differs: {description}")
+
+
+def artifact_component_bytes(directory):
+    files = sorted(path for path in directory.rglob("*") if path.is_file())
+    if not (directory / "manifest.json").is_file() or len(files) < 2:
+        raise RuntimeError("expected an artifact manifest with component files")
+    return {path.relative_to(directory).as_posix(): sha256(path) for path in files}
+
+
+def object_receipt(output, description):
+    receipt = json.loads(output)
+    if not isinstance(receipt, dict) or not receipt:
+        raise RuntimeError(f"expected nonempty JSON receipt: {description}")
+    canonical_json(receipt)
+    return receipt
+
+
+def card_command(evidence, source, executable, profile, manifest, mode, label, expected=0):
+    output = evidence.run(label, (
+        executable, "cards", mode, "--config", source / "configs" / f"{profile}.toml",
+        "--output", manifest,
+    ), cwd=source, expected=expected, sample_memory=True)
+    if profile == "local12" and expected == 0:
+        process_memory = json.loads((evidence.path / f"{label}.json").read_text())["process_memory"]
+        if not 0 < process_memory["sampled_peak_working_set_bytes"] <= 2**31:
+            raise RuntimeError("local12 card process memory observation missing or above 2 GiB")
+    return output
+
+
+def verified_card_receipt(output, profile, mode):
+    receipt = object_receipt(output, f"cards {mode}")
+    if receipt["status"] != "verified" or receipt["mode"] != mode or receipt["profile"] != profile:
+        raise RuntimeError(f"invalid artifact lifecycle status: {profile} {mode}")
+    identity = receipt["artifact_identity"]
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+        raise RuntimeError("expected a 32-byte verified artifact identity")
+    sample_count, buckets = (32, 4) if profile == "micro" else (2000, 12)
+    assignments = receipt["assignments"]
+    if len(assignments) != 3:
+        raise RuntimeError("expected assignment replay for all three postflop streets")
+    if len(receipt["manifest"]["streets"]) != 3 or not receipt["scenario_checks"]:
+        raise RuntimeError("missing model metadata or scenario evidence")
+    for row in assignments:
+        ids = row["bucket_ids"]
+        if row["sample_count"] != sample_count or len(ids) != sample_count:
+            raise RuntimeError(f"wrong held-out sample count for {profile}")
+        if any(type(bucket) is not int or not 0 <= bucket < buckets for bucket in ids):
+            raise RuntimeError(f"illegal held-out bucket assignment for {profile}")
+    memory = receipt["memory"]
+    qualification = receipt["qualification"]
+    budget = (8 * 2**20) if profile == "micro" else (2 * 2**30)
+    if memory["card_budget_bytes"] != budget or not qualification["card_stage_admitted"]:
+        raise RuntimeError(f"incorrect card-stage qualification: {profile}")
+    if memory["model_bytes"] + memory["feature_scratch_bytes"] + memory["cache_budget_bytes"] > budget:
+        raise RuntimeError(f"card reservation exceeded: {profile}")
+    if not qualification["full_profile_admitted"] and not qualification["full_profile_error"]:
+        raise RuntimeError("full-profile refusal lacks its diagnostic")
+    streets = receipt["timings"]["streets"]
+    if len(streets) != 3:
+        raise RuntimeError("missing street latency evidence")
+    for street in streets:
+        modes = {row["mode"]: row for row in street["cache_modes"]}
+        if set(modes) != {"off", "cold", "warm", "forced_eviction"}:
+            raise RuntimeError("missing assignment cache modes")
+        for mode, row in modes.items():
+            latency = row["latency"]
+            if latency["samples"] <= 0 or latency["samples"] != row["hits"] + row["misses"]:
+                raise RuntimeError(f"invalid cache timing sample count: {mode}")
+            if not 0 <= latency["p50_nanos"] <= latency["p95_nanos"] <= latency["p99_nanos"]:
+                raise RuntimeError(f"invalid cache latency distribution: {mode}")
+            if row["peak_cache_bytes"] > memory["cache_budget_bytes"]:
+                raise RuntimeError(f"cache exceeds reservation: {mode}")
+        if modes["warm"]["misses"] or not modes["warm"]["hits"] or not modes["forced_eviction"]["evictions"]:
+            raise RuntimeError("cache diagnostics failed to exercise warm hits and eviction")
+    # Identity and held-out comparisons exclude host-specific paths, memory and latency.
+    return identity, {key: receipt[key] for key in ("manifest", "assignments", "scenario_checks")}
+
+
+def verify_card_artifacts(evidence, source, executable, local12):
+    root = evidence.path / "card-artifacts"
+    root.mkdir()
+    reports = {}
+    profiles = ("micro", "local12") if local12 else ("micro",)
+    for profile in profiles:
+        attempts = []
+        for attempt in (1, 2):
+            directory = root / profile / f"build-{attempt}"
+            directory.mkdir(parents=True)
+            manifest = directory / "manifest.json"
+            label = f"{profile}-cards-{attempt}"
+            build_output = card_command(
+                evidence, source, executable, profile, manifest, "build", f"{label}-build",
+            )
+            build = verified_card_receipt(build_output, profile, "build")
+            verify_output = card_command(
+                evidence, source, executable, profile, manifest, "verify", f"{label}-verify",
+            )
+            identity, report = verified_card_receipt(verify_output, profile, "verify")
+            for mode, output in (("build", build_output), ("verify", verify_output)):
+                measurement = json.loads(output)
+                evidence.write_json(f"{label}-{mode}-measurements.json", {
+                    key: measurement[key] for key in ("memory", "timings", "qualification")
+                })
+            attempts.append({
+                "files": artifact_component_bytes(directory),
+                "artifact_identity": identity,
+                "report": report,
+            })
+            require_matching(build, (identity, report), f"{label} build/reload")
+        require_matching(attempts[0], attempts[1], f"{profile} isolated rebuild and reload")
+        reports[profile] = attempts
+    evidence.write_json("card-artifact-vectors.json", reports)
+    probe_center_corruption(evidence, source, executable, root / "micro" / "build-1")
+
+
+def probe_center_corruption(evidence, source, executable, original_directory):
+    # Work in a distinct copy. Change a center component without touching its manifest.
+    probe = evidence.path / "card-artifacts" / "center-corruption-probe"
+    shutil.copytree(original_directory, probe)
+    before = artifact_component_bytes(probe)
+    manifest = probe / "manifest.json"
+    manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+    component = Path(manifest_data["streets"][0]["component"])
+    if component.is_absolute() or len(component.parts) != 1:
+        raise RuntimeError("unexpected fitted center component path")
+    center = probe / component
+    original = center.read_bytes()
+    changed = json.loads(original)
+    first = changed["centers_bits"][0][0]
+    if type(first) is not int or first < 0 or first >= 2 ** 64:
+        raise RuntimeError("expected fitted center encoded as u64 bits")
+    changed["centers_bits"][0][0] = first ^ 1
+    try:
+        center.write_text(canonical_json(changed), encoding="utf-8")
+        if sha256(manifest) != before["manifest.json"]:
+            raise RuntimeError("mutation unexpectedly changed the artifact manifest")
+        output = card_command(
+            evidence, source, executable, "micro", manifest, "verify",
+            "fitted-center-corruption-failure", expected=2,
+        )
+        if "ARTIFACT" not in output or ("hash" not in output.lower() and "digest" not in output.lower()):
+            raise RuntimeError("tampered fitted center was rejected for an unexpected reason")
+    finally:
+        center.write_bytes(original)
+    restored = verified_card_receipt(card_command(
+        evidence, source, executable, "micro", manifest, "verify",
+        "fitted-center-corruption-restored",
+    ), "micro", "verify")
+    baseline = json.loads((evidence.path / "card-artifact-vectors.json").read_text(encoding="utf-8"))
+    require_matching(restored, (
+        baseline["micro"][0]["artifact_identity"], baseline["micro"][0]["report"],
+    ), "restored fitted center verification")
+    require_matching(before, artifact_component_bytes(probe), "restored fitted center bytes")
+
+
+def exact_count(value):
+    if not isinstance(value, str) or not re.fullmatch(r"0|[1-9][0-9]*", value):
+        raise RuntimeError(f"expected decimal u128 count: {value!r}")
+    result = int(value)
+    if result >= 2**128:
+        raise RuntimeError("sizing count exceeds u128")
+    return result
+
+
+def checked_sizing_report(report, profile):
+    if report["profile"] != profile or report["version"] != "public-history-suffix-v1":
+        raise RuntimeError("unexpected sizing profile or convention")
+    if [row["menu"] for row in report["menus"]] != ["M-small-v1", "M-wide-v1"]:
+        raise RuntimeError("missing ordered real-menu sizing reports")
+    buckets = [169, *([4 if profile == "micro" else 12] * 3)]
+    for menu in report["menus"]:
+        traversal = menu["traversal"]
+        capacity = menu["capacity"]
+        complete = traversal["status"] == "complete"
+        if complete:
+            if traversal["reason"] is not None or exact_count(traversal["frontier"]) != 0:
+                raise RuntimeError("completed sizing has an unfinished frontier")
+        elif traversal["status"] != "incomplete" or not traversal["reason"]:
+            raise RuntimeError("unfinished sizing lacks completion status and reason")
+        if capacity["scope"] != ("full_materialization_estimate" if complete else "partial_lower_bound"):
+            raise RuntimeError("capacity scope does not match traversal completion")
+        if capacity["sparse_occupancy"] is not None or capacity["sparse_resident_bytes"] is not None:
+            raise RuntimeError("sparse occupancy requires a training pilot")
+        if traversal["memo_bytes"] > traversal["limits"]["max_memo_bytes"]:
+            raise RuntimeError("sizing memo exceeds reservation")
+        counts = traversal["counts"]["streets"]
+        worksheet = capacity["streets"]
+        if len(counts) != 4 or len(worksheet) != 4:
+            raise RuntimeError("missing street capacity counters")
+        rows = slots = 0
+        for counter, street, bucket in zip(counts, worksheet, buckets):
+            row_count = exact_count(counter["betting"]["decisions"]) * bucket
+            slot_count = exact_count(counter["betting"]["action_slots"]) * bucket
+            if street["buckets"] != bucket or exact_count(street["dense_rows"]) != row_count or exact_count(street["dense_action_slots"]) != slot_count:
+                raise RuntimeError("street capacity arithmetic mismatch")
+            if exact_count(street["payload_i32_bytes"]) != 4 * slot_count or exact_count(street["payload_f64_bytes"]) != 8 * slot_count:
+                raise RuntimeError("street regret payload arithmetic mismatch")
+            rows += row_count
+            slots += slot_count
+        if exact_count(capacity["dense_rows"]) != rows or exact_count(capacity["dense_action_slots"]) != slots:
+            raise RuntimeError("total capacity arithmetic mismatch")
+        if exact_count(capacity["payload_i32_bytes"]) != slots * 4 or exact_count(capacity["payload_f64_bytes"]) != slots * 8:
+            raise RuntimeError("total regret payload arithmetic mismatch")
+    expected = "complete" if all(row["traversal"]["status"] == "complete" for row in report["menus"]) else "incomplete"
+    if report["status"] != expected:
+        raise RuntimeError("overall sizing status does not match menu statuses")
+    return report
+
+
+def compare_sizing_reports(windows, linux):
+    if "micro" not in windows or "micro" not in linux or "local12" not in (windows.keys() | linux.keys()):
+        raise RuntimeError("missing native sizing profiles")
+    for reports in (windows, linux):
+        for profile, report in reports.items():
+            checked_sizing_report(report, profile)
+    comparisons = {}
+    for profile in sorted(windows.keys() & linux.keys()):
+        left = windows[profile]
+        right = linux[profile]
+        require_matching({k: v for k, v in left.items() if k not in ("menus", "status")},
+                         {k: v for k, v in right.items() if k not in ("menus", "status")},
+                         f"{profile} sizing contract and restricted baseline")
+        for a, b in zip(left["menus"], right["menus"]):
+            first = a["traversal"]
+            second = b["traversal"]
+            key = f"{profile}/{a['menu']}"
+            require_matching(a["menu_digest"], b["menu_digest"], f"{key} menu digest")
+            if first["reason"] == "time_budget" or second["reason"] == "time_budget":
+                comparisons[key] = {"status": "incomplete_time_limited", "windows": first, "linux": second}
+            else:
+                require_matching({k: v for k, v in first.items() if k not in ("elapsed_ms", "memo_bytes")},
+                                 {k: v for k, v in second.items() if k not in ("elapsed_ms", "memo_bytes")},
+                                 f"{key} deterministic counts")
+                require_matching(a["capacity"], b["capacity"], f"{key} capacity")
+                comparisons[key] = {"status": "matching_" + first["status"], "counts": first["counts"]}
+    return comparisons
+
+
+def verify_sizing(evidence, source, executable, local12):
+    reports = {}
+    profiles = ("micro", "local12") if local12 else ("micro",)
+    for profile in profiles:
+        output = evidence.run(f"{profile}-size", (
+            executable, "size", "--config", source / "configs" / f"{profile}.toml",
+            *SIZING_LIMITS,
+        ), cwd=source)
+        reports[profile] = checked_sizing_report(object_receipt(output, f"{profile} size"), profile)
+    evidence.write_json("sizing-reports.json", reports)
+
+
+def native(evidence, local12=False, restricted_reference=None):
+    if restricted_reference is not None:
+        output = evidence.run("restricted-design-reference", ("node", restricted_reference.resolve()))
+        for expected in (
+            "pairs: 119287532", "pairs: 151554500", "50 22.22 GiB", "50 28.23 GiB",
+        ):
+            if expected not in output:
+                raise RuntimeError(f"restricted design reference mismatch: {expected}")
     source_lock = sha256(ROOT / "Cargo.lock")
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
@@ -456,7 +822,10 @@ def native(evidence):
         })
         verify_cfr(evidence, source, env)
         abstraction_vectors = verify_abstraction(evidence, source, env)
-        evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
+        _, phase10_output = verify_milestone_phase(
+            evidence, source, env, "phase_10", "rinnegan-abstraction", PHASE10_MARKERS,
+        )
+        evidence.write_json("phase_10-timings.json", json_marker(phase10_output, "PHASE10_CACHE_TIMINGS"))
         evidence.run("dependency-tree", (
             "cargo", "tree", "--locked", "-p", "rinnegan-cli",
             "--target", target, "--edges", "normal,build,dev"
@@ -505,6 +874,13 @@ def native(evidence):
         check_menu_identity(abstraction_vectors, identity, *profile_identities)
         evidence.write_json("manifest-identity.json", identity)
 
+        verify_card_artifacts(evidence, source, executable, local12)
+        verify_milestone_phase(
+            evidence, source, env, "phase_11", "rinnegan-cli", PHASE11_MARKERS,
+        )
+        verify_sizing(evidence, source, executable, local12)
+        evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
+
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
         original = test_source.read_bytes()
         try:
@@ -532,6 +908,11 @@ def native(evidence):
             "if candidate[9] > candidate[11] { candidate.swap(9, 11); }",
             "phase_09", "suit_orbit", "turn/river reveal order must remain distinct",
         )
+        probe_abstraction(
+            evidence, source, env, "shared-suffix-undercount", "crates/cli/src/counts.rs",
+            "parent.counts.append_child(cached)?;", "let _ = cached;",
+            "phase_11", "tiny_tree", "memoized suffix counts match brute force", "rinnegan-cli",
+        )
         if sha256(source / "Cargo.lock") != source_lock or sha256(ROOT / "Cargo.lock") != source_lock:
             raise RuntimeError("Cargo.lock changed during verification")
         if source_digest(source) != original_source or source_digest(ROOT) != original_source:
@@ -542,7 +923,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-05"
+    image = "rinnegan:milestone-06"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -641,6 +1022,36 @@ def compare(evidence, windows, linux, container):
             raise RuntimeError(f"cross-platform abstraction evidence mismatch: {marker}")
 
     check_abstraction_vectors(abstraction_vectors)
+    milestone_vectors = {}
+    for suite, markers in (("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS)):
+        filename = f"{suite}-vectors.json"
+        left = read(windows, filename)
+        right = read(linux, filename)
+        if set(left) != set(markers) or set(right) != set(markers):
+            raise RuntimeError(f"incomplete {suite} markers")
+        require_matching(left, right, f"{suite} tests")
+        milestone_vectors[suite] = left
+
+    card_reports = {}
+    for directory in (windows, linux):
+        report = read(directory, "card-artifact-vectors.json")
+        if "micro" not in report or set(report) - {"micro", "local12"}:
+            raise RuntimeError(f"missing or unexpected card profiles: {directory}")
+        for profile, attempts in report.items():
+            if len(attempts) != 2:
+                raise RuntimeError(f"expected two {profile} artifact builds: {directory}")
+            for attempt, record in enumerate(attempts, start=1):
+                artifact_dir = directory / "card-artifacts" / profile / f"build-{attempt}"
+                require_matching(record["files"], artifact_component_bytes(artifact_dir), str(artifact_dir))
+            require_matching(attempts[0], attempts[1], f"{directory} {profile} rebuild")
+        card_reports[str(directory)] = report
+    require_matching(
+        card_reports[str(windows)]["micro"], card_reports[str(linux)]["micro"],
+        "micro artifact bytes and held-out verification across native platforms",
+    )
+    if not any("local12" in report for report in card_reports.values()):
+        raise RuntimeError("full local12 artifact evidence missing from both native receipts")
+    sizing = compare_sizing_reports(read(windows, "sizing-reports.json"), read(linux, "sizing-reports.json"))
     identity = read(windows, "manifest-identity.json")
     check_menu_identity(abstraction_vectors, identity)
     for directory in (linux, container):
@@ -654,6 +1065,9 @@ def compare(evidence, windows, linux, container):
         "game_vectors": game_vectors,
         "cfr_vectors": native_cfr,
         "abstraction_vectors": abstraction_vectors,
+        "milestone_06_vectors": milestone_vectors,
+        "card_artifact_reports": card_reports,
+        "sizing_comparison": sizing,
         "cfr_float_absolute_tolerance": CFR_FLOAT_TOLERANCE,
         "cfr_probability_absolute_tolerance": CFR_PROBABILITY_TOLERANCE,
         "cfr_average_denominator_relative_tolerance": CFR_PROBABILITY_TOLERANCE,
@@ -673,14 +1087,23 @@ def main():
     parser.add_argument("--windows", type=Path, help="completed Windows native receipt")
     parser.add_argument("--linux", type=Path, help="completed Linux native receipt")
     parser.add_argument("--docker", type=Path, help="completed Docker receipt")
+    parser.add_argument("--local12", action="store_true", help="run full local12 artifacts on a card-stage-qualified native host")
+    parser.add_argument("--revision", help="committed source revision to embed in each build")
+    parser.add_argument("--restricted-reference", type=Path, help="optional independent blueprint-sizing.mjs path")
     args = parser.parse_args()
+    if args.revision:
+        os.environ["RINNEGAN_BUILD_REVISION"] = args.revision
+    if (args.local12 or args.restricted_reference) and args.mode != "native":
+        parser.error("--local12 and --restricted-reference require native mode")
     if args.mode == "compare" and not all((args.windows, args.linux, args.docker)):
         parser.error("compare requires --windows, --linux and --docker")
     evidence = Evidence(args.out.resolve())
     if args.mode == "compare":
         compare(evidence, args.windows, args.linux, args.docker)
+    elif args.mode == "native":
+        native(evidence, args.local12, args.restricted_reference)
     else:
-        (native if args.mode == "native" else docker)(evidence)
+        docker(evidence)
     evidence.write_json("completed.json", {"mode": args.mode, "passed": True})
 
 
