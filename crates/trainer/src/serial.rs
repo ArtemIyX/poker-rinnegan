@@ -249,6 +249,119 @@ impl SerialRun {
         Ok(())
     }
 
+    /// Independent full-path frozen oracle for the 96-pass learning schedule.
+    /// Each visit is retained in absolute pass order, then adjacent pairs are
+    /// combined in successive rounds without using resident prefix or index code.
+    pub fn run_frozen_epoch_reference(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        cache: &mut AssignmentCache,
+    ) -> Result<Vec<String>, TrainError> {
+        use crate::epoch::EPOCH_PASSES;
+        self.validate_run()?;
+        let next = self
+            .next_pass
+            .checked_add(EPOCH_PASSES)
+            .ok_or(TrainError::Numeric("oracle pass boundary"))?;
+        if !self.next_pass.is_multiple_of(EPOCH_PASSES) || next > self.identity.stop_after_passes {
+            return Err(TrainError::Invalid("oracle epoch boundary"));
+        }
+        let mut pending = BTreeMap::<DecisionKey, (Vec<Action>, Vec<Vec<f64>>)>::new();
+        let mut counters = RunCounters::default();
+        let mut trace_digests = Vec::new();
+        let mut retained = 0usize;
+        for pass in self.next_pass..next {
+            let draft = walk_pass(
+                &self.rows,
+                self.identity,
+                self.limits,
+                pass,
+                rules,
+                model,
+                cache,
+                false,
+            )?;
+            counters = counters.checked_add(draft.counters)?;
+            trace_digests.push(draft.trace_digest);
+            for delta in draft.updates {
+                retained = retained
+                    .checked_add(
+                        512 + delta.key.path.len() * size_of::<PathEdge>()
+                            + delta.actions.len() * size_of::<Action>()
+                            + delta.deltas.len() * size_of::<f64>(),
+                    )
+                    .ok_or(TrainError::Limit("oracle retained bytes"))?;
+                if retained > self.limits.map_bytes {
+                    return Err(TrainError::Limit("oracle retained bytes"));
+                }
+                let group = pending
+                    .entry(delta.key)
+                    .or_insert_with(|| (delta.actions.clone(), Vec::new()));
+                if group.0 != delta.actions {
+                    return Err(TrainError::Invalid("oracle action layout"));
+                }
+                group.1.push(delta.deltas);
+            }
+        }
+        let mut rows = self.rows.clone();
+        for (key, (actions, mut visits)) in pending {
+            while visits.len() > 1 {
+                let mut next_level = Vec::with_capacity(visits.len().div_ceil(2));
+                let mut remaining = visits.into_iter();
+                while let Some(mut left) = remaining.next() {
+                    if let Some(right) = remaining.next() {
+                        for (a, b) in left.iter_mut().zip(right) {
+                            *a += b;
+                            if !a.is_finite() {
+                                return Err(TrainError::Numeric("oracle reduced regret"));
+                            }
+                        }
+                    }
+                    next_level.push(left);
+                }
+                visits = next_level;
+            }
+            let width = actions.len();
+            let row = rows.entry(key.clone()).or_insert_with(|| {
+                counters.streets[street_index(key.street)].new_rows += 1;
+                Row {
+                    actions: actions.clone(),
+                    regrets: vec![0.0; width],
+                }
+            });
+            if row.actions != actions {
+                return Err(TrainError::Invalid("oracle prior layout"));
+            }
+            for (regret, delta) in row
+                .regrets
+                .iter_mut()
+                .zip(visits.pop().expect("nonempty visit group"))
+            {
+                let cumulative = delta + *regret;
+                *regret = cumulative;
+                if !regret.is_finite() {
+                    return Err(TrainError::Numeric("oracle cumulative regret"));
+                }
+            }
+        }
+        let mut seat_passes = self.seat_passes;
+        for count in &mut seat_passes {
+            add(count, EPOCH_PASSES / 6)?;
+        }
+        let candidate = Self {
+            identity: self.identity,
+            limits: self.limits,
+            rows,
+            next_pass: next,
+            seat_passes,
+            counters: self.counters.checked_add(counters)?,
+        };
+        candidate.validate_run()?;
+        *self = candidate;
+        Ok(trace_digests)
+    }
+
     pub fn next_deal(&self) -> Deal {
         deal(self.identity.seed, self.next_pass)
     }

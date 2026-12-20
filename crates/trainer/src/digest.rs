@@ -278,6 +278,12 @@ impl LogicalHasher {
         Self(hasher)
     }
 
+    pub(crate) fn new_r1() -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rinnegan-resident-r1-logical-v1\0");
+        Self(hasher)
+    }
+
     pub(crate) fn digest(&self) -> String {
         self.0.finalize().to_hex().to_string()
     }

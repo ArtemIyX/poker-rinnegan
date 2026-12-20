@@ -16,7 +16,9 @@ use serde_json::Value;
 
 use crate::{
     digest::{self, LogicalHasher},
+    epoch::{self, EpochOptions, EpochReport},
     micro_io::CodecError,
+    reduce, worker,
 };
 
 const CHECKPOINT_CONTRACT: &str = "resident-r0-v1/external-sampling/current-v1/f64-le/no-pruning/1-worker/1-pass-chunk/1-pass-epoch/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
@@ -38,6 +40,12 @@ struct CheckpointState {
     next_pass: u64,
     seat_passes: [u64; 6],
     counters: RunCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch_passes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logical_chunk: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reduction_version: Option<u32>,
 }
 
 impl CheckpointState {
@@ -52,10 +60,30 @@ impl CheckpointState {
         if state.identity != identity || state.limits != limits {
             return Err(TrainError::Invalid("checkpoint trainer identity or limits"));
         }
-        if state.contract != CHECKPOINT_CONTRACT || state.averaging {
-            return Err(TrainError::Invalid("checkpoint trainer convention"));
-        }
-        if state.trainer_generation != state.next_pass || state.committed_epoch != state.next_pass {
+        let epoch_passes = match state.contract.as_str() {
+            CHECKPOINT_CONTRACT
+                if state.epoch_passes.is_none()
+                    && state.logical_chunk.is_none()
+                    && state.reduction_version.is_none() =>
+            {
+                1
+            }
+            epoch::R1_CONTRACT
+                if state.epoch_passes == Some(epoch::EPOCH_PASSES)
+                    && state.logical_chunk == Some(epoch::CHUNK_PASSES)
+                    && state.reduction_version == Some(1)
+                    && identity
+                        .stop_after_passes
+                        .is_multiple_of(epoch::EPOCH_PASSES) =>
+            {
+                epoch::EPOCH_PASSES
+            }
+            _ => return Err(TrainError::Invalid("checkpoint trainer convention")),
+        };
+        if state.averaging
+            || state.trainer_generation != state.committed_epoch
+            || state.committed_epoch.checked_mul(epoch_passes) != Some(state.next_pass)
+        {
             return Err(TrainError::Invalid(
                 "checkpoint committed epoch or generation",
             ));
@@ -87,7 +115,11 @@ fn digest_error(error: CodecError) -> TrainError {
     }
 }
 
-fn capacity(component: &'static str, required: usize, available: usize) -> Result<(), TrainError> {
+pub(crate) fn capacity(
+    component: &'static str,
+    required: usize,
+    available: usize,
+) -> Result<(), TrainError> {
     if required > available {
         return Err(StoreError::Capacity {
             component,
@@ -109,7 +141,7 @@ pub fn namespace(identity: RunIdentity) -> Namespace {
     }
 }
 
-fn action_token(action: Action) -> ActionToken {
+pub(crate) fn action_token(action: Action) -> ActionToken {
     let (tag, total) = match action {
         Action::Fold => (0, 0),
         Action::Check => (1, 0),
@@ -133,7 +165,7 @@ fn actions_from_tokens(tokens: &[ActionToken]) -> Result<Vec<Action>, TrainError
     tokens.iter().map(action_from_token).collect()
 }
 
-fn to_key(key: &DecisionKey) -> LogicalKey {
+pub(crate) fn to_key(key: &DecisionKey) -> LogicalKey {
     LogicalKey {
         actor: key.actor.index() as u8,
         street: map::street_index(key.street) as u8,
@@ -219,6 +251,7 @@ pub struct ResidentRun {
     import_scratch_bytes: usize,
     peak_worker_bytes: usize,
     card_bytes: usize,
+    r1: bool,
 }
 
 // The embedded prefix and shard metadata belongs to the history and index
@@ -257,7 +290,29 @@ impl ResidentRun {
             import_scratch_bytes: 0,
             peak_worker_bytes: 0,
             card_bytes: 0,
+            r1: false,
         })
+    }
+
+    pub fn new_r1(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+    ) -> Result<Self, TrainError> {
+        if !identity
+            .stop_after_passes
+            .is_multiple_of(epoch::EPOCH_PASSES)
+            || limits.scratch_bytes > epoch::TRAVERSAL_BYTES
+        {
+            return Err(TrainError::Invalid("R1 stop boundary or scratch limit"));
+        }
+        let mut run = Self::new(identity, limits, resident_limits)?;
+        run.r1 = true;
+        Ok(run)
+    }
+
+    pub fn is_r1(&self) -> bool {
+        self.r1
     }
 
     pub fn from_reference(
@@ -324,6 +379,7 @@ impl ResidentRun {
             import_scratch_bytes: overlap,
             peak_worker_bytes: 0,
             card_bytes: 0,
+            r1: false,
         })
     }
 
@@ -347,16 +403,24 @@ impl ResidentRun {
     pub fn checkpoint_metadata(&self) -> Result<Value, TrainError> {
         self.admit_checkpoint_scratch()?;
         let state = CheckpointState {
-            contract: CHECKPOINT_CONTRACT.to_owned(),
+            contract: if self.r1 {
+                epoch::R1_CONTRACT
+            } else {
+                CHECKPOINT_CONTRACT
+            }
+            .to_owned(),
             averaging: false,
             snapshots: [],
             identity: self.identity,
             limits: self.limits,
             trainer_generation: self.generation(),
-            committed_epoch: self.next_pass(),
+            committed_epoch: self.generation(),
             next_pass: self.next_pass(),
             seat_passes: self.seat_passes,
             counters: self.counters,
+            epoch_passes: self.r1.then_some(epoch::EPOCH_PASSES),
+            logical_chunk: self.r1.then_some(epoch::CHUNK_PASSES),
+            reduction_version: self.r1.then_some(1),
         };
         state.progress().validate_boundary()?;
         Ok(serde_json::to_value(state)?)
@@ -408,6 +472,7 @@ impl ResidentRun {
             import_scratch_bytes: RESIDENT_CHECKPOINT_OTHER_SCRATCH,
             peak_worker_bytes: 0,
             card_bytes: 0,
+            r1: state.contract == epoch::R1_CONTRACT,
         };
         if run.digest_with_validation(Some(rules))? != logical_digest {
             return Err(TrainError::Invalid("resident checkpoint logical digest"));
@@ -470,9 +535,17 @@ impl ResidentRun {
             counters: self.counters,
         };
         progress.validate_boundary()?;
-        let mut writer = LogicalHasher::new();
+        let mut writer = if self.r1 {
+            LogicalHasher::new_r1()
+        } else {
+            LogicalHasher::new()
+        };
         digest::write_identity(&mut writer, &self.identity).map_err(digest_error)?;
-        digest::write_limits(&mut writer, &self.limits).map_err(digest_error)?;
+        if self.r1 {
+            digest::write_u64(&mut writer, self.generation()).map_err(digest_error)?;
+        } else {
+            digest::write_limits(&mut writer, &self.limits).map_err(digest_error)?;
+        }
         digest::write_u64(&mut writer, self.next_pass()).map_err(digest_error)?;
         for count in self.seat_passes {
             digest::write_u64(&mut writer, count).map_err(digest_error)?;
@@ -572,6 +645,9 @@ impl ResidentRun {
         cache: &mut AssignmentCache,
         trace: bool,
     ) -> Result<ResidentPassReport, TrainError> {
+        if self.r1 {
+            return Err(TrainError::Invalid("R1 requires a complete epoch"));
+        }
         let pass = self.next_pass();
         let card_bytes = model
             .model_bytes()
@@ -652,6 +728,125 @@ impl ResidentRun {
         self.peak_worker_bytes = self.peak_worker_bytes.max(worker_peak);
         self.card_bytes = self.card_bytes.max(card_bytes);
         Ok(report)
+    }
+
+    pub fn run_epoch(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        workers: usize,
+    ) -> Result<EpochReport, TrainError> {
+        self.run_epoch_with_options(rules, model, workers, EpochOptions::default())
+    }
+
+    pub fn run_epoch_with_options(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        workers: usize,
+        options: EpochOptions,
+    ) -> Result<EpochReport, TrainError> {
+        let first_pass = self.next_pass();
+        let next_pass = first_pass
+            .checked_add(epoch::EPOCH_PASSES)
+            .ok_or(TrainError::Numeric("epoch boundary"))?;
+        if !self.r1
+            || workers == 0
+            || !first_pass.is_multiple_of(epoch::EPOCH_PASSES)
+            || next_pass > self.identity.stop_after_passes
+        {
+            return Err(TrainError::Invalid("R1 schedule or stop boundary"));
+        }
+        let active = workers.min(epoch::LOGICAL_CHUNKS);
+        capacity(
+            "workers",
+            active * (epoch::TRAVERSAL_BYTES + epoch::STACK_BYTES),
+            self.resident_limits.ledger.workers,
+        )?;
+        capacity(
+            "merge",
+            epoch::LOGICAL_CHUNKS * epoch::CHUNK_BYTES,
+            self.resident_limits.ledger.merge,
+        )?;
+        let card_bytes = self
+            .limits
+            .cache_bytes
+            .checked_add(model.scratch_bytes())
+            .and_then(|n| n.checked_mul(active))
+            .and_then(|n| n.checked_add(model.model_bytes()))
+            .ok_or(TrainError::Limit("epoch card accounting"))?;
+        capacity("cards", card_bytes, self.resident_limits.ledger.cards)?;
+        let inputs = worker::Inputs {
+            view: self.store.frozen_view(),
+            identity: self.identity,
+            limits: self.limits,
+            rules,
+            model,
+            generation: self.generation(),
+            first_pass,
+        };
+        let dispatched = epoch::dispatch(inputs, active, options)?;
+        let reduction_started = std::time::Instant::now();
+        let mut reduced = reduce::remap(
+            dispatched.chunks,
+            self.generation(),
+            first_pass,
+            self.resident_limits.ledger.merge,
+            self.limits.max_path,
+        )?;
+        let prepared = self.store.prepare_epoch(
+            &reduced.updates,
+            self.generation(),
+            first_pass,
+            epoch::EPOCH_PASSES,
+            reduced.probes,
+            reduced.input_bytes,
+        )?;
+        capacity("logical rows", prepared.rows_after(), self.limits.max_rows)?;
+        capacity(
+            "logical slots",
+            prepared.slots_after(),
+            self.limits.max_slots,
+        )?;
+        for (counter, added) in reduced
+            .counters
+            .streets
+            .iter_mut()
+            .zip(prepared.new_rows_by_street())
+        {
+            counter.new_rows = added;
+        }
+        let counters = self.counters.checked_add(reduced.counters)?;
+        let mut seat_passes = self.seat_passes;
+        for count in &mut seat_passes {
+            *count = count
+                .checked_add(epoch::EPOCH_PASSES / 6)
+                .ok_or(TrainError::Numeric("epoch seat passes"))?;
+        }
+        let peak_scratch_bytes = active * (reduced.scratch + epoch::STACK_BYTES);
+        let reduction_micros =
+            u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let merge_bytes = prepared.scratch_bytes();
+        self.store.commit(prepared)?;
+        self.counters = counters;
+        self.seat_passes = seat_passes;
+        self.peak_worker_bytes = self.peak_worker_bytes.max(peak_scratch_bytes);
+        self.card_bytes = self.card_bytes.max(card_bytes);
+        Ok(EpochReport {
+            first_pass,
+            next_pass,
+            counters: reduced.counters,
+            active_workers: active,
+            peak_scratch_bytes,
+            card_bytes,
+            max_queue_depth: dispatched.max_queue_depth,
+            reduction_micros,
+            trace_digests: reduced.trace_digests,
+            merge_bytes,
+            peak_active_workers: dispatched.peak_active_workers,
+            completion_order: dispatched.completion_order,
+            delivery_order: dispatched.delivery_order,
+        })
     }
 
     /// Diagnostic/codec bridge only. The hot walk does not expand its backing

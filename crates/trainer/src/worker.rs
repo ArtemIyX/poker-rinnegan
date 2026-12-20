@@ -1,0 +1,206 @@
+//! One logical chunk, retaining raw visits under a compact local prefix dictionary.
+use rinnegan_abstraction::{artifact::VerifiedArtifact, cache::AssignmentCache};
+use rinnegan_game::{Action, ValidatedRules};
+use rinnegan_store::{ActionToken, Edge, FrozenStoreView, ProbeStats, arena::MAX_WIDTH};
+use std::{
+    cell::Cell,
+    mem::size_of,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use crate::{
+    DecisionKey, RunIdentity, RunLimits, TrainError, adapter,
+    epoch::{CHUNK_BYTES, CHUNK_PASSES, TRAVERSAL_BYTES},
+    map,
+    resident::{action_token, capacity, to_key},
+    serial::{self, FrozenRows, RunCounters},
+};
+
+struct Reader<'a> {
+    view: FrozenStoreView<'a>,
+    stats: Cell<ProbeStats>,
+}
+
+impl FrozenRows for Reader<'_> {
+    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError> {
+        let key = to_key(key);
+        let tokens: Vec<_> = actions.iter().copied().map(action_token).collect();
+        let mut stats = self.stats.get();
+        let row = self.view.read(&key, &tokens, &mut stats)?;
+        self.stats.set(stats);
+        Ok(row)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Prefix {
+    pub parent: u32,
+    pub edge: Edge,
+}
+
+pub(crate) struct Visit {
+    pub pass: u64,
+    pub ordinal: usize,
+    pub prefix: u32,
+    pub actor: u8,
+    pub street: u8,
+    pub bucket: u16,
+    pub width: usize,
+    pub actions: [ActionToken; MAX_WIDTH],
+    pub deltas: [f64; MAX_WIDTH],
+}
+
+pub(crate) struct Chunk {
+    pub generation: u64,
+    pub id: usize,
+    pub passes: [u64; CHUNK_PASSES],
+    pub trace_digests: [[u8; 32]; CHUNK_PASSES],
+    pub prefixes: Vec<Prefix>,
+    pub visits: Vec<Visit>,
+    pub counters: RunCounters,
+    pub probes: ProbeStats,
+    pub scratch: usize,
+}
+
+impl Chunk {
+    fn new(generation: u64, id: usize) -> Self {
+        Self {
+            generation,
+            id,
+            passes: [u64::MAX; CHUNK_PASSES],
+            trace_digests: [[0; 32]; CHUNK_PASSES],
+            prefixes: Vec::new(),
+            visits: Vec::new(),
+            counters: RunCounters::default(),
+            probes: ProbeStats::default(),
+            scratch: 0,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.prefixes.capacity() * size_of::<Prefix>()
+            + self.visits.capacity() * size_of::<Visit>()
+    }
+
+    fn prefix(&mut self, path: &[Edge]) -> Result<u32, TrainError> {
+        let mut parent = 0;
+        for &edge in path {
+            let node = Prefix { parent, edge };
+            parent = if let Some(index) = self.prefixes.iter().position(|p| *p == node) {
+                (index + 1) as u32
+            } else {
+                if self.prefixes.len() == self.prefixes.capacity() {
+                    capacity(
+                        "chunk output",
+                        self.bytes() + size_of::<Prefix>(),
+                        CHUNK_BYTES,
+                    )?;
+                    self.prefixes
+                        .try_reserve_exact(1)
+                        .map_err(|_| TrainError::Limit("chunk prefixes"))?;
+                    capacity("chunk output", self.bytes(), CHUNK_BYTES)?;
+                }
+                self.prefixes.push(node);
+                self.prefixes.len() as u32
+            };
+        }
+        Ok(parent)
+    }
+
+    fn push(&mut self, visit: Visit) -> Result<(), TrainError> {
+        if self.visits.len() == self.visits.capacity() {
+            capacity(
+                "chunk output",
+                self.bytes() + size_of::<Visit>(),
+                CHUNK_BYTES,
+            )?;
+            self.visits
+                .try_reserve_exact(1)
+                .map_err(|_| TrainError::Limit("chunk visits"))?;
+            capacity("chunk output", self.bytes(), CHUNK_BYTES)?;
+        }
+        self.visits.push(visit);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Inputs<'a> {
+    pub view: FrozenStoreView<'a>,
+    pub identity: RunIdentity,
+    pub limits: RunLimits,
+    pub rules: &'a ValidatedRules,
+    pub model: &'a VerifiedArtifact,
+    pub generation: u64,
+    pub first_pass: u64,
+}
+
+pub(crate) fn run_chunk(
+    inputs: Inputs<'_>,
+    id: usize,
+    cache: &mut AssignmentCache,
+    cancel: &AtomicBool,
+) -> Result<Chunk, TrainError> {
+    let reader = Reader {
+        view: inputs.view,
+        stats: Cell::new(ProbeStats::default()),
+    };
+    let mut chunk = Chunk::new(inputs.generation, id);
+    let first = inputs.first_pass + (id * CHUNK_PASSES) as u64;
+    let mut limits = inputs.limits;
+    limits.scratch_bytes = limits.scratch_bytes.min(TRAVERSAL_BYTES);
+    for offset in 0..CHUNK_PASSES {
+        if cancel.load(Ordering::Acquire) {
+            return Err(TrainError::Invalid("epoch cancelled"));
+        }
+        let pass = first + offset as u64;
+        let draft = serial::walk_pass(
+            &reader,
+            inputs.identity,
+            limits,
+            pass,
+            inputs.rules,
+            inputs.model,
+            cache,
+            false,
+        )?;
+        // Conversion replays one bounded path and one fixed action layout at a time.
+        let scratch = draft
+            .scratch_used
+            .checked_add(limits.max_path * 64 + 4096)
+            .ok_or(TrainError::Limit("worker scratch accounting"))?;
+        capacity("traversal scratch", scratch, limits.scratch_bytes)?;
+        chunk.scratch = chunk.scratch.max(scratch);
+        chunk.counters = chunk.counters.checked_add(draft.counters)?;
+        for (ordinal, update) in draft.updates.into_iter().enumerate() {
+            adapter::validate_key_and_actions(&update.key, &update.actions, inputs.rules)?;
+            let key = to_key(&update.key);
+            let prefix = chunk.prefix(&key.path)?;
+            let width = update.actions.len();
+            let mut actions = [ActionToken::default(); MAX_WIDTH];
+            for (dest, action) in actions.iter_mut().zip(update.actions) {
+                *dest = action_token(action);
+            }
+            let mut deltas = [0.0; MAX_WIDTH];
+            deltas[..width].copy_from_slice(&update.deltas);
+            chunk.push(Visit {
+                pass,
+                ordinal,
+                prefix,
+                actor: key.actor,
+                street: map::street_index(update.key.street) as u8,
+                bucket: key.bucket,
+                width,
+                actions,
+                deltas,
+            })?;
+        }
+        chunk.passes[offset] = pass;
+        chunk.trace_digests[offset] = *blake3::Hash::from_hex(&draft.trace_digest)
+            .map_err(|_| TrainError::Invalid("epoch trace digest"))?
+            .as_bytes();
+    }
+    chunk.probes = reader.stats.get();
+    Ok(chunk)
+}

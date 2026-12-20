@@ -3,12 +3,15 @@
 
 pub mod adapter;
 pub mod digest;
+pub mod epoch;
 pub mod map;
 pub mod micro_io;
 pub mod policy;
+mod reduce;
 pub mod resident;
 pub mod serial;
 pub mod simulate;
+mod worker;
 
 pub use map::{DecisionKey, PathEdge, Row, RunLimits};
 pub use serial::{PassReport, RunCounters, RunIdentity, SerialRun, StreetCounters};
