@@ -26,6 +26,9 @@ pub struct ResourceProjection {
     pub limit: u64,
     pub slope_numerator: u64,
     pub slope_denominator: u64,
+    pub observed_slope_numerator: u64,
+    pub observed_slope_denominator: u64,
+    pub fixed_growth_reserve: u64,
     /// Descriptive mean; admission uses exact rational arithmetic.
     pub average_growth_per_pass: f64,
     pub projected: u128,
@@ -42,6 +45,7 @@ pub struct Forecast {
     pub first_sample_pass: u64,
     pub last_sample_pass: u64,
     pub measured_intervals: usize,
+    pub diagnostic_recommended: bool,
     pub resources: BTreeMap<String, ResourceProjection>,
 }
 
@@ -62,6 +66,22 @@ pub fn forecast(
     samples: &[Sample],
     requested_passes: u64,
     epoch_passes: u64,
+) -> Result<Forecast, ConfigError> {
+    forecast_with_floors(samples, requested_passes, epoch_passes, &BTreeMap::new())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GrowthFloor {
+    pub numerator: u64,
+    pub denominator: u64,
+    pub fixed_reserve: u64,
+}
+
+pub(crate) fn forecast_with_floors(
+    samples: &[Sample],
+    requested_passes: u64,
+    epoch_passes: u64,
+    floors: &BTreeMap<String, GrowthFloor>,
 ) -> Result<Forecast, ConfigError> {
     if samples.len() < 2 {
         return Err(invalid("capacity forecast needs at least two measurements"));
@@ -122,17 +142,34 @@ pub fn forecast(
                 denominator = passes;
             }
         }
+        let observed_slope_numerator = numerator;
+        let observed_slope_denominator = denominator;
+        let fixed_growth_reserve = if let Some(floor) = floors.get(name) {
+            if floor.denominator == 0 {
+                return Err(invalid("invalid growth floor denominator"));
+            }
+            if u128::from(floor.numerator) * u128::from(denominator)
+                > u128::from(numerator) * u128::from(floor.denominator)
+            {
+                numerator = floor.numerator;
+                denominator = floor.denominator;
+            }
+            floor.fixed_reserve
+        } else {
+            0
+        };
         let scaled_numerator = 6 * u128::from(numerator);
         let scaled_denominator = 5 * u128::from(denominator);
         let projected_growth = checked_product(scaled_numerator, u128::from(requested_passes))?
             .div_ceil(scaled_denominator);
-        let projected = u128::from(resource.used)
+        let base = u128::from(resource.used) + u128::from(fixed_growth_reserve);
+        let projected = base
             .checked_add(projected_growth)
             .ok_or_else(|| invalid("resource projection arithmetic overflow"))?;
-        let permitted = if resource.used > resource.limit {
+        let permitted = if base > u128::from(resource.limit) {
             0
         } else {
-            let available = u128::from(resource.limit - resource.used);
+            let available = u128::from(resource.limit) - base;
             let span = checked_product(available, scaled_denominator)?
                 .checked_div(scaled_numerator)
                 .unwrap_or(u128::from(u64::MAX));
@@ -152,6 +189,9 @@ pub fn forecast(
                 limit: resource.limit,
                 slope_numerator: numerator,
                 slope_denominator: denominator,
+                observed_slope_numerator,
+                observed_slope_denominator,
+                fixed_growth_reserve,
                 average_growth_per_pass: total_growth as f64
                     / (last.next_pass - first.next_pass) as f64,
                 projected,
@@ -171,6 +211,7 @@ pub fn forecast(
         first_sample_pass: first.next_pass,
         last_sample_pass: last.next_pass,
         measured_intervals: recent.len() - 1,
+        diagnostic_recommended: false,
         resources,
     })
 }

@@ -161,8 +161,12 @@ class Qualification:
         if value["certified_profile"]:
             if os.name == "nt" and (not command["job_verified"] or command["job_limit_bytes"] != 48 * GIB):
                 raise RuntimeError("certified Windows process escaped the 48 GiB job")
-            if not value.get("host_monitor"):
-                raise RuntimeError("certified local12 host monitor receipt missing")
+            monitor = value.get("host_monitor")
+            if not monitor or monitor.get("failure") is not None:
+                raise RuntimeError("certified local12 host monitor receipt missing or failed")
+            v.require_matching(monitor["first"]["environment_cap_bytes"], 48 * GIB, "certified hard environment cap")
+            if not 0 < monitor["maximum_environment_charge_bytes"] <= 48 * GIB:
+                raise RuntimeError("missing or excessive certified environment peak")
             if command.get("peak_job_memory_bytes") is not None and command["peak_job_memory_bytes"] > 48 * GIB:
                 raise RuntimeError("certified Job Object peak exceeded hard environment cap")
         reservation = PRODUCTION_RESERVATIONS if value["certified_profile"] else DIAGNOSTIC_RESERVATIONS
@@ -348,6 +352,39 @@ def continue_from(q, source, start, target, epoch, label, *, workers=None):
     return result
 
 
+def promote(q, label, run, start, target, epoch, cadence=None):
+    """Attempt a promotion; acquire up to four additional measured intervals if evidence is flat."""
+    result = q.resume(label, run, start, target, epoch, cadence=cadence)
+    measured = []
+    for attempt in range(4):
+        if result["status"] == "ok":
+            break
+        state = result["state"]
+        safe = state.get("safe_diagnostic_passes")
+        forecast = state.get("forecast") or {}
+        if safe is None and forecast.get("diagnostic_recommended") and forecast.get("limiting_resource") == "logical_growth_evidence":
+            safe = forecast.get("safe_passes")
+        durable = state.get("last_durable_pass")
+        if not isinstance(safe, int) or safe <= 0 or durable is None or durable >= target:
+            break
+        span = min(safe, target - durable)
+        span = span // epoch * epoch
+        if span == 0:
+            break
+        next_pass = durable + span
+        diagnostic = q.resume(f"{label}-measure-{attempt + 1}", run, durable, next_pass, epoch, cadence=cadence)
+        measured.append(diagnostic)
+        if diagnostic["status"] != "ok":
+            break
+        if next_pass == target:
+            result = diagnostic
+            break
+        result = q.resume(f"{label}-retry-{attempt + 1}", run, next_pass, target, epoch, cadence=cadence)
+    if measured:
+        result["additional_measurements"] = measured
+    return result
+
+
 def production_pilot(q, layout, geometry):
     config, run = fixture(q.path / "pilot", q.model, layout=layout, geometry=geometry,
                           certified=True)
@@ -395,7 +432,7 @@ def production_pilot(q, layout, geometry):
             "previous_pause_fraction": pause_fraction, "checkpoint_every_epochs": cadence,
             "maximum_lost_passes": cadence * 96, "target": target,
         })
-        result = q.resume(f"pilot-extension-{target}", run, start, target, 96, cadence=cadence)
+        result = promote(q, f"pilot-extension-{target}", run, start, target, 96, cadence=cadence)
         accepted["extensions"].append({"target": target, "checkpoint_every_epochs": cadence, **result})
         q.evidence.write_json("pilot-receipt.json", accepted)
         if result["status"] != "ok":
@@ -480,7 +517,7 @@ def benchmark(q, layout, geometry, certified):
     result = {"status": "ok", "certified": True, "cohorts": [], "extensions": []}
     start = initial
     for target in BENCHMARK_TARGETS:
-        advanced = q.resume(f"benchmark-common-{target}", run, start, target, 384)
+        advanced = promote(q, f"benchmark-common-{target}", run, start, target, 384)
         result["extensions"].append({"target": target, **advanced})
         q.evidence.write_json("production-benchmark.json", result)
         if advanced["status"] != "ok":
@@ -517,7 +554,9 @@ def main():
             summary["production_benchmark"] = bench
             summary["phase18_accepted"] = (
                 len(pilot.get("extensions", [])) == 2
-                and all(x.get("status") == "ok" for x in pilot["extensions"])
+                and all(x.get("status") == "ok" and not x["state"].get("capacity_diagnostic_only") for x in pilot["extensions"])
+                and len(bench.get("extensions", [])) == 2
+                and all(x.get("status") == "ok" and not x["state"].get("capacity_diagnostic_only") for x in bench["extensions"])
                 and len(bench.get("cohorts", [])) == 2
                 and all(x["complete"] for x in bench["cohorts"])
             )

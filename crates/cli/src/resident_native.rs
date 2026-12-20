@@ -909,6 +909,7 @@ fn project(
     samples: &[crate::forecast::Sample],
     requested_passes: u64,
     epoch_passes: u64,
+    layout: rinnegan_store::ActionLayoutKind,
     boundary: Boundary,
 ) -> Result<crate::forecast::Forecast, ResidentFailure> {
     if samples.len() < 5
@@ -963,8 +964,100 @@ fn project(
             }
         }
     }
-    crate::forecast::forecast(&measurements, requested_passes, epoch_passes)
-        .map_err(|error| ResidentFailure::new("CAPACITY", 3, error, boundary))
+    use crate::forecast::GrowthFloor;
+    let failure = |error| ResidentFailure::new("CAPACITY", 3, error, boundary);
+    let observed = crate::forecast::forecast(&measurements, requested_passes, epoch_passes)
+        .map_err(failure)?;
+    let shards = observed
+        .resources
+        .iter()
+        .filter(|(name, _)| name.starts_with("shard_") && name.ends_with("_rows"));
+    let worst_shard = shards
+        .clone()
+        .map(|(_, resource)| resource)
+        .filter(|resource| resource.slope_numerator > 0)
+        .max_by(|a, b| {
+            (u128::from(a.slope_numerator) * u128::from(b.slope_denominator))
+                .cmp(&(u128::from(b.slope_numerator) * u128::from(a.slope_denominator)))
+        });
+    let mut floors = std::collections::BTreeMap::new();
+    if let Some(worst) = worst_shard {
+        for (name, resource) in shards.clone() {
+            if resource.slope_numerator == 0 {
+                floors.insert(
+                    name.clone(),
+                    GrowthFloor {
+                        numerator: worst.slope_numerator,
+                        denominator: worst.slope_denominator,
+                        fixed_reserve: 0,
+                    },
+                );
+            }
+        }
+    }
+    let logical = ["payload_slots", "prefix_nodes", "prefix_lookup_slots"];
+    let missing_logical = logical
+        .iter()
+        .any(|name| !observed.resources.contains_key(*name))
+        || (0..256).any(|shard| {
+            !observed
+                .resources
+                .contains_key(&format!("shard_{shard:03}_rows"))
+        });
+    let any_growth = worst_shard.is_some()
+        || logical
+            .iter()
+            .filter_map(|name| observed.resources.get(*name))
+            .any(|resource| resource.slope_numerator > 0);
+    let mut diagnostic_recommended = missing_logical || !any_growth;
+    if layout == rinnegan_store::ActionLayoutKind::Occupied
+        && let Some(index) = observed.resources.get("index_bytes")
+        && index.slope_numerator == 0
+    {
+        if let Some(payload) = observed
+            .resources
+            .get("payload_slots")
+            .filter(|resource| resource.slope_numerator > 0)
+        {
+            // Occupied action codes use two bytes per initialized payload slot.
+            // Account for one additional 65,536-code slab to bound allocation
+            // rounding even when all observed intervals fit in an existing slab.
+            floors.insert(
+                "index_bytes".into(),
+                GrowthFloor {
+                    numerator: payload
+                        .slope_numerator
+                        .checked_mul(2)
+                        .ok_or_else(|| numeric(boundary))?,
+                    denominator: payload.slope_denominator,
+                    fixed_reserve: 65_536 * 2,
+                },
+            );
+        } else {
+            diagnostic_recommended = true;
+        }
+    }
+    let mut forecast = if floors.is_empty() {
+        observed
+    } else {
+        crate::forecast::forecast_with_floors(
+            &measurements,
+            requested_passes,
+            epoch_passes,
+            &floors,
+        )
+        .map_err(failure)?
+    };
+    if diagnostic_recommended {
+        let span = 25 * epoch_passes;
+        if forecast.safe_passes > span {
+            forecast.safe_passes = span;
+            forecast.limiting_resource = Some("logical_growth_evidence".into());
+        }
+        forecast.admitted &= requested_passes <= forecast.safe_passes;
+        forecast.diagnostic_recommended = true;
+    }
+    Ok(forecast)
 }
 
 fn forecast_refusal(forecast: &crate::forecast::Forecast, boundary: Boundary) -> ResidentFailure {
@@ -1069,10 +1162,17 @@ fn execute(
                 boundary,
             )?;
         } else {
-            let forecast = project(&samples, additional, run.epoch_passes(), boundary)?;
+            let forecast = project(
+                &samples,
+                additional,
+                run.epoch_passes(),
+                limits.action_layout,
+                boundary,
+            )?;
             if !forecast.admitted {
                 return Err(forecast_refusal(&forecast, boundary));
             }
+            peak.capacity_diagnostic_only |= forecast.diagnostic_recommended;
             peak.forecast = Some(forecast);
         }
     }
@@ -1176,8 +1276,10 @@ fn execute(
                     &samples,
                     target - run.next_pass(),
                     run.epoch_passes(),
+                    limits.action_layout,
                     boundary,
                 )?;
+                peak.capacity_diagnostic_only |= forecast.diagnostic_recommended;
                 if !forecast.admitted {
                     stop = Some(forecast.clone());
                 }
@@ -1536,6 +1638,81 @@ mod tests {
     use crate::forecast::{Resource, Sample};
 
     #[test]
+    fn flat_shards_and_occupied_index_receive_measured_growth_floors() {
+        let samples: Vec<_> = (0..5)
+            .map(|index| {
+                let resource = |used, limit| Resource { used, limit };
+                Sample {
+                    next_pass: index * 96,
+                    resources: [
+                        ("shard_000_rows".into(), resource(10 + 10 * index, 1000)),
+                        ("shard_001_rows".into(), resource(90, 100)),
+                        ("payload_slots".into(), resource(100 + 20 * index, 1000)),
+                        ("prefix_nodes".into(), resource(100, 1000)),
+                        ("prefix_lookup_slots".into(), resource(99, 2000)),
+                        ("index_bytes".into(), resource(1_000_000, 2_000_000)),
+                    ]
+                    .into(),
+                }
+            })
+            .collect();
+        let boundary = Boundary::default();
+        let forecast = project(
+            &samples,
+            96,
+            96,
+            rinnegan_store::ActionLayoutKind::Occupied,
+            boundary,
+        )
+        .unwrap();
+        assert!(!forecast.admitted);
+        assert_eq!(
+            forecast.limiting_resource.as_deref(),
+            Some("shard_001_rows")
+        );
+        let shard = &forecast.resources["shard_001_rows"];
+        assert_eq!(shard.observed_slope_numerator, 0);
+        assert_eq!((shard.slope_numerator, shard.slope_denominator), (10, 96));
+        assert_eq!(shard.projected, 102);
+        let occupied = &forecast.resources["index_bytes"];
+        assert_eq!(occupied.observed_slope_numerator, 0);
+        assert_eq!(
+            (occupied.slope_numerator, occupied.slope_denominator),
+            (40, 96)
+        );
+        assert_eq!(occupied.fixed_growth_reserve, 131_072);
+        assert_eq!(occupied.projected, 1_131_120);
+
+        let flat: Vec<_> = samples
+            .iter()
+            .map(|sample| Sample {
+                next_pass: sample.next_pass,
+                resources: samples[4].resources.clone(),
+            })
+            .collect();
+        let long = project(
+            &flat,
+            26 * 96,
+            96,
+            rinnegan_store::ActionLayoutKind::Compact,
+            boundary,
+        )
+        .unwrap();
+        assert!(!long.admitted && long.diagnostic_recommended);
+        assert_eq!(long.safe_passes, 25 * 96);
+        let short = project(
+            &flat,
+            25 * 96,
+            96,
+            rinnegan_store::ActionLayoutKind::Compact,
+            boundary,
+        )
+        .unwrap();
+        assert!(short.admitted && short.diagnostic_recommended);
+        assert_eq!(short.resources["index_bytes"].slope_numerator, 0);
+    }
+
+    #[test]
     fn promotion_requires_four_intervals_and_current_disk_headroom() {
         let mut samples: Vec<_> = (0..5)
             .map(|index| Sample {
@@ -1560,8 +1737,27 @@ mod tests {
             })
             .collect();
         let boundary = Boundary::default();
-        assert!(project(&samples[..4], 192, 96, boundary).is_err());
-        assert!(project(&samples, 192, 96, boundary).unwrap().admitted);
+        assert!(
+            project(
+                &samples[..4],
+                192,
+                96,
+                rinnegan_store::ActionLayoutKind::Wide,
+                boundary
+            )
+            .is_err()
+        );
+        assert!(
+            project(
+                &samples,
+                192,
+                96,
+                rinnegan_store::ActionLayoutKind::Wide,
+                boundary
+            )
+            .unwrap()
+            .admitted
+        );
         // The generation size trend is unchanged. Another process consumed
         // free space since the previous interval and the new limit now blocks
         // promotion while retaining the current generation.
@@ -1570,7 +1766,14 @@ mod tests {
             .get_mut("disk_generations_bytes")
             .unwrap()
             .limit = 155;
-        let refused = project(&samples, 192, 96, boundary).unwrap();
+        let refused = project(
+            &samples,
+            192,
+            96,
+            rinnegan_store::ActionLayoutKind::Wide,
+            boundary,
+        )
+        .unwrap();
         assert!(!refused.admitted);
         assert_eq!(
             refused.limiting_resource.as_deref(),
