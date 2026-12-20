@@ -431,7 +431,8 @@ def production_pilot(q, layout, geometry):
         # more than 5% of wall time, price a longer cadence up to 1% of the new
         # segment (and never below the accepted 250-epoch recovery exercise).
         ceiling = max(250, (target - start) // 96 // 100)
-        cadence = min(ceiling, max(250, math.ceil(cadence * pause_fraction / 0.05)))
+        proposed = min(ceiling, max(250, math.ceil(cadence * pause_fraction / 0.05)))
+        cadence = max(250, (proposed // 25) * 25)
         q.evidence.write_json(f"cadence-{target}.json", {
             "previous_pause_fraction": pause_fraction, "checkpoint_every_epochs": cadence,
             "maximum_lost_passes": cadence * 96, "target": target,

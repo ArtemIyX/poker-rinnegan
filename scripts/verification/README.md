@@ -138,10 +138,10 @@ The qualification starts with ten exact local12 epochs across wide, compact and 
 A retained capacity refusal allows a new measured assessment from the actual durable generation. Use the same binary and snapshot; request the original whole-epoch target. The harness verifies a fresh read-only restore, runs only forecast-admitted measurement spans of at most 100 epochs (four regular observation intervals), then requests a new forecast. Refusal receipts remain intact, and no existing snapshot is edited.
 
 ```sh
-python -B scripts/verification/local12_qualification.py --out target/verification/local12-reassessment --executable target/release/rinnegan --model-directory <verified-local12-artifact-directory> --reassess-run <existing-run> --target 10000032 --checkpoint-every-epochs 937
+python -B scripts/verification/local12_qualification.py --out target/verification/local12-reassessment --executable target/release/rinnegan --model-directory <verified-local12-artifact-directory> --reassess-run <existing-run> --target 10000032 --checkpoint-every-epochs 925
 ```
 
-Add `--benchmark-cohort` for a 384-pass common-checkpoint reassessment. A production target qualifies only after the actual forecast-admitted boundary and exact zero-work restore pass.
+Add `--benchmark-cohort` for a 384-pass common-checkpoint reassessment. A production target qualifies only after the actual forecast-admitted boundary and exact zero-work restore pass. When the measured pause budget permits, align the save interval with the 25-epoch observation cadence to avoid short, high-variance growth samples.
 
 Long native or production runs should be launched with a process supervisor that preserves their logs and allows runs to finish beyond interactive command timeouts. `qualification.json` records each completed stage and any capacity refusal. `phase18_accepted` is true only after the actual certified pilot, both required extensions and both production benchmark cohorts pass.
 
