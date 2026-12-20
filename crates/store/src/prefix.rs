@@ -306,6 +306,93 @@ impl PrefixDictionary {
         Ok(path)
     }
 
+    /// Expand into caller-owned fixed scratch, with the same validation as the
+    /// comparison-only expanding interface.
+    pub(crate) fn expand_into<'a>(
+        &self,
+        mut id: HistoryId,
+        path: &'a mut [Edge; 244],
+    ) -> Result<&'a [Edge], StoreError> {
+        self.node(id)?;
+        let mut len = 0;
+        while id != ROOT {
+            if len == self.max_depth {
+                return Err(StoreError::Invalid("nonterminating prefix"));
+            }
+            let node = self.node(id)?;
+            if node.parent == 0 || node.parent >= id {
+                return Err(StoreError::Invalid("invalid prefix parent"));
+            }
+            path[len] = node.edge;
+            len += 1;
+            id = node.parent;
+        }
+        let path = &mut path[..len];
+        path.reverse();
+        self.validate_path(path)?;
+        Ok(path)
+    }
+
+    /// Probe an already validated parent and edge without expanding the path.
+    pub(crate) fn child(&self, parent: HistoryId, edge: Edge) -> Option<HistoryId> {
+        match self.probe(
+            PrefixNode { parent, edge },
+            &[],
+            &mut PrefixProbeStats::default(),
+        ) {
+            Probe::Hit(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Rebuild one parent-first node; no intermediate dictionary is required.
+    pub(crate) fn restore_node(
+        &mut self,
+        id: HistoryId,
+        node: PrefixNode,
+    ) -> Result<(), StoreError> {
+        if id == ROOT {
+            return if node == ROOT_NODE {
+                Ok(())
+            } else {
+                Err(StoreError::Invalid("invalid root node"))
+            };
+        }
+        if id != self.nodes.len() as u64 + 1
+            || node.parent == 0
+            || node.parent >= id
+            || self.nodes.len() == self.max_nodes
+        {
+            return Err(StoreError::Invalid("invalid restored prefix id or parent"));
+        }
+        let mut scratch = [Edge::Action(0); 244];
+        let path = self.expand_into(node.parent, &mut scratch)?;
+        if path.len() == self.max_depth {
+            return Err(StoreError::Invalid("restored prefix depth"));
+        }
+        let street = path
+            .iter()
+            .rev()
+            .find_map(|edge| match edge {
+                Edge::Street(street) => Some(*street),
+                _ => None,
+            })
+            .unwrap_or(0);
+        match node.edge {
+            Edge::Action(ordinal) if ordinal < 5 => {}
+            Edge::Street(next) if next == street + 1 && next < 4 => {}
+            _ => return Err(StoreError::Invalid("restored prefix edge sequence")),
+        }
+        let slot = match self.probe(node, &[], &mut PrefixProbeStats::default()) {
+            Probe::Vacant(slot) => slot,
+            Probe::Hit(_) => return Err(StoreError::Invalid("duplicate restored prefix tuple")),
+            Probe::Exhausted => return Err(StoreError::Invalid("restored prefix table exhausted")),
+        };
+        self.nodes.push(node);
+        self.slots[slot] = id;
+        Ok(())
+    }
+
     /// Input order is an alias order, never the ID assignment order.
     /// New IDs are assigned depth-first by depth level, then sorted by the
     /// resolved parent and edge discriminator/value within that level.

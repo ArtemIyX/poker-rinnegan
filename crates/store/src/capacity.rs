@@ -5,7 +5,8 @@ use crate::{Mixer, StoreError};
 
 const MIB: usize = 1 << 20;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ledger {
     pub payload: usize,
     pub index: usize,
@@ -93,7 +94,8 @@ pub(crate) fn product(a: usize, b: usize) -> Result<usize, StoreError> {
         .ok_or(StoreError::Numeric("allocation byte product"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResidentLimits {
     pub payload_slots: usize,
     pub shard_count: usize,

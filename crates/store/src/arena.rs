@@ -23,7 +23,8 @@ const MAX_OFFSET: u64 = (1u64 << 48) - 1;
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Namespace has one fixed seat order, current-street recall and key encoding v1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Namespace {
     pub rules: [u8; 32],
     pub menu: [u8; 32],
@@ -450,6 +451,107 @@ impl ResidentStore {
         stats.record(probe.probes, probe.collisions, result.is_some())?;
         self.stats.set(stats);
         Ok(result)
+    }
+
+    /// Number of initialized regret values, excluding unused reservation.
+    pub const fn payload_slots(&self) -> usize {
+        self.used
+    }
+
+    pub fn prefix_count(&self) -> usize {
+        self.prefixes.count()
+    }
+
+    pub const fn allocated(&self) -> Ledger {
+        self.allocated
+    }
+
+    /// Fixed traversal stack, path, and one row's bookkeeping.
+    pub fn canonical_scratch_bound(&self) -> Result<usize, StoreError> {
+        const SCRATCH: usize = 8192;
+        check("merge", SCRATCH, self.limits.ledger.merge)?;
+        Ok(SCRATCH)
+    }
+
+    /// Visit rows by typed full-path order, then street, actor and bucket.
+    /// The prefix index gives constant-space ordered child lookup and the row
+    /// index gives bounded lookup within each path. No sort runs or expanded
+    /// rows are retained, even when the resident table fills its reservation.
+    pub fn visit_canonical<E: From<StoreError>>(
+        &self,
+        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.canonical_scratch_bound()?;
+        if self.preparation.load(Ordering::Acquire) {
+            return Err(StoreError::Stale.into());
+        }
+        let mut path = [Edge::Action(0); 244];
+        let mut ids = [1u64; 245];
+        let mut streets = [0u8; 245];
+        // 0 visits the current node, 1..=5 visits action children,
+        // 6 visits the next street child, and 7 ascends.
+        let mut cursors = [0u8; 245];
+        let mut depth = 0;
+        let mut rows = 0usize;
+        loop {
+            let street = streets[depth];
+            let cursor = cursors[depth];
+            if cursor == 0 {
+                for actor in 0..6 {
+                    for bucket in 0..self.namespace.buckets[street as usize] {
+                        let key = PackedKey::pack(
+                            ids[depth],
+                            bucket,
+                            actor,
+                            street,
+                            self.namespace.buckets,
+                        )?;
+                        let probe = self.index.probe(key, &[]);
+                        if let ProbeOutcome::Hit { slot, descriptor } = probe.outcome {
+                            let desc = Descriptor::decode(descriptor)?;
+                            let span = desc.span(self.used)?;
+                            let actions =
+                                &self.layouts[self.flat_slot(probe.shard, slot)][..desc.width()];
+                            ActionToken::validate(actions)?;
+                            let regrets = &self.payload[span];
+                            if regrets.iter().any(|value| !value.is_finite()) {
+                                return Err(StoreError::Numeric("resident regret").into());
+                            }
+                            visit(&path[..depth], key, actions, regrets)?;
+                            rows += 1;
+                        }
+                    }
+                }
+                cursors[depth] = 1;
+                continue;
+            }
+            if cursor == 7 || depth == self.limits.max_depth {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                continue;
+            }
+            cursors[depth] += 1;
+            let (edge, child_street) = if cursor <= 5 {
+                (Edge::Action(cursor - 1), street)
+            } else if street < 3 {
+                (Edge::Street(street + 1), street + 1)
+            } else {
+                continue;
+            };
+            if let Some(id) = self.prefixes.child(ids[depth], edge) {
+                path[depth] = edge;
+                depth += 1;
+                ids[depth] = id;
+                streets[depth] = child_street;
+                cursors[depth] = 0;
+            }
+        }
+        if rows != self.rows {
+            return Err(StoreError::Invalid("canonical traversal row count").into());
+        }
+        Ok(())
     }
 
     /// Comparison-only expansion. No expanded map is held by the training store.

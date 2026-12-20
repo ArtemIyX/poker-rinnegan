@@ -3,9 +3,13 @@
 
 pub mod arena;
 pub mod capacity;
+mod checkpoint_path;
+pub mod codec;
 pub mod key;
 pub mod prefix;
 pub mod prepare;
+pub mod publish;
+pub mod restore;
 pub mod shard;
 
 pub use arena::{

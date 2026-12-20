@@ -406,8 +406,10 @@ dependencies = [
  "rinnegan-abstraction",
  "rinnegan-cards",
  "rinnegan-game",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

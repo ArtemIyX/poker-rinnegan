@@ -3,7 +3,7 @@ use crate::{PackedKey, StoreError};
 use std::mem::{align_of, size_of};
 
 /// Stable SplitMix64 finalizer, or constant mixer for deliberate collision tests.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum Mixer {
     Stable,
     Constant,
