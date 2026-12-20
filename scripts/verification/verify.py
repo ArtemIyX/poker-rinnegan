@@ -1408,7 +1408,7 @@ def native(evidence, local12=False, restricted_reference=None):
         )
         recovery_args = ("cargo", "test", "--locked", "-p", "rinnegan-trainer", "--test", "resident_recovery")
         evidence.run("resident-recovery-list", (*recovery_args, "--", "--list"), cwd=source, env=env)
-        evidence.run("resident-recovery", ("cargo", "test", "--release", *recovery_args[2:], "--", "--nocapture"),
+        evidence.run("resident-recovery-test", ("cargo", "test", "--release", *recovery_args[2:], "--", "--nocapture"),
                      cwd=source, env=env)
         from resident_recovery import run_recovery
         reference = json.loads((evidence.path / "micro-round-trip.json").read_text(encoding="utf-8"))
