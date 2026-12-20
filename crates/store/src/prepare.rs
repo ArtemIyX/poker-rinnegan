@@ -74,9 +74,17 @@ impl PreparedBatch {
     pub const fn scratch_bytes(&self) -> usize {
         self.scratch
     }
+
+    pub const fn rows_after(&self) -> usize {
+        self.rows_after
+    }
+
+    pub const fn slots_after(&self) -> usize {
+        self.next_slot
+    }
 }
 
-/// Reduction starts at +0, adds deltas in visit order, then adds prior once.
+/// R0 reduction starts at +0, adds deltas in visit order, then adds prior once.
 /// Import uses absolute finite bits instead of arithmetic, preserving -0.
 pub(crate) fn prepare(
     store: &ResidentStore,
@@ -85,6 +93,98 @@ pub(crate) fn prepare(
     expected_pass: u64,
     absolute: bool,
 ) -> Result<PreparedBatch, StoreError> {
+    prepare_batch(
+        store,
+        updates,
+        expected_generation,
+        expected_pass,
+        Preparation::Pass { absolute },
+    )
+}
+
+pub(crate) fn prepare_epoch(
+    store: &ResidentStore,
+    updates: &[Update],
+    expected_generation: u64,
+    expected_pass: u64,
+    pass_count: u64,
+    worker_stats: ProbeStats,
+    input_bytes: usize,
+) -> Result<PreparedBatch, StoreError> {
+    if pass_count == 0 {
+        return Err(StoreError::Invalid("empty epoch"));
+    }
+    let mut minimum_input = product(updates.len(), size_of::<Update>())?;
+    for update in updates {
+        for bytes in [
+            product(update.key.path.capacity(), size_of::<crate::Edge>())?,
+            product(update.actions.capacity(), size_of::<ActionToken>())?,
+            product(update.deltas.capacity(), size_of::<f64>())?,
+        ] {
+            minimum_input = add(minimum_input, bytes)?;
+        }
+    }
+    let input_bytes = input_bytes.max(minimum_input);
+    prepare_batch(
+        store,
+        updates,
+        expected_generation,
+        expected_pass,
+        Preparation::Epoch {
+            pass_count,
+            worker_stats,
+            input_bytes,
+        },
+    )
+}
+
+enum Preparation {
+    Pass {
+        absolute: bool,
+    },
+    Epoch {
+        pass_count: u64,
+        worker_stats: ProbeStats,
+        input_bytes: usize,
+    },
+}
+
+/// In the adjacent-pair tree an odd final element is carried forward.
+/// Each complete left subtree has a power of two leaves. Splitting at
+/// that boundary reproduces the tree without temporary summation storage.
+fn adjacent_pair_tree(
+    ordered: &[Ordered],
+    updates: &[Update],
+    action: usize,
+) -> Result<f64, StoreError> {
+    if ordered.len() == 1 {
+        return Ok(updates[ordered[0].visit].deltas[action]);
+    }
+    let split = 1 << (ordered.len() - 1).ilog2();
+    let (left, right) = ordered.split_at(split);
+    let sum =
+        adjacent_pair_tree(left, updates, action)? + adjacent_pair_tree(right, updates, action)?;
+    if !sum.is_finite() {
+        return Err(StoreError::Numeric("reduced regret"));
+    }
+    Ok(sum)
+}
+
+fn prepare_batch(
+    store: &ResidentStore,
+    updates: &[Update],
+    expected_generation: u64,
+    expected_pass: u64,
+    preparation: Preparation,
+) -> Result<PreparedBatch, StoreError> {
+    let (absolute, epoch, pass_count, initial_stats, input_bytes) = match preparation {
+        Preparation::Pass { absolute } => (absolute, false, 1, ProbeStats::default(), 0),
+        Preparation::Epoch {
+            pass_count,
+            worker_stats,
+            input_bytes,
+        } => (false, true, pass_count, worker_stats, input_bytes),
+    };
     if expected_generation != store.generation || expected_pass != store.next_pass {
         return Err(StoreError::Stale);
     }
@@ -93,14 +193,17 @@ pub(crate) fn prepare(
         .checked_add(1)
         .ok_or(StoreError::Numeric("generation"))?;
     let pass_after = expected_pass
-        .checked_add(1)
+        .checked_add(pass_count)
         .ok_or(StoreError::Numeric("next pass"))?;
     let count = updates.len();
     let unit = size_of::<&[crate::Edge]>()
         + size_of::<Ordered>()
         + size_of::<Placement>()
         + size_of::<Write>();
-    let base = add(product(count, unit)?, size_of::<PreparedBatch>())?;
+    let base = add(
+        add(product(count, unit)?, size_of::<PreparedBatch>())?,
+        input_bytes,
+    )?;
     check("merge", base, store.limits.ledger.merge)?;
     let mut paths = Vec::new();
     paths
@@ -128,7 +231,7 @@ pub(crate) fn prepare(
     writes
         .try_reserve_exact(count)
         .map_err(|_| StoreError::Allocation)?;
-    let mut fixed = size_of::<PreparedBatch>();
+    let mut fixed = add(size_of::<PreparedBatch>(), input_bytes)?;
     for bytes in [
         product(paths.capacity(), size_of::<&[crate::Edge]>())?,
         product(ordered.capacity(), size_of::<Ordered>())?,
@@ -161,7 +264,7 @@ pub(crate) fn prepare(
     let mut cursor = 0;
     let mut next_slot = store.used;
     let mut new_rows = [0u64; 4];
-    let mut stats = ProbeStats::default();
+    let mut stats = initial_stats;
     while cursor < ordered.len() {
         let start = cursor;
         let item = ordered[start];
@@ -180,7 +283,7 @@ pub(crate) fn prepare(
                     return Err(StoreError::Invalid("duplicate imported key"));
                 }
                 values[..width].copy_from_slice(&change.deltas);
-            } else {
+            } else if !epoch {
                 for (value, delta) in values[..width].iter_mut().zip(&change.deltas) {
                     *value += *delta;
                     if !value.is_finite() {
@@ -189,6 +292,11 @@ pub(crate) fn prepare(
                 }
             }
             cursor += 1;
+        }
+        if epoch {
+            for (action, value) in values[..width].iter_mut().enumerate() {
+                *value = adjacent_pair_tree(&ordered[start..cursor], updates, action)?;
+            }
         }
         let probe = store.index.probe(key, &reserved);
         let hit = matches!(probe.outcome, ProbeOutcome::Hit { .. });
@@ -209,6 +317,12 @@ pub(crate) fn prepare(
                 (offset, None)
             }
             ProbeOutcome::Vacant { slot } => {
+                if epoch {
+                    // Uninitialized rows have previous regret +0 for every action.
+                    for value in &mut values[..width] {
+                        *value += 0.0;
+                    }
+                }
                 store.index.check_insert(probe.shard, &reserved)?;
                 let offset = next_slot;
                 next_slot = next_slot
@@ -301,4 +415,53 @@ pub(crate) fn commit(store: &mut ResidentStore, batch: PreparedBatch) -> Result<
     store.peak_merge = store.peak_merge.max(batch.scratch);
     store.stats.set(stats);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LogicalKey, ROOT};
+
+    fn reduce(literals: &[f64]) -> Result<f64, StoreError> {
+        let packed = PackedKey::pack(ROOT, 0, 0, 0, [169, 4, 4, 4]).unwrap();
+        let updates: Vec<_> = literals
+            .iter()
+            .map(|&delta| Update {
+                key: LogicalKey {
+                    path: vec![],
+                    actor: 0,
+                    street: 0,
+                    bucket: 0,
+                },
+                actions: vec![],
+                deltas: vec![delta],
+            })
+            .collect();
+        let ordered: Vec<_> = (0..updates.len())
+            .map(|visit| Ordered {
+                shard: 0,
+                key: packed,
+                visit,
+            })
+            .collect();
+        adjacent_pair_tree(&ordered, &updates, 0)
+    }
+
+    #[test]
+    fn literal_adjacent_pair_vectors() {
+        for (input, expected) in [
+            (&[9.0][..], 9.0),
+            (&[1e16, 1.0, -1e16, 1.0][..], 0.0),
+            (&[1e16, 1.0, -1e16, 1.0, 1.0][..], 1.0),
+            (&[1e16, -1e16, 1e16, -1e16, 1e16, -1e16, 3.0][..], 3.0),
+            (&[-0.0, -0.0, -0.0][..], -0.0),
+            (&[-0.0, 0.0, -0.0][..], 0.0),
+        ] {
+            assert_eq!(reduce(input).unwrap().to_bits(), f64::to_bits(expected));
+        }
+        assert!(matches!(
+            reduce(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX]),
+            Err(StoreError::Numeric("reduced regret"))
+        ));
+    }
 }

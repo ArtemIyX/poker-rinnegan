@@ -13,7 +13,8 @@ pub mod restore;
 pub mod shard;
 
 pub use arena::{
-    ActionToken, Descriptor, LogicalKey, LogicalRow, Namespace, ResidentStore, StoreReport, Update,
+    ActionToken, Descriptor, FrozenStoreView, LogicalKey, LogicalRow, Namespace, ProbeStats,
+    ResidentStore, StoreReport, Update,
 };
 pub use capacity::{Ledger, ResidentLimits};
 pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};

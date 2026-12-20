@@ -32,6 +32,20 @@ impl Ledger {
         }
     }
 
+    /// Phase 17 micro parallel fixture reservation (320 MiB total).
+    pub const fn micro_r1() -> Self {
+        Self {
+            payload: 8 * MIB,
+            index: 8 * MIB,
+            history: 8 * MIB,
+            average: 8 * MIB,
+            cards: 32 * MIB,
+            workers: 192 * MIB,
+            merge: 48 * MIB,
+            other: 16 * MIB,
+        }
+    }
+
     pub fn total(self) -> Result<usize, StoreError> {
         [
             self.payload,
@@ -123,6 +137,18 @@ impl Default for ResidentLimits {
 }
 
 impl ResidentLimits {
+    pub fn micro_r1() -> Self {
+        Self {
+            payload_slots: 32_768,
+            shard_count: 4,
+            slots_per_shard: 2048,
+            prefix_nodes: 16_384,
+            prefix_slots: 32_768,
+            ledger: Ledger::micro_r1(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<(), StoreError> {
         if self.payload_slots == 0
             || !self.shard_count.is_power_of_two()

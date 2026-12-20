@@ -150,7 +150,7 @@ const _: () = assert!(size_of::<IndexSlot>() == 16);
 const _: () = assert!(align_of::<IndexSlot>() == 8);
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ProbeStats {
+pub struct ProbeStats {
     pub probes: u64,
     pub max_probe: usize,
     /// Bins 0 through 15 count exact lengths; bin 16 counts all longer probes.
@@ -191,7 +191,7 @@ impl ProbeStats {
         Ok(())
     }
 
-    pub(crate) fn checked_add(self, other: Self) -> Result<Self, StoreError> {
+    pub fn checked_add(self, other: Self) -> Result<Self, StoreError> {
         let mut probe_histogram = self.probe_histogram;
         for (left, right) in probe_histogram.iter_mut().zip(other.probe_histogram) {
             *left = left
@@ -245,6 +245,82 @@ pub struct StoreReport {
     pub live: Ledger,
     pub peak_merge: usize,
     pub physical_digest: String,
+}
+
+/// Thread-safe read access to one committed store generation. The view borrows
+/// immutable slabs; probe accounting stays with the calling worker.
+#[derive(Clone, Copy)]
+pub struct FrozenStoreView<'a> {
+    buckets: [u16; 4],
+    max_depth: usize,
+    slots_per_shard: usize,
+    prefixes: &'a PrefixDictionary,
+    index: &'a ShardIndex,
+    layouts: &'a [ActionLayout],
+    payload: &'a [f64],
+}
+
+impl<'a> FrozenStoreView<'a> {
+    fn validate_key(&self, key: &LogicalKey) -> Result<(), StoreError> {
+        PackedKey::pack(1, key.bucket, key.actor, key.street, self.buckets)?;
+        if key.path.len() > self.max_depth {
+            return Err(StoreError::Invalid("path depth"));
+        }
+        let mut street = 0u8;
+        for edge in &key.path {
+            match *edge {
+                Edge::Action(ordinal) if usize::from(ordinal) < MAX_WIDTH => {}
+                Edge::Street(next) if next == street + 1 && next < 4 => street = next,
+                _ => return Err(StoreError::Invalid("path edge or street sequence")),
+            }
+        }
+        if street != key.street {
+            return Err(StoreError::Invalid("path street mismatch"));
+        }
+        Ok(())
+    }
+
+    fn existing_span(
+        &self,
+        shard: usize,
+        slot: usize,
+        descriptor: u64,
+        actions: &[ActionToken],
+    ) -> Result<std::ops::Range<usize>, StoreError> {
+        let desc = Descriptor::decode(descriptor)?;
+        let flat = shard * self.slots_per_shard + slot;
+        if desc.width() != actions.len() || self.layouts[flat][..desc.width()] != *actions {
+            return Err(StoreError::Invalid("regenerated action layout mismatch"));
+        }
+        desc.span(self.payload.len())
+    }
+
+    pub fn read(
+        &self,
+        key: &LogicalKey,
+        actions: &[ActionToken],
+        stats: &mut ProbeStats,
+    ) -> Result<Option<&'a [f64]>, StoreError> {
+        self.validate_key(key)?;
+        ActionToken::validate(actions)?;
+        let Some(history) = self.prefixes.lookup_path(&key.path)? else {
+            stats.record(0, 0, false)?;
+            return Ok(None);
+        };
+        let packed = PackedKey::pack(history, key.bucket, key.actor, key.street, self.buckets)?;
+        let probe = self.index.probe(packed, &[]);
+        let result = match probe.outcome {
+            ProbeOutcome::Hit { slot, descriptor } => {
+                Some(&self.payload[self.existing_span(probe.shard, slot, descriptor, actions)?])
+            }
+            ProbeOutcome::Vacant { .. } => None,
+            ProbeOutcome::Exhausted => {
+                return Err(StoreError::Invalid("resident probe cycle exhausted"));
+            }
+        };
+        stats.record(probe.probes, probe.collisions, result.is_some())?;
+        Ok(result)
+    }
 }
 
 pub struct ResidentStore {
@@ -383,23 +459,20 @@ impl ResidentStore {
         shard * self.limits.slots_per_shard + slot
     }
 
+    pub fn frozen_view(&self) -> FrozenStoreView<'_> {
+        FrozenStoreView {
+            buckets: self.namespace.buckets,
+            max_depth: self.limits.max_depth,
+            slots_per_shard: self.limits.slots_per_shard,
+            prefixes: &self.prefixes,
+            index: &self.index,
+            layouts: &self.layouts,
+            payload: &self.payload[..self.used],
+        }
+    }
+
     pub(crate) fn validate_key(&self, key: &LogicalKey) -> Result<(), StoreError> {
-        PackedKey::pack(1, key.bucket, key.actor, key.street, self.namespace.buckets)?;
-        if key.path.len() > self.limits.max_depth {
-            return Err(StoreError::Invalid("path depth"));
-        }
-        let mut street = 0u8;
-        for edge in &key.path {
-            match *edge {
-                Edge::Action(ordinal) if usize::from(ordinal) < MAX_WIDTH => {}
-                Edge::Street(next) if next == street + 1 && next < 4 => street = next,
-                _ => return Err(StoreError::Invalid("path edge or street sequence")),
-            }
-        }
-        if street != key.street {
-            return Err(StoreError::Invalid("path street mismatch"));
-        }
-        Ok(())
+        self.frozen_view().validate_key(key)
     }
 
     pub(crate) fn existing_span(
@@ -409,13 +482,8 @@ impl ResidentStore {
         descriptor: u64,
         actions: &[ActionToken],
     ) -> Result<std::ops::Range<usize>, StoreError> {
-        let desc = Descriptor::decode(descriptor)?;
-        if desc.width() != actions.len()
-            || self.layouts[self.flat_slot(shard, slot)][..desc.width()] != *actions
-        {
-            return Err(StoreError::Invalid("regenerated action layout mismatch"));
-        }
-        desc.span(self.used)
+        self.frozen_view()
+            .existing_span(shard, slot, descriptor, actions)
     }
 
     pub fn read(
@@ -423,32 +491,8 @@ impl ResidentStore {
         key: &LogicalKey,
         actions: &[ActionToken],
     ) -> Result<Option<&[f64]>, StoreError> {
-        self.validate_key(key)?;
-        ActionToken::validate(actions)?;
         let mut stats = self.stats.get();
-        let Some(history) = self.prefixes.lookup_path(&key.path)? else {
-            stats.record(0, 0, false)?;
-            self.stats.set(stats);
-            return Ok(None);
-        };
-        let packed = PackedKey::pack(
-            history,
-            key.bucket,
-            key.actor,
-            key.street,
-            self.namespace.buckets,
-        )?;
-        let probe = self.index.probe(packed, &[]);
-        let result = match probe.outcome {
-            ProbeOutcome::Hit { slot, descriptor } => {
-                Some(&self.payload[self.existing_span(probe.shard, slot, descriptor, actions)?])
-            }
-            ProbeOutcome::Vacant { .. } => None,
-            ProbeOutcome::Exhausted => {
-                return Err(StoreError::Invalid("resident probe cycle exhausted"));
-            }
-        };
-        stats.record(probe.probes, probe.collisions, result.is_some())?;
+        let result = self.frozen_view().read(key, actions, &mut stats)?;
         self.stats.set(stats);
         Ok(result)
     }
@@ -617,6 +661,29 @@ impl ResidentStore {
         expected_pass: u64,
     ) -> Result<PreparedBatch, StoreError> {
         crate::prepare::prepare(self, updates, expected_generation, expected_pass, false)
+    }
+
+    /// Prepare all raw contributions for one frozen epoch. Input order is the
+    /// canonical chunk, pass, event order. Include the peak bytes still held
+    /// by the caller in the merge category (including the input updates).
+    pub fn prepare_epoch(
+        &self,
+        updates: &[Update],
+        expected_generation: u64,
+        expected_pass: u64,
+        pass_count: u64,
+        worker_stats: ProbeStats,
+        input_bytes: usize,
+    ) -> Result<PreparedBatch, StoreError> {
+        crate::prepare::prepare_epoch(
+            self,
+            updates,
+            expected_generation,
+            expected_pass,
+            pass_count,
+            worker_stats,
+            input_bytes,
+        )
     }
 
     pub fn commit(&mut self, batch: PreparedBatch) -> Result<(), StoreError> {
@@ -806,6 +873,116 @@ mod tests {
     }
     fn new() -> ResidentStore {
         ResidentStore::new(namespace(), ResidentLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn frozen_reads_publish_probe_stats_only_with_epoch_commit() {
+        let mut store = new();
+        apply(&mut store, &[update(1, 5.0)]);
+        let before = store.report();
+        let frozen = store.frozen_view();
+        let stats = std::thread::scope(|scope| {
+            let existing = scope.spawn(|| {
+                let mut stats = ProbeStats::default();
+                assert_eq!(
+                    frozen.read(&key(1), &actions(), &mut stats).unwrap(),
+                    Some(&[5.0, 5.0][..])
+                );
+                stats
+            });
+            let absent = scope.spawn(|| {
+                let mut stats = ProbeStats::default();
+                assert_eq!(frozen.read(&key(2), &actions(), &mut stats).unwrap(), None);
+                stats
+            });
+            existing
+                .join()
+                .unwrap()
+                .checked_add(absent.join().unwrap())
+                .unwrap()
+        });
+        assert_eq!(store.report().probe_histogram, before.probe_histogram);
+        let updates = [
+            update(1, 1e16),
+            update(1, 1.0),
+            update(1, -1e16),
+            update(1, 1.0),
+            update(1, 1.0),
+            update(2, 2.0),
+        ];
+        let batch = store.prepare_epoch(&updates, 1, 1, 96, stats, 0).unwrap();
+        assert_eq!(store.physical_digest(), before.physical_digest);
+        assert_eq!(store.report().probe_histogram, before.probe_histogram);
+        assert_eq!((batch.rows_after(), batch.slots_after()), (2, 4));
+        store.commit(batch).unwrap();
+        let after = store.report();
+        assert_eq!((after.generation, after.next_pass), (2, 97));
+        assert_eq!(
+            (after.hits - before.hits, after.misses - before.misses),
+            (2, 2)
+        );
+        assert_eq!(
+            store.read(&key(1), &actions()).unwrap(),
+            Some(&[6.0, 6.0][..])
+        );
+        assert_eq!(
+            store.read(&key(2), &actions()).unwrap(),
+            Some(&[2.0, 2.0][..])
+        );
+    }
+
+    #[test]
+    fn epoch_preflight_refusals_preserve_committed_state_and_probes() {
+        let limits = ResidentLimits {
+            payload_slots: 2,
+            ..ResidentLimits::default()
+        };
+        let mut store = ResidentStore::new(namespace(), limits).unwrap();
+        apply(&mut store, &[update(1, 1.0)]);
+        let before = store.report();
+        let stats = ProbeStats {
+            hits: 17,
+            ..ProbeStats::default()
+        };
+        assert!(matches!(
+            store.prepare_epoch(&[update(1, 1.0)], 0, 1, 96, stats, 0),
+            Err(StoreError::Stale)
+        ));
+        assert!(matches!(
+            store.prepare_epoch(&[update(1, 2.0), update(2, 2.0)], 1, 1, 96, stats, 0),
+            Err(StoreError::Capacity {
+                component: "payload",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.prepare_epoch(
+                &[update(1, f64::MAX), update(1, f64::MAX)],
+                1,
+                1,
+                96,
+                stats,
+                0
+            ),
+            Err(StoreError::Numeric(_))
+        ));
+        assert!(matches!(
+            store.prepare_epoch(&[update(1, 1.0)], 1, 1, 96, stats, limits.ledger.merge),
+            Err(StoreError::Capacity {
+                component: "merge",
+                ..
+            })
+        ));
+        let after = store.report();
+        assert_eq!(before.physical_digest, after.physical_digest);
+        assert_eq!(before.probe_histogram, after.probe_histogram);
+        assert_eq!(before.hits, after.hits);
+        assert_eq!(before.peak_merge, after.peak_merge);
+        let batch = store
+            .prepare_epoch(&[update(1, 1.0)], 1, 1, 96, stats, 0)
+            .unwrap();
+        store.commit(batch).unwrap();
+        assert_eq!(store.next_pass(), 97);
     }
 
     #[test]
