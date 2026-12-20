@@ -1,6 +1,6 @@
 # Milestone 11 verification
 
-Implementation and the certified 100,032-pass pilot passed on 2026-12-20. Qualification of the longer targets is in progress. Tested implementation revision `bcc2bdc11c4f6bcb6b865eedb8deb51784ab55b1` on P-11, pinned Rust 1.99.1.
+Phase 18 and P6 qualification passed on 2026-12-20, including the certified 100,032-, 1,000,032- and 10,000,032-pass pilot boundaries and both independent mature worker benchmarks. Tested implementation revision `bcc2bdc11c4f6bcb6b865eedb8deb51784ab55b1` on P-11, pinned Rust 1.99.1.
 
 The [capacity decision](../decisions/local12-capacity-v1.md) defines the exact representations, 96/384 schedules, verified environment reservation, interval forecasting, and native recovery contract.
 
@@ -72,13 +72,42 @@ The extension took 503.09 seconds, including 239.04 seconds of checkpoint public
 
 The separate certified 384-pass schedule reached its 1,000,320-pass common checkpoint. Twelve measured repetitions (three per worker count, 10 warmup and 100 timed epochs apiece) matched exact learning state.
 
-| Workers | Median effective passes/s | Speedup | Parallel efficiency |
-|---:|---:|---:|---:|
-| 1 | 749 | 1.00 | 100.0% |
-| 8 | 1,219 | 1.63 | 20.4% |
-| 16 | 1,287 | 1.72 | 10.7% |
-| 32 | 1,293 | 1.73 | 5.4% |
+| Workers | Median effective passes/s | Range | Speedup | Parallel efficiency |
+|---:|---:|---:|---:|---:|
+| 1 | 749 | 736–758 | 1.00 | 100.0% |
+| 8 | 1,219 | 1,216–1,227 | 1.63 | 20.4% |
+| 16 | 1,287 | 1,262–1,288 | 1.72 | 10.7% |
+| 32 | 1,293 | 1,280–1,293 | 1.73 | 5.4% |
 
-The 10,000,128-pass common checkpoint was admitted and is running. A separate retained-refusal reassessment can take up to four forecast-admitted regular measurement intervals and re-evaluate the original pilot target without editing the geometry or bypassing the margin. It will run after the independent benchmark. Phase 18.04, 18.05 and P6 remain open.
+The independent 384-pass common checkpoint reached 10,000,128 passes at 26,042 epochs, 4,720,247 rows, 11,399,775 payload slots and 1,580,396 prefixes. Generation 107 had logical digest `6b8d0371d3079ae7508df22d4cd04e4c88b07cc6e958cc330e2fba687cfd7f18`. Its extension trained 8,999,808 additional passes in 2,524.69 seconds, including 1,100.75 seconds of checkpoint publication (43.6%). The maximum shard had 18,833 rows against 209,920 allowed. Peak environment charge was 3,273,351,168 bytes and process working set peaked at 2,563,260,416 bytes.
+
+All twelve 10M repetitions matched the common warmup and timed semantic states, including the final timed digest `ca692af8c50280f661f42876f41c217340ea432b314cf2cf4fd9a6980d686639` at 10,042,368 passes.
+
+| Workers | Median effective passes/s | Range | Speedup | Parallel efficiency |
+|---:|---:|---:|---:|---:|
+| 1 | 374 | 373–374 | 1.00 | 100.0% |
+| 8 | 572 | 572–574 | 1.53 | 19.1% |
+| 16 | 587 | 586–587 | 1.57 | 9.8% |
+| 32 | 596 | 586–600 | 1.59 | 5.0% |
+
+32 workers achieved the highest median at both mature checkpoints, although 16 workers were within 1% at 1M and 2% at 10M. The measured 32-worker timed interval includes median restore and checkpoint stages of 11.54 and 7.95 seconds at 1M, compared with 34.23 and 13.11 seconds at 10M. Of the 34.67-second increase in elapsed time, 27.85 seconds (80.3%) came from these two persistence stages. The 10M 32-worker repetitions peaked at 2.379 GiB of process working set. Detailed command receipts retain environment charges, stage times, worker metrics and storage observations.
+
+After the independent benchmark, an admitted bounded measurement of 100 epochs (9,600 passes) advanced the original 96-pass checkpoint from 4,677,600 to 4,687,200. New regular interval measurements admitted the remaining segment without a geometry or learning identity change. The operational checkpoint cadence was set to 925 epochs, a multiple of the 25-epoch observation cadence, limiting lost-work exposure to 88,800 passes. The retry reached the certified 10,000,032-pass boundary at generation 147 and 104,167 committed epochs, with exactly 1,666,672 passes per seat. Fresh zero-work restore passed with an unchanged checkpoint inventory and exact canonical digest `b3dea575b92e8e0093715a5f9b543248c4fee431be175c94ca5f6b55e1e428e2`. The two independent production schedules are fully qualified.
+
+| 96-pass pilot resource | At 10,000,032 |
+|---|---:|
+| Rows | 4,734,394 |
+| Payload slots | 11,438,023 |
+| Prefix nodes | 1,587,389 |
+| Maximum occupied rows in one shard | 18,997 / 209,920 |
+| Peak index allocation | 1,097,759,200 bytes |
+| Peak exact history allocation | 1,443,364,944 bytes |
+| Peak regret payload allocation | 635,371,520 bytes |
+| Peak environment charge (retry) | 3,266,813,952 bytes |
+| Peak process working set (retry) | 2,557,227,008 bytes |
+
+The final retry trained 5,312,832 passes in 2,242.28 seconds of trainer elapsed time, including 777.69 seconds of checkpoint publication (34.7%) and 25.14 seconds of initial restore. A fresh forecast at the end of training retained approximately 47.8M additional safe whole-epoch passes, limited by individual shard growth. Any extension beyond the original 10M experiment horizon requires separate admission and a compatible experiment plan.
+
+The earlier refusal remains part of the original qualification record. `p11-qualification-combined.json` binds it to the successful reassessment, exact final restore and both mature worker cohorts using SHA-256 receipt hashes. All eight referenced receipt hashes matched in the archive. Fresh read-only restores of the archived 1,000,032-, 10,000,032- and 10,000,128-pass checkpoints matched their original digests and left each file inventory identical. Phase 18.04, 18.05 and P6 are accepted. Phase 19 can use the preserved f64 checkpoints and the measured persistence-heavy throughput curve. The proposed alternate payload slab sizes and narrower prefix representations were unnecessary for the admitted geometry. Cache hit and eviction telemetry is retained in the raw receipts; a dedicated local12 cache-size sweep and unsupported hardware cache/thermal metrics remain unresolved measurements.
 
 Evidence archive: `C:\Users\xeuse\Documents\poker-rinnegan\CorePlan\Verification\Evidence\Milestone-11-2026-12-20\attempt-2`.
