@@ -1,0 +1,777 @@
+//! Durable resident run lifecycle. Checkpoint files and recovery selection belong
+//! to the store; model, trainer identity and operator receipts belong here.
+use super::*;
+use crate::{
+    config::{TrainingConfig, read_bounded},
+    training::{self, CHECKPOINTS, LifecycleError, SNAPSHOT},
+};
+use rinnegan_store::{
+    codec::{CodecError as NativeError, Manifest, ParentIdentity},
+    publish::{self, PublishReceipt, WriterLock},
+    restore::{self, Recovery},
+};
+use rinnegan_trainer::{
+    policy::{PolicyError, export_resident_policy},
+    resident::{RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace},
+};
+use std::io::Write;
+
+const FORMAT_FILE: &str = "checkpoint-format";
+const FORMAT: &[u8] = b"resident-v1\n";
+
+fn io_failure(error: io::Error, boundary: Boundary) -> ResidentFailure {
+    ResidentFailure::new("IO", 4, error, boundary)
+}
+
+fn lifecycle_failure(error: LifecycleError, boundary: Boundary) -> ResidentFailure {
+    ResidentFailure::new(error.code(), error.exit_code(), error, boundary)
+}
+
+fn native_failure(error: NativeError, boundary: Boundary) -> ResidentFailure {
+    match error {
+        NativeError::Incompatible(_) => ResidentFailure::new("CHECKPOINT", 2, error, boundary),
+        NativeError::Store(error @ (StoreError::Capacity { .. } | StoreError::Allocation)) => {
+            ResidentFailure::store(error, boundary)
+        }
+        NativeError::DiskFloor {
+            required,
+            available,
+        } => {
+            let mut receipt = ResidentFailure::new("DISK_FLOOR", 3, error, boundary);
+            receipt.receipt["required"] = json!(required);
+            receipt.receipt["available"] = json!(available);
+            receipt
+        }
+        _ => ResidentFailure::new("CHECKPOINT_IO", 4, error, boundary),
+    }
+}
+
+pub(crate) fn lock_error(error: NativeError) -> ResidentFailure {
+    native_failure(error, Boundary::default())
+}
+
+fn invalid(message: &'static str, boundary: Boundary) -> ResidentFailure {
+    ResidentFailure::new("CONFIG", 2, message, boundary)
+}
+
+pub(crate) fn is_native(directory: &Path) -> Result<bool, ResidentFailure> {
+    let path = directory.join(FORMAT_FILE);
+    let boundary = Boundary::default();
+    let directory_metadata =
+        fs::symlink_metadata(directory).map_err(|error| io_failure(error, boundary))?;
+    if !directory_metadata.is_dir() || directory_metadata.file_type().is_symlink() {
+        return Err(invalid("resume/export requires a run directory", boundary));
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let format = read_bounded(&path, FORMAT.len())
+                .map_err(|error| ResidentFailure::config(error, boundary))?;
+            if format != FORMAT {
+                return Err(invalid("unsupported run checkpoint format", boundary));
+            }
+            Ok(true)
+        }
+        Ok(_) => Err(invalid(
+            "checkpoint format marker must be a regular file",
+            boundary,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_failure(error, boundary)),
+    }
+}
+
+// Save/restore and report temporaries may overlap with the resident store.
+// The codec and trainer separately constrain their own allocations; preflight
+// the sum here before either can allocate from the Other category.
+fn other_allowance(limits: ResidentLimits, boundary: Boundary) -> Result<usize, ResidentFailure> {
+    let scratch = checked_sum(
+        &[
+            rinnegan_store::codec::CODEC_OTHER_SCRATCH_BYTES,
+            RESIDENT_CHECKPOINT_OTHER_SCRATCH,
+            display_transient_allowance(limits.shard_count, boundary)?,
+        ],
+        boundary,
+    )?;
+    admit_category(
+        "other",
+        checked_sum(&[scratch, size_of::<ResidentRun>() + 256], boundary)?,
+        limits.ledger.other,
+        boundary,
+    )?;
+    Ok(scratch)
+}
+
+fn state_report(run: &ResidentRun, logical: &str) -> Value {
+    let counters = run.counters();
+    let slots = run.store().payload_slots();
+    json!({
+        "next_pass": run.next_pass(),
+        "seat_passes": run.seat_passes(),
+        "logical_digest": logical,
+        "counters": counters,
+        "rows": run.store().row_count(),
+        "slots": slots,
+        "next_deal": run.next_deal().canonical_bytes(),
+    })
+}
+
+fn build_provenance() -> Value {
+    let revision = env!("RINNEGAN_EMBEDDED_REVISION");
+    json!({
+        "revision": (!revision.is_empty()).then_some(revision),
+        "host_target": env!("RINNEGAN_EMBEDDED_TARGET"),
+        "toolchain": include_str!("../../../rust-toolchain.toml"),
+        "lockfile_blake3": blake3::hash(include_bytes!("../../../Cargo.lock")).to_hex().to_string(),
+        "validation": "committed-frozen-state-v1",
+    })
+}
+
+fn metadata(
+    run: &ResidentRun,
+    config: &TrainingConfig,
+    boundary: Boundary,
+) -> Result<Value, ResidentFailure> {
+    let state = run
+        .checkpoint_metadata()
+        .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    Ok(json!({
+        "state": state,
+        "build": build_provenance(),
+        "run_id": config.spec.run_id,
+        "storage": {
+            "checkpoint_every_epochs": config.spec.storage.checkpoint_every_epochs,
+            "keep_generations": config.spec.storage.keep_generations,
+            "min_free_bytes": config.spec.storage.min_free_bytes,
+        },
+        "artifact_components": config.model.manifest().streets.iter().map(|street| json!({
+            "component": street.component,
+            "digest": street.component_hash,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+fn state_metadata<'a>(
+    manifest: &'a Manifest,
+    config: &TrainingConfig,
+) -> Result<&'a Value, NativeError> {
+    let metadata = &manifest.trainer;
+    let run_id = metadata
+        .get("run_id")
+        .and_then(Value::as_str)
+        .ok_or(NativeError::Invalid("missing resident run identity"))?;
+    let storage_field = |field: &str| {
+        metadata
+            .get("storage")
+            .and_then(|value| value.get(field))
+            .and_then(Value::as_u64)
+            .ok_or(NativeError::Invalid("missing resident storage field"))
+    };
+    if run_id != config.spec.run_id
+        || storage_field("checkpoint_every_epochs")? != config.spec.storage.checkpoint_every_epochs
+        || storage_field("keep_generations")? != u64::from(config.spec.storage.keep_generations)
+        || storage_field("min_free_bytes")? != config.spec.storage.min_free_bytes
+    {
+        return Err(NativeError::Incompatible(
+            "resident run or storage configuration",
+        ));
+    }
+    let components = metadata
+        .get("artifact_components")
+        .and_then(Value::as_array)
+        .ok_or(NativeError::Invalid("resident artifact component identity"))?;
+    if components.len() != config.model.manifest().streets.len()
+        || components
+            .iter()
+            .zip(&config.model.manifest().streets)
+            .any(|(actual, expected)| {
+                actual.get("component").and_then(Value::as_str) != Some(expected.component.as_str())
+                    || actual.get("digest").and_then(Value::as_str)
+                        != Some(expected.component_hash.as_str())
+            })
+    {
+        return Err(NativeError::Incompatible("resident artifact components"));
+    }
+    metadata
+        .get("state")
+        .ok_or(NativeError::Invalid("missing resident trainer state"))
+}
+
+fn checkpoint_state_error(error: TrainError) -> NativeError {
+    match error {
+        TrainError::Invalid(
+            "checkpoint trainer identity or limits" | "checkpoint trainer convention",
+        ) => NativeError::Incompatible("resident trainer identity, limits or convention"),
+        TrainError::Limit(_) => NativeError::Store(StoreError::Capacity {
+            component: "trainer_limits",
+            shard: None,
+            required: 1,
+            available: 0,
+        }),
+        TrainError::ResourceCapacity {
+            component,
+            required,
+            available,
+        } => NativeError::Store(StoreError::Capacity {
+            component,
+            shard: None,
+            required,
+            available,
+        }),
+        TrainError::Store(error @ (StoreError::Capacity { .. } | StoreError::Allocation)) => {
+            NativeError::Store(error)
+        }
+        _ => NativeError::Invalid("resident trainer state, legal actions or digest"),
+    }
+}
+
+fn recover_run(
+    directory: &Path,
+    config: &TrainingConfig,
+    limits: ResidentLimits,
+) -> Result<Recovery<ResidentRun>, ResidentFailure> {
+    restore::recover(
+        &directory.join(CHECKPOINTS),
+        namespace(config.identity),
+        limits,
+        |manifest| {
+            ResidentRun::validate_checkpoint_metadata(
+                state_metadata(manifest, config)?,
+                config.identity,
+                config.limits,
+            )
+            .map_err(checkpoint_state_error)
+        },
+        |store, manifest| {
+            ResidentRun::from_checkpoint(
+                store,
+                state_metadata(manifest, config)?,
+                config.identity,
+                config.limits,
+                limits,
+                &config.rules,
+                &manifest.logical_digest,
+            )
+            .map_err(checkpoint_state_error)
+        },
+    )
+    .map_err(|error| native_failure(error, Boundary::default()))
+}
+
+fn check_floor(path: &Path, floor: u64, boundary: Boundary) -> Result<u64, ResidentFailure> {
+    let available = free_space(path).map_err(|error| io_failure(error, boundary))?;
+    if available < floor {
+        return Err(native_failure(
+            NativeError::DiskFloor {
+                required: floor,
+                available,
+            },
+            boundary,
+        ));
+    }
+    Ok(available)
+}
+
+fn event(directory: &Path, value: &Value, boundary: Boundary) -> Result<(), ResidentFailure> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("events.jsonl"))
+        .map_err(|error| io_failure(error, boundary))?;
+    serde_json::to_writer(&mut file, value)
+        .map_err(|error| ResidentFailure::new("IO", 4, error, boundary))?;
+    file.write_all(b"\n")
+        .and_then(|_| file.sync_all())
+        .map_err(|error| io_failure(error, boundary))
+}
+
+pub(super) fn start(
+    config_path: &Path,
+    options: &ResidentOptions,
+) -> Result<Value, ResidentFailure> {
+    let started = Instant::now();
+    let boundary = Boundary::default();
+    if options.measure_only
+        || options.import_checkpoint.is_some()
+        || options.payload_slots.is_some()
+        || options.slots_per_shard.is_some()
+        || options.prefix_nodes.is_some()
+        || options.prefix_slots.is_some()
+    {
+        return Err(invalid(
+            "checkpoint mode requires the saved configuration's resident capacities",
+            boundary,
+        ));
+    }
+    let config =
+        training_config(config_path).map_err(|error| ResidentFailure::config(error, boundary))?;
+    let target = options
+        .until_pass
+        .unwrap_or(config.identity.stop_after_passes);
+    if target == 0 || target > config.identity.stop_after_passes {
+        return Err(invalid(
+            "until-pass must be within the validated schedule",
+            boundary,
+        ));
+    }
+    let limits = make_limits(&config, options, boundary)?;
+    other_allowance(limits, boundary)?;
+    // Snapshot input components are bounded and copied before the resident
+    // store is allocated. Drop the original model before reopening the copy.
+    let snapshot_cards = checked_sum(&[config.model.model_bytes(), 2 << 20], boundary)?;
+    admit_category("cards", snapshot_cards, limits.ledger.cards, boundary)?;
+    let parent = config
+        .run_root
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .ok_or_else(|| invalid("run root has no existing parent directory", boundary))?;
+    check_floor(parent, config.spec.storage.min_free_bytes, boundary)?;
+    let directory = config.run_root.join(&config.spec.run_id);
+    fs::create_dir_all(&config.run_root)
+        .and_then(|_| fs::create_dir(&directory))
+        .map_err(|error| io_failure(error, boundary))?;
+    let writer = WriterLock::acquire(&directory).map_err(lock_error)?;
+    training::snapshot_inputs(&directory, &config)
+        .map_err(|error| lifecycle_failure(error, boundary))?;
+    training::write_new_exact(&directory.join(FORMAT_FILE), FORMAT)
+        .map_err(|error| lifecycle_failure(error, boundary))?;
+    // The portable snapshot lives under config/; the root copy is for direct
+    // inspection with paths relative to the run directory.
+    let resolved = config
+        .snapshot_toml
+        .replace("../cards/manifest.json", "cards/manifest.json")
+        .replace("run_root = \"../..\"", "run_root = \"..\"");
+    training::write_new_exact(&directory.join("resolved.toml"), resolved.as_bytes())
+        .map_err(|error| lifecycle_failure(error, boundary))?;
+    training::write_json(
+        &directory.join("environment.json"),
+        &json!({
+            "build": build_provenance(), "host": config.spec.host, "ledger": config.spec.ledger,
+        }),
+    )
+    .map_err(|error| lifecycle_failure(error, boundary))?;
+    let identity = config.identity;
+    let reference_limits = config.limits;
+    drop(config);
+    let config = training_config(&directory.join(SNAPSHOT))
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
+    if config.identity != identity || config.limits != reference_limits {
+        return Err(invalid("snapshotted experiment identity differs", boundary));
+    }
+    let run = ResidentRun::new(config.identity, config.limits, limits)
+        .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    event(
+        &directory,
+        &json!({"event": "start", "run_id": config.spec.run_id, "next_pass": 0}),
+        boundary,
+    )?;
+    execute(
+        run,
+        &config,
+        &directory,
+        &writer,
+        target,
+        started,
+        None,
+        None,
+        limits,
+        Peak {
+            cards: snapshot_cards,
+            ..Peak::default()
+        },
+    )
+}
+
+pub(crate) fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, ResidentFailure> {
+    let started = Instant::now();
+    let lock = if additional_epochs == 0 {
+        WriterLock::acquire_reader(directory)
+    } else {
+        WriterLock::acquire(directory)
+    }
+    .map_err(lock_error)?;
+    let boundary = Boundary::default();
+    let config = training_config(&directory.join(SNAPSHOT))
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
+    let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    other_allowance(limits, boundary)?;
+    let recovered = recover_run(directory, &config, limits)?;
+    let run = recovered.value;
+    let parent = recovered.receipt.identity.clone();
+    let receipt = serde_json::to_value(recovered.receipt)
+        .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
+    let restore_nanos = started.elapsed().as_nanos().to_string();
+    let boundary = Boundary {
+        committed: run.next_pass(),
+        durable: Some(run.next_pass()),
+        attempted_pass: None,
+    };
+    if additional_epochs == 0 {
+        return finish_report(
+            &run,
+            &config,
+            directory,
+            limits,
+            started,
+            0,
+            &recovered.manifest.logical_digest,
+            Some(parent),
+            None,
+            Some(receipt),
+            Some(restore_nanos),
+            Peak::default(),
+        );
+    }
+    let target = run
+        .next_pass()
+        .checked_add(additional_epochs)
+        .filter(|&pass| pass <= config.identity.stop_after_passes)
+        .ok_or_else(|| invalid("resume would exceed the validated schedule", boundary))?;
+    event(
+        directory,
+        &json!({"event":"restore", "next_pass":run.next_pass(), "recovery": receipt}),
+        boundary,
+    )?;
+    execute(
+        run,
+        &config,
+        directory,
+        &lock,
+        target,
+        started,
+        Some(parent),
+        Some((receipt, restore_nanos)),
+        limits,
+        Peak::default(),
+    )
+}
+
+#[derive(Default)]
+struct Peak {
+    cards: usize,
+    workers: usize,
+    merge: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    mut run: ResidentRun,
+    config: &TrainingConfig,
+    directory: &Path,
+    writer: &WriterLock,
+    target: u64,
+    started: Instant,
+    mut parent: Option<ParentIdentity>,
+    recovery: Option<(Value, String)>,
+    limits: ResidentLimits,
+    mut peak: Peak,
+) -> Result<Value, ResidentFailure> {
+    let first_pass = run.next_pass();
+    let mut boundary = Boundary {
+        committed: first_pass,
+        durable: parent.as_ref().map(|_| first_pass),
+        attempted_pass: None,
+    };
+    let mut saved = None;
+    let mut logical = String::new();
+    while run.next_pass() < target {
+        let pass = run.next_pass();
+        boundary.attempted_pass = Some(pass);
+        let mut cache = AssignmentCache::new(config.limits.cache_bytes)
+            .map_err(TrainError::from)
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        let cards = checked_sum(
+            &[
+                config.model.model_bytes(),
+                cache.stats().bytes,
+                config.model.scratch_bytes(),
+            ],
+            boundary,
+        )?;
+        admit_category("cards", cards, limits.ledger.cards, boundary)?;
+        peak.cards = peak.cards.max(cards);
+        let report = run
+            .run_pass(&config.rules, &config.model, &mut cache, pass < 6)
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        drop(cache);
+        boundary.committed = run.next_pass();
+        boundary.attempted_pass = None;
+        peak.workers = peak.workers.max(report.peak_scratch_bytes);
+        if pass < 6 {
+            training::write_json(
+                &directory.join(format!("traces/pass-{pass:06}.json")),
+                &report,
+            )
+            .map_err(|error| lifecycle_failure(error, boundary))?;
+        }
+        logical = run
+            .logical_digest()
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        let mut diagnostic = state_report(&run, &logical);
+        diagnostic["report"] = json!({
+            "pass": report.pass, "target": report.target, "utility": report.utility,
+            "counters": report.counters, "trace_digest": report.trace_digest,
+        });
+        training::write_json(
+            &directory.join(format!("diagnostics/pass-{pass:06}.json")),
+            &diagnostic,
+        )
+        .map_err(|error| lifecycle_failure(error, boundary))?;
+        drop(diagnostic);
+        drop(report);
+        if run.next_pass() == target
+            || run
+                .next_pass()
+                .is_multiple_of(config.spec.storage.checkpoint_every_epochs)
+        {
+            peak.merge = peak.merge.max(
+                rinnegan_store::codec::segment_scratch_bound(run.store())
+                    .map_err(|error| native_failure(error, boundary))?,
+            );
+            let checkpoint_started = Instant::now();
+            let save_failure = |mut failure: ResidentFailure| {
+                failure.receipt["operation"] = json!("publish_checkpoint");
+                failure
+            };
+            let receipt = publish::publish(
+                writer,
+                run.store(),
+                metadata(&run, config, boundary).map_err(save_failure)?,
+                logical.clone(),
+                parent,
+                config.spec.storage.keep_generations as usize,
+                config.spec.storage.min_free_bytes,
+                free_space,
+            )
+            .map_err(|error| {
+                save_failure(match error {
+                    NativeError::Store(error @ StoreError::Numeric(_)) => {
+                        ResidentFailure::store(error, boundary)
+                    }
+                    _ => native_failure(error, boundary),
+                })
+            })?;
+            parent = Some(receipt.identity.clone());
+            boundary.durable = Some(run.next_pass());
+            event(
+                directory,
+                &json!({
+                    "event": "checkpoint", "next_pass": run.next_pass(),
+                    "last_durable_pass": boundary.durable, "elapsed_nanos": checkpoint_started.elapsed().as_nanos().to_string(),
+                    "receipt": receipt,
+                }),
+                boundary,
+            ).map_err(|mut failure| {
+                failure.receipt["operation"] = json!("write_checkpoint_event");
+                failure.receipt["checkpoint_published"] = json!(true);
+                failure.receipt["checkpoint"] = json!(receipt);
+                failure
+            })?;
+            saved = Some(receipt);
+        }
+    }
+    let (recovery, restore_nanos) = recovery.map_or((None, None), |(receipt, nanos)| {
+        (Some(receipt), Some(nanos))
+    });
+    finish_report(
+        &run,
+        config,
+        directory,
+        limits,
+        started,
+        target - first_pass,
+        &logical,
+        parent,
+        saved,
+        recovery,
+        restore_nanos,
+        peak,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_report(
+    run: &ResidentRun,
+    config: &TrainingConfig,
+    directory: &Path,
+    limits: ResidentLimits,
+    started: Instant,
+    passes: u64,
+    logical: &str,
+    parent: Option<ParentIdentity>,
+    saved: Option<PublishReceipt>,
+    recovery: Option<Value>,
+    restore_nanos: Option<String>,
+    peak: Peak,
+) -> Result<Value, ResidentFailure> {
+    let boundary = Boundary {
+        committed: run.next_pass(),
+        durable: parent.as_ref().map(|_| run.next_pass()),
+        attempted_pass: None,
+    };
+    let store = run.metrics();
+    let peak_charge = Ledger {
+        cards: peak.cards.max(config.model.model_bytes()),
+        workers: peak.workers.max(store.allocated.workers),
+        merge: peak.merge.max(store.peak_merge).max(
+            run.store()
+                .canonical_scratch_bound()
+                .map_err(|error| ResidentFailure::store(error, boundary))?,
+        ),
+        other: checked_sum(
+            &[store.allocated.other, other_allowance(limits, boundary)?],
+            boundary,
+        )?,
+        ..store.allocated
+    };
+    limits
+        .ledger
+        .check(peak_charge)
+        .map_err(|error| ResidentFailure::store(error, boundary))?;
+    let mut report = state_report(run, logical);
+    report["status"] = json!("ok");
+    report["backend"] = json!("resident-v1");
+    report["run"] = json!(directory);
+    report["passes_this_invocation"] = json!(passes);
+    report["last_committed_pass"] = json!(boundary.committed);
+    report["last_durable_pass"] = json!(boundary.durable);
+    report["potential_lost_passes"] = json!(boundary.potential_lost_passes());
+    report["checkpoint_published"] = json!(saved.is_some());
+    report["selected_generation"] = json!(
+        parent
+            .as_ref()
+            .map(|id| format!("gen-{:06}", id.generation))
+    );
+    report["checkpoint"] = json!(saved);
+    report["recovery"] = json!(recovery);
+    report["native_state_digest"] = json!(store.physical_digest);
+    report["store"] = json!(store);
+    report["peak_category_charge"] = json!(peak_charge);
+    report["experiment_fingerprint"] = json!(config.spec.experiment_fingerprint);
+    report["qualification"] = json!(config.spec.host);
+    report["os_process_peak_bytes"] =
+        json!(process_peak().map_err(|error| io_failure(error, boundary))?);
+    report["timings"] = json!({
+        "elapsed_nanos": started.elapsed().as_nanos().to_string(),
+        "restore_nanos": restore_nanos,
+    });
+    Ok(report)
+}
+
+pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, ResidentFailure> {
+    let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
+    let boundary = Boundary::default();
+    let config = training_config(&directory.join(SNAPSHOT))
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
+    let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    other_allowance(limits, boundary)?;
+    let recovered = recover_run(directory, &config, limits)?;
+    let run = recovered.value;
+    let boundary = Boundary {
+        committed: run.next_pass(),
+        durable: Some(run.next_pass()),
+        attempted_pass: None,
+    };
+    let default = directory.join("policy.f32.bin");
+    let path = output.unwrap_or(&default);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let output_parent = fs::canonicalize(parent).map_err(|error| io_failure(error, boundary))?;
+    let checkpoints = fs::canonicalize(directory.join(CHECKPOINTS))
+        .map_err(|error| io_failure(error, boundary))?;
+    if output_parent.starts_with(&checkpoints) {
+        return Err(invalid(
+            "policy output cannot modify the checkpoint directory",
+            boundary,
+        ));
+    }
+    let receipt = export_resident_policy(path, &run).map_err(|error| match error {
+        PolicyError::Capacity => ResidentFailure::new("CAPACITY", 3, error, boundary),
+        PolicyError::Io(error) => io_failure(error, boundary),
+        _ => ResidentFailure::new("POLICY", 2, error, boundary),
+    })?;
+    let mut result = serde_json::to_value(receipt)
+        .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
+    result["selected_generation"] =
+        json!(format!("gen-{:06}", recovered.receipt.identity.generation));
+    result["recovery"] = json!(recovered.receipt);
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn free_space(path: &Path) -> io::Result<u64> {
+    let stat = rustix::fs::statvfs(path)?;
+    stat.f_bavail
+        .checked_mul(stat.f_frsize)
+        .ok_or_else(|| io::Error::other("free disk byte count overflow"))
+}
+
+#[cfg(target_os = "windows")]
+fn free_space(path: &Path) -> io::Result<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "embedded path NUL",
+        ));
+    }
+    path.push(0);
+    let mut available = 0u64;
+    // SAFETY: path is a NUL-terminated UTF-16 string; only the available-byte
+    // output is requested, and points to an initialized u64.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(target_os = "linux")]
+fn process_peak() -> io::Result<u64> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::other("missing process high-water mark"))?;
+    kib.checked_mul(1024)
+        .ok_or_else(|| io::Error::other("process high-water overflow"))
+}
+
+#[cfg(target_os = "windows")]
+fn process_peak() -> io::Result<u64> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    // SAFETY: PROCESS_MEMORY_COUNTERS contains only integers and the current
+    // process pseudo-handle is valid for GetProcessMemoryInfo.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let bytes = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = bytes;
+    if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, bytes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(counters.PeakWorkingSetSize as u64)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn free_space(_: &Path) -> io::Result<u64> {
+    Err(io::Error::other("disk space probing unsupported"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn process_peak() -> io::Result<u64> {
+    Err(io::Error::other("process memory probing unsupported"))
+}

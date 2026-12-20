@@ -378,6 +378,7 @@ dependencies = [
  "rinnegan-game",
  "rinnegan-store",
  "rinnegan-trainer",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

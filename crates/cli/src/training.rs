@@ -1,8 +1,8 @@
 //! Micro R0 command lifecycle. The trainer owns committed state and codecs.
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufWriter, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::Instant,
 };
 
@@ -20,10 +20,10 @@ use thiserror::Error;
 
 use crate::config::{ConfigError, TrainingConfig, read_bounded, training_config};
 
-const SNAPSHOT: &str = "config/micro-r0.toml";
+pub(crate) const SNAPSHOT: &str = "config/micro-r0.toml";
 const RULES: &str = "config/rules/sixmax-v1.toml";
 const CARD_MANIFEST: &str = "cards/manifest.json";
-const CHECKPOINTS: &str = "checkpoints";
+pub(crate) const CHECKPOINTS: &str = "checkpoints";
 const COMPONENT_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -38,6 +38,8 @@ pub enum LifecycleError {
     Checkpoint(String),
     #[error("policy operation failed: {0}")]
     Policy(String),
+    #[error(transparent)]
+    Resident(#[from] crate::resident::ResidentFailure),
     #[error("receipt serialization failed: {0}")]
     Receipt(#[from] serde_json::Error),
 }
@@ -46,6 +48,7 @@ impl LifecycleError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Config(error) => error.exit_code(),
+            Self::Resident(error) => error.exit_code(),
             Self::Io(_) => 4,
             Self::Trainer(TrainError::Limit(_) | TrainError::ResourceCapacity { .. }) => 3,
             Self::Trainer(TrainError::Io(_)) => 4,
@@ -57,6 +60,7 @@ impl LifecycleError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Config(error) => error.code(),
+            Self::Resident(error) => error.code(),
             Self::Io(_) | Self::Trainer(TrainError::Io(_)) => "IO",
             Self::Trainer(TrainError::Limit(_) | TrainError::ResourceCapacity { .. }) => {
                 "RESOURCE_LIMIT"
@@ -77,37 +81,16 @@ fn policy(error: impl std::fmt::Display) -> LifecycleError {
     LifecycleError::Policy(error.to_string())
 }
 
-/// One writer per run. Read-only verification never creates this file.
-struct WriterLock {
-    path: PathBuf,
-    file: Option<File>,
-}
+use rinnegan_store::publish::WriterLock;
 
-impl WriterLock {
-    fn acquire(run: &Path) -> Result<Self, LifecycleError> {
-        let path = run.join("writer.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        Ok(Self {
-            path,
-            file: Some(file),
-        })
-    }
-}
-
-impl Drop for WriterLock {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
+fn acquire_writer(run: &Path) -> Result<WriterLock, LifecycleError> {
+    WriterLock::acquire(run).map_err(|error| crate::resident::native::lock_error(error).into())
 }
 
 /// Write one immutable trace or diagnostic. An interrupted writer may leave
 /// already-published evidence for a pass that was not checkpointed. Retry only
 /// accepts identical bytes from deterministic recomputation.
-fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
+pub(crate) fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
     let parent = path
         .parent()
         .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
@@ -132,7 +115,7 @@ fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
     }
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), LifecycleError> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), LifecycleError> {
     let parent = path
         .parent()
         .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
@@ -184,7 +167,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), LifecycleError>
 /// A portable snapshot keeps the exact config inputs and required model files
 /// independent of the original fixture paths. Revalidate the copied artifact
 /// and rules before installing any trainer state.
-fn snapshot(run: &Path, config: &TrainingConfig) -> Result<TrainingConfig, LifecycleError> {
+pub(crate) fn snapshot_inputs(run: &Path, config: &TrainingConfig) -> Result<(), LifecycleError> {
     write_new_exact(&run.join(SNAPSHOT), config.snapshot_toml.as_bytes())?;
     write_new_exact(
         &run.join(RULES),
@@ -210,6 +193,11 @@ fn snapshot(run: &Path, config: &TrainingConfig) -> Result<TrainingConfig, Lifec
         write_new_exact(&cards_dir.join(component), &bytes)?;
     }
     write_new_exact(&output, &manifest)?;
+    Ok(())
+}
+
+fn snapshot(run: &Path, config: &TrainingConfig) -> Result<TrainingConfig, LifecycleError> {
+    snapshot_inputs(run, config)?;
     let copy = training_config(&run.join(SNAPSHOT))?;
     if copy.identity != config.identity || copy.limits != config.limits {
         return Err(ConfigError::invalid("snapshotted experiment identity differs").into());
@@ -330,7 +318,7 @@ pub fn train(config_path: &Path, until_pass: Option<u64>) -> Result<Value, Lifec
     fs::create_dir_all(&config.run_root)?;
     // New runs require an unused directory; never replace existing learning state.
     fs::create_dir(&directory)?;
-    let _writer = WriterLock::acquire(&directory)?;
+    let _writer = acquire_writer(&directory)?;
     let copy = snapshot(&directory, &config)?;
     execute(run, &directory, &copy, target, started)
 }
@@ -345,10 +333,18 @@ fn read_checkpoint(directory: &Path, config: &TrainingConfig) -> Result<SerialRu
 }
 
 pub fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, LifecycleError> {
+    if crate::resident::native::is_native(directory)? {
+        return Ok(crate::resident::native::resume(
+            directory,
+            additional_epochs,
+        )?);
+    }
     let started = Instant::now();
     let config = training_config(&directory.join(SNAPSHOT))?;
     // A verification-only resume is entirely read-only.
     if additional_epochs == 0 {
+        let _reader =
+            WriterLock::acquire_reader(directory).map_err(crate::resident::native::lock_error)?;
         let (run, receipt) = load_checkpoint_with_receipt(
             &directory.join(CHECKPOINTS),
             &config.identity,
@@ -364,7 +360,7 @@ pub fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, Lifecyc
             serde_json::to_value(receipt)?,
         );
     }
-    let _writer = WriterLock::acquire(directory)?;
+    let _writer = acquire_writer(directory)?;
     let run = read_checkpoint(directory, &config)?;
     let target = run
         .next_pass
@@ -383,6 +379,11 @@ pub fn export(
     if policy_id != "current-v1" || encoding != "f32" {
         return Err(ConfigError::invalid("reference export requires current-v1 and f32").into());
     }
+    if crate::resident::native::is_native(directory)? {
+        return Ok(crate::resident::native::export(directory, output)?);
+    }
+    let _reader =
+        WriterLock::acquire_reader(directory).map_err(crate::resident::native::lock_error)?;
     let config = training_config(&directory.join(SNAPSHOT))?;
     let run = read_checkpoint(directory, &config)?;
     let default = directory.join("policy.f32.bin");

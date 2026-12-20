@@ -37,13 +37,16 @@ enum Command {
         #[arg(long)]
         until_pass: Option<u64>,
     },
-    /// Exercise the bounded resident micro R0 store without publishing a checkpoint.
+    /// Train the bounded resident micro R0 store, optionally publishing a checkpoint.
     Resident {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,
         /// End at this committed pass boundary (default: configured stop).
         #[arg(long)]
         until_pass: Option<u64>,
+        /// Publish durable native resident checkpoints and enable native resume.
+        #[arg(long, conflicts_with_all = ["import_checkpoint", "measure_only", "payload_slots", "slots_per_shard", "prefix_nodes", "prefix_slots"])]
+        checkpoint: bool,
         /// Read only a verified legacy micro checkpoint as initial state.
         #[arg(long, value_name = "PATH")]
         import_checkpoint: Option<PathBuf>,
@@ -184,6 +187,7 @@ fn main() -> ExitCode {
         Command::Resident {
             config,
             until_pass,
+            checkpoint,
             import_checkpoint,
             measure_only,
             payload_slots,
@@ -194,6 +198,7 @@ fn main() -> ExitCode {
             use rinnegan_cli::resident::{ResidentOptions, execute};
             let options = ResidentOptions {
                 until_pass,
+                checkpoint,
                 import_checkpoint,
                 measure_only,
                 payload_slots,

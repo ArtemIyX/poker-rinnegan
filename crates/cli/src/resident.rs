@@ -1,4 +1,6 @@
-//! Standalone micro resident experiment, without durable resident publication.
+//! Bounded resident experiment and opt-in durable resident lifecycle.
+#[path = "resident_native.rs"]
+pub(crate) mod native;
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -31,6 +33,7 @@ const CHECKPOINT_EXPANSION_FACTOR: usize = 32;
 #[derive(Default, Debug)]
 pub struct ResidentOptions {
     pub until_pass: Option<u64>,
+    pub checkpoint: bool,
     pub import_checkpoint: Option<PathBuf>,
     pub measure_only: bool,
     pub payload_slots: Option<usize>,
@@ -46,12 +49,26 @@ struct Boundary {
     durable: Option<u64>,
 }
 
+impl Boundary {
+    fn potential_lost_passes(self) -> u64 {
+        self.committed.saturating_sub(self.durable.unwrap_or(0))
+    }
+}
+
 #[derive(Debug)]
 pub struct ResidentFailure {
     code: &'static str,
     exit: u8,
     receipt: Value,
 }
+
+impl std::fmt::Display for ResidentFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.receipt.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ResidentFailure {}
 
 impl ResidentFailure {
     fn new(code: &'static str, exit: u8, message: impl ToString, boundary: Boundary) -> Self {
@@ -66,6 +83,7 @@ impl ResidentFailure {
                 "attempted_epoch": boundary.attempted_pass,
                 "last_committed_pass": boundary.committed,
                 "last_durable_pass": boundary.durable,
+                "potential_lost_passes": boundary.potential_lost_passes(),
                 "checkpoint_published": false,
             }),
         }
@@ -275,6 +293,9 @@ fn bounded_checkpoint_copy(
 }
 
 pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, ResidentFailure> {
+    if options.checkpoint {
+        return native::start(config_path, options);
+    }
     let started = Instant::now();
     let mut boundary = Boundary::default();
     let config =
@@ -514,6 +535,7 @@ pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, R
         "imported_logical_digest": imported_digest,
         "passes_this_invocation": run.next_pass() - first_pass,
         "last_durable_pass": boundary.durable,
+        "potential_lost_passes": boundary.potential_lost_passes(),
         "checkpoint_published": false,
         "store": store,
         "peak_category_charge": peak_charge,
