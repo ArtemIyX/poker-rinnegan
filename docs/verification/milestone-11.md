@@ -68,6 +68,17 @@ Peak observed environment charge was 3,203,719,168 bytes and peak OS process wor
 
 The certified 1,000,032-pass extension passed at 10,417 committed epochs, 166,672 passes per seat, 1,244,103 rows, 3,047,393 payload slots and 586,055 prefix nodes. Canonical digest `8c0b8c07dc48962cbdb11c035c1081f0adfe5ec8943375809c709b8e6d180f29`. Fresh zero-work restore passed. Generation 43 and its parent were preserved as an isolated checkpoint archive.
 
-The extension took 503.09 seconds, including 239.04 seconds of checkpoint publication. The 47.5% persistence fraction motivated an execution-only cadence change to 937 epochs for the 10M extension, limiting lost-work exposure to 89,952 passes. The 10,000,032-pass extension was admitted and is running, with fresh forecasts evaluated during execution. Final scale results and mature 384-pass benchmark outcomes will be added after completion. Phase 18.04, 18.05 and P6 remain open during qualification.
+The extension took 503.09 seconds, including 239.04 seconds of checkpoint publication. The 47.5% persistence fraction motivated an execution-only cadence change to 937 epochs for the 10M extension, limiting lost-work exposure to 89,952 passes. The 10,000,032-pass extension was initially admitted and later stopped at a verified durable boundary of 4,677,600 passes. Shard 237 held 13,201 rows against a 209,920-row ceiling. The newest conservative slope was 3 rows/96 passes, yielding a projected 212,793 rows for the remaining 5,322,432 passes. The largest admitted whole-epoch span was 5,245,824 additional passes. The untouched refusal and retained generation are archived.
+
+The separate certified 384-pass schedule reached its 1,000,320-pass common checkpoint. Twelve measured repetitions (three per worker count, 10 warmup and 100 timed epochs apiece) matched exact learning state.
+
+| Workers | Median effective passes/s | Speedup | Parallel efficiency |
+|---:|---:|---:|---:|
+| 1 | 749 | 1.00 | 100.0% |
+| 8 | 1,219 | 1.63 | 20.4% |
+| 16 | 1,287 | 1.72 | 10.7% |
+| 32 | 1,293 | 1.73 | 5.4% |
+
+The 10,000,128-pass common checkpoint was admitted and is running. A separate retained-refusal reassessment can take up to four forecast-admitted regular measurement intervals and re-evaluate the original pilot target without editing the geometry or bypassing the margin. It will run after the independent benchmark. Phase 18.04, 18.05 and P6 remain open.
 
 Evidence archive: `C:\Users\xeuse\Documents\poker-rinnegan\CorePlan\Verification\Evidence\Milestone-11-2026-12-20\attempt-2`.
