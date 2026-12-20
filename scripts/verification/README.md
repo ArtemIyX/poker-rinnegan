@@ -1,4 +1,4 @@
-# Milestone 9 local verification receipts
+# Milestone 10 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
@@ -110,6 +110,16 @@ cargo test --locked -p rinnegan-abstraction --test phase_10 -- --list
 cargo test --release --locked -p rinnegan-abstraction --test phase_10 -- --nocapture
 cargo test --locked -p rinnegan-cli --test phase_11 -- --list
 cargo test --release --locked -p rinnegan-cli --test phase_11 -- --nocapture
+```
+
+Phase 17 adds three named trainer scenarios: `chunk_order`, `worker_abort` and `epoch_freshness`. The native harness runs an uninterrupted R1 control and separate fresh-process runs using 1, 8, 16 and 32 configured workers. Each split run publishes at passes 96, 192 and 288, verifies zero-work recovery and compares exact state and policy bytes. The 16-worker run resumes once with 32 workers. A subprocess is killed after the first result of epoch 2, and the original checkpoint inventory and retry outcome are verified. The native receipt archives both intermediate checkpoints for peer recovery.
+
+The Docker gate runs the R1 restart sequence alongside the existing R0 recovery and full-profile refusal. Peer verification restores both R1 archives in addition to the earlier R0 archive. Platform comparison requires the deterministic R1 boundaries and policy bytes to match across pinned Windows, Linux and Docker, while recording execution diagnostics separately. If a floating-point difference occurs, retain the first differing event and reduction level before accepting any revised numeric rule.
+
+```sh
+cargo test --locked -p rinnegan-trainer --test phase_17 -- --list
+cargo test --release --locked -p rinnegan-trainer --test phase_17 -- --nocapture
+python -B scripts/verification/frozen_workers.py --out target/verification/frozen-focused --executable target/release/rinnegan --model-directory <verified-micro-artifact-directory>
 ```
 
 A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.

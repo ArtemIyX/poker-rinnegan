@@ -1,4 +1,4 @@
-"""Milestone 9 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 10 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -84,6 +84,11 @@ PHASE16_MARKERS = {
     "torn_publish": "PHASE16_TORN_PUBLISH",
     "hostile_length": "PHASE16_HOSTILE_LENGTH",
     "resume_peak": "PHASE16_RESUME_PEAK",
+}
+PHASE17_MARKERS = {
+    "chunk_order": "PHASE17_CHUNK_ORDER",
+    "worker_abort": "PHASE17_WORKER_ABORT",
+    "epoch_freshness": "PHASE17_EPOCH_FRESHNESS",
 }
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
@@ -229,6 +234,7 @@ def write_source_receipt(evidence):
         "workspace_sha256": source_digest(ROOT),
         "verification_script_sha256": sha256(Path(__file__)),
         "recovery_script_sha256": sha256(Path(__file__).with_name("resident_recovery.py")),
+        "frozen_script_sha256": sha256(Path(__file__).with_name("frozen_workers.py")),
     })
 
 
@@ -1413,6 +1419,11 @@ def native(evidence, local12=False, restricted_reference=None):
         from resident_recovery import run_recovery
         reference = json.loads((evidence.path / "micro-round-trip.json").read_text(encoding="utf-8"))
         run_recovery(evidence, source, executable, evidence.path / "card-artifacts" / "micro" / "build-1", reference)
+        verify_milestone_phase(
+            evidence, source, env, "phase_17", "rinnegan-trainer", PHASE17_MARKERS,
+        )
+        from frozen_workers import run_frozen
+        run_frozen(evidence, source, executable, evidence.path / "card-artifacts" / "micro" / "build-1")
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
@@ -1457,7 +1468,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-09"
+    image = "rinnegan:milestone-10"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -1492,7 +1503,14 @@ def docker(evidence):
         'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 48 > save-96.json; '
         'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 0 > zero-96.json; '
         'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 24 > save-120.json; '
-        'rinnegan export --run runs/micro-r0-seed17 --output policy.f32.bin > export.json'
+        'rinnegan export --run runs/micro-r0-seed17 --output policy.f32.bin > export.json; '
+        'rinnegan cards verify --config configs/micro-r1-96.toml > r1-cards-verify.json; '
+        'rinnegan resident --config configs/micro-r1-96.toml --checkpoint --until-pass 96 > r1-save-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 --workers 32 > r1-save-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 > r1-save-288.json; '
+        'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json'
     )
     evidence.run("docker-run", (
         "docker", "run", "--rm", "--platform=linux/amd64", "--memory=2g", "--memory-swap=2g",
@@ -1515,6 +1533,18 @@ def docker(evidence):
     require_matching(outcomes["save-96"], outcomes["zero-96"], "Docker cold restore 96")
     require_matching(sha256(mounted / "phase16" / "policy.f32.bin"), POLICY_SHA256, "Docker policy bytes")
     evidence.write_json("resident-docker.json", outcomes)
+    from frozen_workers import boundary as frozen_boundary
+    frozen = {}
+    for expected in (96, 192, 288):
+        phase = mounted / "phase16"
+        saved = semantic_boundary(frozen_boundary((phase / f"r1-save-{expected}.json").read_text(encoding="utf-8"), expected))
+        if expected != 288:
+            restored = semantic_boundary(frozen_boundary((phase / f"r1-zero-{expected}.json").read_text(encoding="utf-8"), expected))
+            require_matching(saved, restored, "Docker R1 zero-work restore")
+        frozen[str(expected)] = saved
+    evidence.write_json("frozen-docker.json", {
+        "boundaries": frozen, "policy_sha256": sha256(phase / "r1-policy.f32.bin"),
+    })
     if source_digest(ROOT) != original_source:
         raise RuntimeError("workspace changed during Docker verification")
 
@@ -1529,7 +1559,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
             raise RuntimeError(f"incomplete {mode} verification: {directory}")
 
     sources = [read(directory, "source.json") for directory in receipts]
-    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256"):
+    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256"):
         if any(source[key] != sources[0][key] for source in sources):
             raise RuntimeError(f"platform receipt mismatch in {key}")
 
@@ -1587,6 +1617,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
         ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS), ("phase_16", PHASE16_MARKERS),
+        ("phase_17", PHASE17_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1628,6 +1659,18 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
     for boundary in (48, 96, 120):
         require_matching(docker_recovery[f"save-{boundary}"], recovery_comparison["boundaries"][str(boundary)],
                          f"Docker/native recovery boundary {boundary}")
+    frozen_left, frozen_right = [read(directory, "frozen-workers.json") for directory in (windows, linux)]
+    for field in ("boundaries", "epochs", "policy_sha256", "independent_play"):
+        require_matching(frozen_left[field], frozen_right[field], f"R1 native {field}")
+    frozen_docker = read(container, "frozen-docker.json")
+    for field in ("boundaries", "policy_sha256"):
+        require_matching(frozen_left[field], frozen_docker[field], f"R1 Docker {field}")
+    frozen_peer = {}
+    for label, path in (("windows", windows_peer), ("linux", linux_peer)):
+        result = read(path, "frozen-interchange.json")
+        expected = {"boundary": frozen_left["boundaries"]["288"], "policy_sha256": frozen_left["policy_sha256"]}
+        require_matching(result, {"96": expected, "192": expected}, f"{label} R1 peer continuation")
+        frozen_peer[label] = result
     interchange_receipts = {}
     for label, host, peer, interchange_path in (
         ("windows", windows, linux, windows_peer), ("linux", linux, windows, linux_peer),
@@ -1660,6 +1703,10 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         "resident_recovery": recovery_comparison,
         "resident_docker": docker_recovery,
         "resident_interchange": interchange_receipts,
+        "milestone_10_vectors": milestone_vectors["phase_17"],
+        "frozen_workers": frozen_left,
+        "frozen_docker": frozen_docker,
+        "frozen_interchange": frozen_peer,
         "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,

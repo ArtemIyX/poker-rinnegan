@@ -430,6 +430,8 @@ if __name__ == "__main__":
     evidence = v.Evidence(args.out.resolve())
     if args.peer:
         interchange(evidence, args.executable.resolve(), args.peer.resolve())
+        from frozen_workers import interchange as frozen_interchange
+        frozen_interchange(evidence, args.executable.resolve(), args.peer.resolve())
     else:
         run_recovery(evidence, v.ROOT, args.executable.resolve(), args.model_directory.resolve())
     evidence.write_json("completed.json", {"mode": "resident-recovery", "passed": True})
