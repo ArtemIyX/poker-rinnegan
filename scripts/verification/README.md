@@ -135,6 +135,14 @@ On Windows use `rinnegan.exe`. The launcher assigns the workload to an enforced 
 
 The qualification starts with ten exact local12 epochs across wide, compact and occupied-only action representations. It then runs three measured layout repeats, bounded discovery and the independent 384-pass diagnostic worker cohort. Pass `--diagnostic` to stop there; those receipts are explicitly noncertified. The default continues to the 100,032-pass pilot, its five checkpoint events and exact zero-work/isolated continuation. Each longer segment is subject to independent growth forecasting with a 20% margin. The 384-pass benchmark has its own common checkpoints and uses three warmup/timed repeats at each admitted mature boundary. R1 learning state is compared at identical schedules and pass ranges.
 
+A retained capacity refusal allows a new measured assessment from the actual durable generation. Use the same binary and snapshot; request the original whole-epoch target. The harness verifies a fresh read-only restore, runs only forecast-admitted measurement spans of at most 100 epochs (four regular observation intervals), then requests a new forecast. Refusal receipts remain intact, and no existing snapshot is edited.
+
+```sh
+python -B scripts/verification/local12_qualification.py --out target/verification/local12-reassessment --executable target/release/rinnegan --model-directory <verified-local12-artifact-directory> --reassess-run <existing-run> --target 10000032 --checkpoint-every-epochs 937
+```
+
+Add `--benchmark-cohort` for a 384-pass common-checkpoint reassessment. A production target qualifies only after the actual forecast-admitted boundary and exact zero-work restore pass.
+
 Long native or production runs should be launched with a process supervisor that preserves their logs and allows runs to finish beyond interactive command timeouts. `qualification.json` records each completed stage and any capacity refusal. `phase18_accepted` is true only after the actual certified pilot, both required extensions and both production benchmark cohorts pass.
 
 A successful regression attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.

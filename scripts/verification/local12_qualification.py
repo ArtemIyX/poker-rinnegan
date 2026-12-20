@@ -353,7 +353,7 @@ def continue_from(q, source, start, target, epoch, label, *, workers=None):
 
 
 def promote(q, label, run, start, target, epoch, cadence=None):
-    """Attempt a promotion; acquire up to four additional measured intervals if evidence is flat."""
+    """Attempt a promotion; acquire bounded measured intervals when the forecast refuses."""
     result = q.resume(label, run, start, target, epoch, cadence=cadence)
     measured = []
     for attempt in range(4):
@@ -362,12 +362,15 @@ def promote(q, label, run, start, target, epoch, cadence=None):
         state = result["state"]
         safe = state.get("safe_diagnostic_passes")
         forecast = state.get("forecast") or {}
-        if safe is None and forecast.get("diagnostic_recommended") and forecast.get("limiting_resource") == "logical_growth_evidence":
+        if safe is None and forecast.get("admitted") is False:
             safe = forecast.get("safe_passes")
         durable = state.get("last_durable_pass")
         if not isinstance(safe, int) or safe <= 0 or durable is None or durable >= target:
             break
-        span = min(safe, target - durable)
+        # A refusal is retained. Only train the safe whole-epoch span, capped
+        # at four ordinary 25-epoch observation intervals, then request a new
+        # forecast for the original target under the same geometry and ledger.
+        span = min(safe, 100 * epoch, target - durable)
         span = span // epoch * epoch
         if span == 0:
             break
@@ -375,6 +378,7 @@ def promote(q, label, run, start, target, epoch, cadence=None):
         diagnostic = q.resume(f"{label}-measure-{attempt + 1}", run, durable, next_pass, epoch, cadence=cadence)
         measured.append(diagnostic)
         if diagnostic["status"] != "ok":
+            result = diagnostic
             break
         if next_pass == target:
             result = diagnostic
@@ -530,14 +534,68 @@ def benchmark(q, layout, geometry, certified):
     return result
 
 
+def reassess(q, run, target, cadence=None, cohort=False):
+    """Continue an existing verified snapshot after a retained capacity refusal."""
+    snapshot = tomllib.loads((run / "config/micro-r0.toml").read_text(encoding="utf-8"))
+    epoch = snapshot["training"]["epoch_passes"]
+    if snapshot["profile"] != "local12" or epoch not in (96, 384):
+        raise RuntimeError("reassessment requires a supported local12 frozen schedule")
+    if cohort and epoch != 384:
+        raise RuntimeError("benchmark cohorts require the 384-pass identity")
+    before = v.inventory(run)
+    zero_state, zero_command = q.command("reassess-zero", ("resume", "--run", run, "--additional-epochs", 0), run)
+    if zero_command["exit"] != 0:
+        q.evidence.write_json("reassessment.json", {"status": "rejected", "zero": zero_state})
+        q.evidence.write_json("completed.json", {"mode": "local12-reassessment", "accepted": False})
+        return False
+    start = zero_state["next_pass"]
+    q.boundary(zero_state, zero_command, start, epoch)
+    v.require_matching(before, v.inventory(run), "reassessment zero-work inventory")
+    if target <= start or target % epoch:
+        raise RuntimeError("reassessment target must be a later whole-epoch boundary")
+    result = promote(q, f"reassess-{target}", run, start, target, epoch, cadence=cadence)
+    accepted = result["status"] == "ok" and not result["state"].get("capacity_diagnostic_only")
+    receipt = {"run": str(run), "start": start, "target": target, "epoch": epoch,
+               "result": result, "accepted": accepted}
+    q.evidence.write_json("reassessment.json", receipt)
+    if accepted:
+        zero = q.resume(f"reassess-zero-{target}", run, target, target, epoch)
+        receipt["zero"] = zero
+        if zero["status"] != "ok":
+            accepted = False
+        else:
+            v.require_matching(semantic_boundary(zero["state"]), semantic_boundary(result["state"]), "reassessment exact restore")
+        if cohort and accepted:
+            receipt["cohort"] = worker_cohort(q, run, target, warmup_epochs=10, timed_epochs=100,
+                                              label=f"reassess-benchmark-{target}")
+            accepted &= receipt["cohort"]["complete"]
+        receipt["accepted"] = accepted
+        q.evidence.write_json("reassessment.json", receipt)
+    q.evidence.write_json("completed.json", {"mode": "local12-reassessment", "accepted": accepted})
+    return accepted
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--executable", type=Path, required=True)
     parser.add_argument("--model-directory", type=Path, required=True)
     parser.add_argument("--diagnostic", action="store_true", help="run bounded noncertified experiments only")
+    parser.add_argument("--reassess-run", type=Path, help="existing local12 snapshot with a retained refusal")
+    parser.add_argument("--target", type=int, help="cumulative whole-epoch target when reassessing")
+    parser.add_argument("--checkpoint-every-epochs", type=int, help="operational cadence for reassessment")
+    parser.add_argument("--benchmark-cohort", action="store_true", help="run mature 384-pass benchmark after reassessment")
     args = parser.parse_args()
+    if args.reassess_run is not None and (args.target is None or args.diagnostic):
+        parser.error("--reassess-run requires --target and uses the existing snapshot's certification")
+    if args.reassess_run is None and (args.target is not None or args.checkpoint_every_epochs is not None or args.benchmark_cohort):
+        parser.error("reassessment options require --reassess-run")
+    if args.checkpoint_every_epochs is not None and args.checkpoint_every_epochs <= 0:
+        parser.error("--checkpoint-every-epochs must be positive")
     q = Qualification(args.out.resolve(), args.executable.resolve(), args.model_directory.resolve())
+    if args.reassess_run is not None:
+        reassess(q, args.reassess_run.resolve(), args.target, args.checkpoint_every_epochs, args.benchmark_cohort)
+        return
     layout_epoch_parity(q)
     selected = layout_experiments(q)
     geometry = discover_geometry(q, selected)
