@@ -576,6 +576,7 @@ struct Peak {
     monitor: Option<crate::monitor::HostMonitor>,
     host_sample: Option<crate::monitor::HostSample>,
     forecast: Option<crate::forecast::Forecast>,
+    capacity_diagnostic_only: bool,
 }
 
 impl Peak {
@@ -660,13 +661,101 @@ fn read_capacity_samples(
         .collect()
 }
 
+fn regular_file_credit(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let size = metadata.len();
+    #[cfg(unix)]
+    let credit = {
+        use std::os::unix::fs::MetadataExt;
+        // A shared inode is not independently reclaimable. Sparse or
+        // compressed files can occupy less than their logical length.
+        if metadata.nlink() != 1 {
+            0
+        } else {
+            size.min(metadata.blocks().saturating_mul(512))
+        }
+    };
+    #[cfg(windows)]
+    let credit = {
+        use std::os::windows::fs::MetadataExt;
+        // Exclude reparse points, sparse files and compressed files.
+        const NON_DENSE: u32 = 0x200 | 0x400 | 0x800;
+        if metadata.file_attributes() & NON_DENSE == 0 {
+            size
+        } else {
+            0
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let credit = 0;
+    Some((size, credit))
+}
+
+fn retained_generation_bytes(directory: &Path, keep: usize) -> io::Result<u64> {
+    let path = directory.join(CHECKPOINTS);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut newest = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(generation) = name
+            .strip_prefix("gen-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if generation == 0 || name != format!("gen-{generation:06}") || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let Ok((manifest, _)) = rinnegan_store::codec::read_manifest(&entry.path()) else {
+            continue;
+        };
+        if manifest.generation != generation {
+            continue;
+        }
+        let Some((_, mut credit)) = regular_file_credit(&entry.path().join("manifest.json")) else {
+            continue;
+        };
+        let mut complete = true;
+        for segment in &manifest.segments {
+            let Some((size, file_credit)) = regular_file_credit(&entry.path().join(&segment.name))
+            else {
+                complete = false;
+                break;
+            };
+            if size != segment.file_bytes {
+                complete = false;
+                break;
+            }
+            credit = credit
+                .checked_add(file_credit)
+                .ok_or_else(|| io::Error::other("retained generation length overflow"))?;
+        }
+        if complete {
+            newest.insert(generation, credit);
+            if newest.len() > keep {
+                newest.pop_first();
+            }
+        }
+    }
+    newest.values().try_fold(0u64, |sum, &bytes| {
+        sum.checked_add(bytes)
+            .ok_or_else(|| io::Error::other("retained checkpoint length overflow"))
+    })
+}
+
 fn capacity_sample(
     run: &ResidentRun,
     directory: &Path,
     config: &TrainingConfig,
     limits: ResidentLimits,
     peak: &Peak,
-    samples: &[crate::forecast::Sample],
     boundary: Boundary,
 ) -> Result<crate::forecast::Sample, ResidentFailure> {
     use crate::forecast::Resource;
@@ -734,10 +823,15 @@ fn capacity_sample(
     }
     let available = check_floor(directory, config.spec.storage.min_free_bytes, boundary)?;
     let current_disk = available.saturating_sub(config.spec.storage.min_free_bytes);
-    let disk_limit = samples
-        .first()
-        .and_then(|sample| sample.resources.get("disk_generations_bytes"))
-        .map_or(current_disk, |resource| resource.limit);
+    // Free space already excludes retained generation files. Credit only
+    // existing regular files from the retained generations, once, so the
+    // projected retained-and-staging total is comparable with current headroom.
+    let retained =
+        retained_generation_bytes(directory, config.spec.storage.keep_generations as usize)
+            .map_err(|error| io_failure(error, boundary))?;
+    let disk_limit = current_disk
+        .checked_add(retained)
+        .ok_or_else(|| numeric(boundary))?;
     let generation = rinnegan_store::codec::forecast_bytes(run.store())
         .map_err(|error| native_failure(error, boundary))?;
     let staging = generation
@@ -817,6 +911,21 @@ fn project(
     epoch_passes: u64,
     boundary: Boundary,
 ) -> Result<crate::forecast::Forecast, ResidentFailure> {
+    if samples.len() < 5
+        || !samples
+            .windows(2)
+            .all(|pair| pair[0].next_pass < pair[1].next_pass)
+    {
+        let mut failure = ResidentFailure::new(
+            "CAPACITY",
+            3,
+            "local12 promotion requires four complete measurement intervals",
+            boundary,
+        );
+        failure.receipt["complete_intervals"] = json!(samples.len().saturating_sub(1));
+        failure.receipt["safe_diagnostic_passes"] = json!(25 * epoch_passes);
+        return Err(failure);
+    }
     // Peak-only telemetry is validated against its own reservation. Its
     // short-lived variation is not an occupancy growth rate.
     let mut measurements = samples.to_vec();
@@ -838,6 +947,19 @@ fn project(
                 if let Some(value) = sample.resources.get_mut(resource) {
                     value.used = max_used;
                 }
+            }
+        }
+    }
+    // External free space can change independently of committed state. Use
+    // the latest measured total headroom throughout the historical growth
+    // series; preserve actual measurements in the archived receipts.
+    if let Some(latest) = samples
+        .last()
+        .and_then(|sample| sample.resources.get("disk_generations_bytes"))
+    {
+        for sample in &mut measurements {
+            if let Some(value) = sample.resources.get_mut("disk_generations_bytes") {
+                value.limit = latest.limit;
             }
         }
     }
@@ -933,11 +1055,26 @@ fn execute(
         Vec::new()
     };
     if local12 && first_pass > 0 && target > 100_032 {
-        let forecast = project(&samples, target - first_pass, run.epoch_passes(), boundary)?;
-        if !forecast.admitted {
-            return Err(forecast_refusal(&forecast, boundary));
+        // Refresh the durable-boundary measurement after restore, before
+        // allowing any additional work against potentially changed disk space.
+        let sample = capacity_sample(&run, directory, config, limits, &peak, boundary)?;
+        record_capacity_sample(directory, &sample, &mut samples, boundary)?;
+        let additional = target - first_pass;
+        if samples.len() < 5 && additional <= 25 * run.epoch_passes() {
+            peak.capacity_diagnostic_only = true;
+            event(
+                directory,
+                &json!({"event": "capacity-diagnostic-interval", "next_pass": first_pass,
+                "target_pass": target, "complete_intervals": samples.len().saturating_sub(1)}),
+                boundary,
+            )?;
+        } else {
+            let forecast = project(&samples, additional, run.epoch_passes(), boundary)?;
+            if !forecast.admitted {
+                return Err(forecast_refusal(&forecast, boundary));
+            }
+            peak.forecast = Some(forecast);
         }
-        peak.forecast = Some(forecast);
     }
     while run.next_pass() < target {
         peak.sample_host("epoch", boundary)?;
@@ -1026,8 +1163,7 @@ fn execute(
         let mut stop = None;
         if local12 && (scheduled || run.generation().is_multiple_of(25)) {
             peak.sample_host("committed-interval", boundary)?;
-            let sample =
-                capacity_sample(&run, directory, config, limits, &peak, &samples, boundary)?;
+            let sample = capacity_sample(&run, directory, config, limits, &peak, boundary)?;
             record_capacity_sample(directory, &sample, &mut samples, boundary)?;
             event(
                 directory,
@@ -1121,8 +1257,7 @@ fn execute(
             saved = Some(receipt);
             peak.sample_host("after-checkpoint", boundary)?;
             if local12 {
-                let sample =
-                    capacity_sample(&run, directory, config, limits, &peak, &samples, boundary)?;
+                let sample = capacity_sample(&run, directory, config, limits, &peak, boundary)?;
                 record_capacity_sample(directory, &sample, &mut samples, boundary)?;
             }
             if let Some(forecast) = stop {
@@ -1240,6 +1375,7 @@ fn finish_report(
         report["next_opponent_words"] = json!(words);
         report["resident_geometry"] = json!(config.spec.resident_geometry);
         report["forecast"] = json!(peak.forecast);
+        report["capacity_diagnostic_only"] = json!(peak.capacity_diagnostic_only);
         if let Some(monitor) = &peak.monitor {
             report["host_monitor"] = json!(
                 monitor
@@ -1392,4 +1528,55 @@ fn free_space(_: &Path) -> io::Result<u64> {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn process_peak() -> io::Result<u64> {
     Err(io::Error::other("process memory probing unsupported"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forecast::{Resource, Sample};
+
+    #[test]
+    fn promotion_requires_four_intervals_and_current_disk_headroom() {
+        let mut samples: Vec<_> = (0..5)
+            .map(|index| Sample {
+                next_pass: index * 96,
+                resources: [
+                    (
+                        "disk_generations_bytes".into(),
+                        Resource {
+                            used: 100 + 10 * index,
+                            limit: 1_000,
+                        },
+                    ),
+                    (
+                        "workers_peak_bytes".into(),
+                        Resource {
+                            used: index * 20,
+                            limit: 100,
+                        },
+                    ),
+                ]
+                .into(),
+            })
+            .collect();
+        let boundary = Boundary::default();
+        assert!(project(&samples[..4], 192, 96, boundary).is_err());
+        assert!(project(&samples, 192, 96, boundary).unwrap().admitted);
+        // The generation size trend is unchanged. Another process consumed
+        // free space since the previous interval and the new limit now blocks
+        // promotion while retaining the current generation.
+        samples[4]
+            .resources
+            .get_mut("disk_generations_bytes")
+            .unwrap()
+            .limit = 155;
+        let refused = project(&samples, 192, 96, boundary).unwrap();
+        assert!(!refused.admitted);
+        assert_eq!(
+            refused.limiting_resource.as_deref(),
+            Some("disk_generations_bytes")
+        );
+        assert_eq!(refused.resources["disk_generations_bytes"].projected, 164);
+        assert_eq!(refused.resources["workers_peak_bytes"].slope_numerator, 0);
+    }
 }
