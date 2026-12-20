@@ -128,6 +128,14 @@ pub(crate) fn read_key(
     reader: &mut impl Read,
     limits: &RunLimits,
 ) -> Result<DecisionKey, CodecError> {
+    read_key_with_buckets(reader, limits, [4; 3])
+}
+
+pub(crate) fn read_key_with_buckets(
+    reader: &mut impl Read,
+    limits: &RunLimits,
+    buckets: [u16; 3],
+) -> Result<DecisionKey, CodecError> {
     let count = usize::from(u16::from_le_bytes(read_array(reader)?));
     if count > limits.max_path {
         return Err(CodecError::Invalid("path exceeds limit"));
@@ -152,7 +160,7 @@ pub(crate) fn read_key(
             .ok_or(CodecError::Invalid("invalid actor"))?,
         bucket: u16::from_le_bytes(read_array(reader)?),
     };
-    crate::adapter::validate_key(&key, limits.max_path)?;
+    crate::adapter::validate_key_with_buckets(&key, limits.max_path, buckets)?;
     Ok(key)
 }
 

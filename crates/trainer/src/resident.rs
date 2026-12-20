@@ -68,15 +68,14 @@ impl CheckpointState {
             {
                 1
             }
-            epoch::R1_CONTRACT
-                if state.epoch_passes == Some(epoch::EPOCH_PASSES)
-                    && state.logical_chunk == Some(epoch::CHUNK_PASSES)
-                    && state.reduction_version == Some(1)
-                    && identity
-                        .stop_after_passes
-                        .is_multiple_of(epoch::EPOCH_PASSES) =>
+            contract
+                if state.epoch_passes.is_some_and(|passes| {
+                    epoch::contract(passes).is_ok_and(|expected| expected == contract)
+                        && identity.stop_after_passes.is_multiple_of(passes)
+                }) && state.logical_chunk == Some(epoch::CHUNK_PASSES)
+                    && state.reduction_version == Some(1) =>
             {
-                epoch::EPOCH_PASSES
+                state.epoch_passes.expect("validated epoch width")
             }
             _ => return Err(TrainError::Invalid("checkpoint trainer convention")),
         };
@@ -139,6 +138,17 @@ pub fn namespace(identity: RunIdentity) -> Namespace {
         artifact: identity.artifact,
         buckets: [169, 4, 4, 4],
     }
+}
+
+pub fn namespace_with_buckets(
+    identity: RunIdentity,
+    buckets: [u16; 3],
+) -> Result<Namespace, TrainError> {
+    let [flop, turn, river] = adapter::supported_buckets(buckets)?;
+    Ok(Namespace {
+        buckets: [169, flop, turn, river],
+        ..namespace(identity)
+    })
 }
 
 pub(crate) fn action_token(action: Action) -> ActionToken {
@@ -251,7 +261,7 @@ pub struct ResidentRun {
     import_scratch_bytes: usize,
     peak_worker_bytes: usize,
     card_bytes: usize,
-    r1: bool,
+    epoch_passes: u64,
 }
 
 // The embedded prefix and shard metadata belongs to the history and index
@@ -264,6 +274,15 @@ impl ResidentRun {
         identity: RunIdentity,
         limits: RunLimits,
         resident_limits: ResidentLimits,
+    ) -> Result<Self, TrainError> {
+        Self::new_with_namespace(identity, limits, resident_limits, namespace(identity))
+    }
+
+    fn new_with_namespace(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        namespace: Namespace,
     ) -> Result<Self, TrainError> {
         // Validate identical logical metadata once using the empty oracle state.
         SerialRun::new(identity, limits)?;
@@ -279,7 +298,7 @@ impl ResidentRun {
             RESIDENT_OTHER_METADATA,
             resident_limits.ledger.other,
         )?;
-        let store = ResidentStore::new(namespace(identity), resident_limits)?;
+        let store = ResidentStore::new(namespace, resident_limits)?;
         Ok(Self {
             identity,
             limits,
@@ -290,7 +309,7 @@ impl ResidentRun {
             import_scratch_bytes: 0,
             peak_worker_bytes: 0,
             card_bytes: 0,
-            r1: false,
+            epoch_passes: 1,
         })
     }
 
@@ -299,20 +318,48 @@ impl ResidentRun {
         limits: RunLimits,
         resident_limits: ResidentLimits,
     ) -> Result<Self, TrainError> {
-        if !identity
-            .stop_after_passes
-            .is_multiple_of(epoch::EPOCH_PASSES)
+        Self::new_r1_with_schedule(identity, limits, resident_limits, epoch::EPOCH_PASSES)
+    }
+
+    pub fn new_r1_with_schedule(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        epoch_passes: u64,
+    ) -> Result<Self, TrainError> {
+        Self::new_r1_with_profile(identity, limits, resident_limits, epoch_passes, [4; 3])
+    }
+
+    pub fn new_r1_with_profile(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        epoch_passes: u64,
+        buckets: [u16; 3],
+    ) -> Result<Self, TrainError> {
+        epoch::contract(epoch_passes)?;
+        if !identity.stop_after_passes.is_multiple_of(epoch_passes)
             || limits.scratch_bytes > epoch::TRAVERSAL_BYTES
         {
             return Err(TrainError::Invalid("R1 stop boundary or scratch limit"));
         }
-        let mut run = Self::new(identity, limits, resident_limits)?;
-        run.r1 = true;
+        let namespace = namespace_with_buckets(identity, buckets)?;
+        let mut run = Self::new_with_namespace(identity, limits, resident_limits, namespace)?;
+        run.epoch_passes = epoch_passes;
         Ok(run)
     }
 
     pub fn is_r1(&self) -> bool {
-        self.r1
+        self.epoch_passes != 1
+    }
+
+    pub fn epoch_passes(&self) -> u64 {
+        self.epoch_passes
+    }
+
+    pub fn buckets(&self) -> [u16; 3] {
+        let [_, flop, turn, river] = self.store.namespace().buckets;
+        [flop, turn, river]
     }
 
     pub fn from_reference(
@@ -379,7 +426,7 @@ impl ResidentRun {
             import_scratch_bytes: overlap,
             peak_worker_bytes: 0,
             card_bytes: 0,
-            r1: false,
+            epoch_passes: 1,
         })
     }
 
@@ -403,8 +450,8 @@ impl ResidentRun {
     pub fn checkpoint_metadata(&self) -> Result<Value, TrainError> {
         self.admit_checkpoint_scratch()?;
         let state = CheckpointState {
-            contract: if self.r1 {
-                epoch::R1_CONTRACT
+            contract: if self.is_r1() {
+                epoch::contract(self.epoch_passes)?
             } else {
                 CHECKPOINT_CONTRACT
             }
@@ -418,9 +465,9 @@ impl ResidentRun {
             next_pass: self.next_pass(),
             seat_passes: self.seat_passes,
             counters: self.counters,
-            epoch_passes: self.r1.then_some(epoch::EPOCH_PASSES),
-            logical_chunk: self.r1.then_some(epoch::CHUNK_PASSES),
-            reduction_version: self.r1.then_some(1),
+            epoch_passes: self.is_r1().then_some(self.epoch_passes),
+            logical_chunk: self.is_r1().then_some(epoch::CHUNK_PASSES),
+            reduction_version: self.is_r1().then_some(1),
         };
         state.progress().validate_boundary()?;
         Ok(serde_json::to_value(state)?)
@@ -446,8 +493,32 @@ impl ResidentRun {
         rules: &ValidatedRules,
         logical_digest: &str,
     ) -> Result<Self, TrainError> {
+        Self::from_checkpoint_with_profile(
+            store,
+            metadata,
+            identity,
+            limits,
+            resident_limits,
+            rules,
+            logical_digest,
+            [4; 3],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Bind caller's validated profile to restored storage.
+    pub fn from_checkpoint_with_profile(
+        store: ResidentStore,
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        rules: &ValidatedRules,
+        logical_digest: &str,
+        buckets: [u16; 3],
+    ) -> Result<Self, TrainError> {
         let state = CheckpointState::decode(metadata, identity, limits)?;
-        if store.namespace() != namespace(identity)
+        if store.namespace() != namespace_with_buckets(identity, buckets)?
+            || (state.epoch_passes.is_none() && buckets != [4; 3])
             || store.limits() != resident_limits
             || identity.rules != *rules.fingerprint().as_bytes()
             || store.generation() != state.trainer_generation
@@ -472,7 +543,7 @@ impl ResidentRun {
             import_scratch_bytes: RESIDENT_CHECKPOINT_OTHER_SCRATCH,
             peak_worker_bytes: 0,
             card_bytes: 0,
-            r1: state.contract == epoch::R1_CONTRACT,
+            epoch_passes: state.epoch_passes.unwrap_or(1),
         };
         if run.digest_with_validation(Some(rules))? != logical_digest {
             return Err(TrainError::Invalid("resident checkpoint logical digest"));
@@ -535,13 +606,13 @@ impl ResidentRun {
             counters: self.counters,
         };
         progress.validate_boundary()?;
-        let mut writer = if self.r1 {
+        let mut writer = if self.is_r1() {
             LogicalHasher::new_r1()
         } else {
             LogicalHasher::new()
         };
         digest::write_identity(&mut writer, &self.identity).map_err(digest_error)?;
-        if self.r1 {
+        if self.is_r1() {
             digest::write_u64(&mut writer, self.generation()).map_err(digest_error)?;
         } else {
             digest::write_limits(&mut writer, &self.limits).map_err(digest_error)?;
@@ -557,9 +628,14 @@ impl ResidentRun {
         let mut rows_by_street = [0u64; 4];
         let mut slots_by_street = [0u64; 4];
         self.visit_rows(|key, actions, regrets| -> Result<(), TrainError> {
-            adapter::validate_key(key, self.limits.max_path)?;
+            adapter::validate_key_with_buckets(key, self.limits.max_path, self.buckets())?;
             if let Some(rules) = rules {
-                adapter::validate_key_and_actions(key, actions, rules)?;
+                adapter::validate_key_and_actions_with_buckets(
+                    key,
+                    actions,
+                    rules,
+                    self.buckets(),
+                )?;
             }
             if actions.len() != regrets.len() || regrets.iter().any(|regret| !regret.is_finite()) {
                 return Err(TrainError::Invalid("resident checkpoint row regrets"));
@@ -622,7 +698,16 @@ impl ResidentRun {
         self.card_bytes
     }
     pub fn metrics(&self) -> StoreReport {
-        let mut report = self.store.report();
+        self.charge_coordinator(self.store.report())
+    }
+
+    /// Cheap occupancy and charge snapshot for interval telemetry; excludes
+    /// the full-table physical digest scan.
+    pub fn metrics_light(&self) -> StoreReport {
+        self.charge_coordinator(self.store.report_light())
+    }
+
+    fn charge_coordinator(&self, mut report: StoreReport) -> StoreReport {
         // Include only the bytes outside the embedded resident store. The
         // store already charges its prefix and shard metadata to history/index.
         report.allocated.other = report
@@ -645,7 +730,7 @@ impl ResidentRun {
         cache: &mut AssignmentCache,
         trace: bool,
     ) -> Result<ResidentPassReport, TrainError> {
-        if self.r1 {
+        if self.is_r1() {
             return Err(TrainError::Invalid("R1 requires a complete epoch"));
         }
         let pass = self.next_pass();
@@ -664,6 +749,7 @@ impl ResidentRun {
             model,
             cache,
             trace,
+            self.buckets(),
         )?;
         // Conversion vectors overlap the original deltas until preparation.
         // Use the reference conservative row charge for the conversion, and
@@ -748,16 +834,20 @@ impl ResidentRun {
     ) -> Result<EpochReport, TrainError> {
         let first_pass = self.next_pass();
         let next_pass = first_pass
-            .checked_add(epoch::EPOCH_PASSES)
+            .checked_add(self.epoch_passes)
             .ok_or(TrainError::Numeric("epoch boundary"))?;
-        if !self.r1
+        if !self.is_r1()
             || workers == 0
-            || !first_pass.is_multiple_of(epoch::EPOCH_PASSES)
+            || !first_pass.is_multiple_of(self.epoch_passes)
             || next_pass > self.identity.stop_after_passes
         {
             return Err(TrainError::Invalid("R1 schedule or stop boundary"));
         }
-        let active = workers.min(epoch::LOGICAL_CHUNKS);
+        let logical_chunks = epoch::logical_chunks(self.epoch_passes)?;
+        let active = workers.min(logical_chunks);
+        if adapter::model_buckets(model)? != self.buckets() {
+            return Err(TrainError::Invalid("epoch card profile"));
+        }
         capacity(
             "workers",
             active * (epoch::TRAVERSAL_BYTES + epoch::STACK_BYTES),
@@ -765,7 +855,7 @@ impl ResidentRun {
         )?;
         capacity(
             "merge",
-            epoch::LOGICAL_CHUNKS * epoch::CHUNK_BYTES,
+            logical_chunks * epoch::CHUNK_BYTES,
             self.resident_limits.ledger.merge,
         )?;
         let card_bytes = self
@@ -784,8 +874,13 @@ impl ResidentRun {
             model,
             generation: self.generation(),
             first_pass,
+            epoch_passes: self.epoch_passes,
+            buckets: self.buckets(),
         };
+        let traversal_started = std::time::Instant::now();
         let dispatched = epoch::dispatch(inputs, active, options)?;
+        let traversal_micros =
+            u64::try_from(traversal_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let reduction_started = std::time::Instant::now();
         let mut reduced = reduce::remap(
             dispatched.chunks,
@@ -793,12 +888,13 @@ impl ResidentRun {
             first_pass,
             self.resident_limits.ledger.merge,
             self.limits.max_path,
+            self.epoch_passes,
         )?;
         let prepared = self.store.prepare_epoch(
             &reduced.updates,
             self.generation(),
             first_pass,
-            epoch::EPOCH_PASSES,
+            self.epoch_passes,
             reduced.probes,
             reduced.input_bytes,
         )?;
@@ -820,14 +916,16 @@ impl ResidentRun {
         let mut seat_passes = self.seat_passes;
         for count in &mut seat_passes {
             *count = count
-                .checked_add(epoch::EPOCH_PASSES / 6)
+                .checked_add(self.epoch_passes / 6)
                 .ok_or(TrainError::Numeric("epoch seat passes"))?;
         }
         let peak_scratch_bytes = active * (reduced.scratch + epoch::STACK_BYTES);
         let reduction_micros =
             u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let merge_bytes = prepared.scratch_bytes();
+        let commit_started = std::time::Instant::now();
         self.store.commit(prepared)?;
+        let commit_micros = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.counters = counters;
         self.seat_passes = seat_passes;
         self.peak_worker_bytes = self.peak_worker_bytes.max(peak_scratch_bytes);
@@ -841,6 +939,15 @@ impl ResidentRun {
             card_bytes,
             max_queue_depth: dispatched.max_queue_depth,
             reduction_micros,
+            traversal_micros,
+            commit_micros,
+            slowest_chunk_micros: reduced.slowest_chunk_micros,
+            cache_hits: reduced.cache_hits,
+            cache_misses: reduced.cache_misses,
+            cache_evictions: reduced.cache_evictions,
+            deal_cache_hits: reduced.deal_cache_hits,
+            assignment_micros: reduced.assignment_micros,
+            lookup_micros: reduced.lookup_micros,
             trace_digests: reduced.trace_digests,
             merge_bytes,
             peak_active_workers: dispatched.peak_active_workers,

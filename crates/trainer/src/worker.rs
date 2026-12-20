@@ -60,6 +60,10 @@ pub(crate) struct Chunk {
     pub counters: RunCounters,
     pub probes: ProbeStats,
     pub scratch: usize,
+    pub cache: rinnegan_abstraction::cache::CacheStats,
+    pub assignment_micros: u64,
+    pub lookup_micros: u64,
+    pub elapsed_micros: u64,
 }
 
 impl Chunk {
@@ -74,6 +78,10 @@ impl Chunk {
             counters: RunCounters::default(),
             probes: ProbeStats::default(),
             scratch: 0,
+            cache: Default::default(),
+            assignment_micros: 0,
+            lookup_micros: 0,
+            elapsed_micros: 0,
         }
     }
 
@@ -134,6 +142,8 @@ pub(crate) struct Inputs<'a> {
     pub model: &'a VerifiedArtifact,
     pub generation: u64,
     pub first_pass: u64,
+    pub epoch_passes: u64,
+    pub buckets: [u16; 3],
 }
 
 pub(crate) fn run_chunk(
@@ -142,6 +152,8 @@ pub(crate) fn run_chunk(
     cache: &mut AssignmentCache,
     cancel: &AtomicBool,
 ) -> Result<Chunk, TrainError> {
+    let started = std::time::Instant::now();
+    let cache_before = cache.stats();
     let reader = Reader {
         view: inputs.view,
         stats: Cell::new(ProbeStats::default()),
@@ -164,6 +176,7 @@ pub(crate) fn run_chunk(
             inputs.model,
             cache,
             false,
+            inputs.buckets,
         )?;
         // Conversion replays one bounded path and one fixed action layout at a time.
         let scratch = draft
@@ -173,8 +186,17 @@ pub(crate) fn run_chunk(
         capacity("traversal scratch", scratch, limits.scratch_bytes)?;
         chunk.scratch = chunk.scratch.max(scratch);
         chunk.counters = chunk.counters.checked_add(draft.counters)?;
+        chunk.assignment_micros = chunk
+            .assignment_micros
+            .saturating_add(draft.assignment_micros);
+        chunk.lookup_micros = chunk.lookup_micros.saturating_add(draft.lookup_micros);
         for (ordinal, update) in draft.updates.into_iter().enumerate() {
-            adapter::validate_key_and_actions(&update.key, &update.actions, inputs.rules)?;
+            adapter::validate_key_and_actions_with_buckets(
+                &update.key,
+                &update.actions,
+                inputs.rules,
+                inputs.buckets,
+            )?;
             let key = to_key(&update.key);
             let prefix = chunk.prefix(&key.path)?;
             let width = update.actions.len();
@@ -202,5 +224,23 @@ pub(crate) fn run_chunk(
             .as_bytes();
     }
     chunk.probes = reader.stats.get();
+    let cache_after = cache.stats();
+    chunk.cache = rinnegan_abstraction::cache::CacheStats {
+        hits: cache_after.hits - cache_before.hits,
+        misses: if cache_after.bytes == 0 {
+            chunk
+                .counters
+                .streets
+                .iter()
+                .map(|counter| counter.assignments)
+                .sum()
+        } else {
+            cache_after.misses - cache_before.misses
+        },
+        evictions: cache_after.evictions - cache_before.evictions,
+        deal_hits: cache_after.deal_hits - cache_before.deal_hits,
+        bytes: cache_after.bytes,
+    };
+    chunk.elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(chunk)
 }

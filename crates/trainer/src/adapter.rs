@@ -23,13 +23,36 @@ pub fn reference_rules() -> Result<ValidatedRules, TrainError> {
     .validate()?)
 }
 
+pub fn supported_buckets(buckets: [u16; 3]) -> Result<[u16; 3], TrainError> {
+    if buckets != [4; 3] && buckets != [12; 3] {
+        return Err(TrainError::Invalid("unsupported trainer bucket profile"));
+    }
+    Ok(buckets)
+}
+
+pub fn model_buckets(model: &VerifiedArtifact) -> Result<[u16; 3], TrainError> {
+    let streets = &model.manifest().streets;
+    if streets.len() != 3 {
+        return Err(TrainError::Invalid("unsupported trainer card artifact"));
+    }
+    supported_buckets([streets[0].buckets, streets[1].buckets, streets[2].buckets])
+}
+
 pub fn validate_key(key: &DecisionKey, max_path: usize) -> Result<(), TrainError> {
+    validate_key_with_buckets(key, max_path, [4; 3])
+}
+
+pub(crate) fn validate_key_with_buckets(
+    key: &DecisionKey,
+    max_path: usize,
+    buckets: [u16; 3],
+) -> Result<(), TrainError> {
     if key.path.len() > max_path
         || key.bucket
             >= if key.street == Street::Preflop {
                 169
             } else {
-                4
+                buckets[crate::map::street_index(key.street) - 1]
             }
     {
         return Err(TrainError::Invalid("invalid key length or bucket"));
@@ -99,7 +122,16 @@ pub fn validate_key_and_actions(
     actions: &[Action],
     rules: &ValidatedRules,
 ) -> Result<(), TrainError> {
-    validate_key(key, 244)?;
+    validate_key_and_actions_with_buckets(key, actions, rules, [4; 3])
+}
+
+pub(crate) fn validate_key_and_actions_with_buckets(
+    key: &DecisionKey,
+    actions: &[Action],
+    rules: &ValidatedRules,
+    buckets: [u16; 3],
+) -> Result<(), TrainError> {
+    validate_key_with_buckets(key, 244, buckets)?;
     let context = HandContext::new("reference-key-replay", deal(17, 0))?;
     let mut state = PublicState::with_context(rules, &context)?;
     for edge in &key.path {

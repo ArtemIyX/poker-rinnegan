@@ -21,7 +21,10 @@ use thiserror::Error;
 
 use crate::{
     DecisionKey, PathEdge, RunIdentity, RunLimits, SerialRun, TrainError, adapter,
-    digest::{read_actions, read_identity, read_key, write_actions, write_identity, write_key},
+    digest::{
+        read_actions, read_identity, read_key_with_buckets, write_actions, write_identity,
+        write_key,
+    },
     micro_io::CodecError,
     resident::ResidentRun,
 };
@@ -89,6 +92,7 @@ pub struct PolicyRow {
 pub struct Policy {
     identity: RunIdentity,
     limits: RunLimits,
+    buckets: [u16; 3],
     source_boundary: u64,
     rows: Vec<PolicyRow>,
     rows_by_street: [u64; 4],
@@ -238,6 +242,7 @@ pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, Poli
         run.next_pass,
         rows,
         counts,
+        [4; 3],
         |writer| {
             for (key, row) in &run.rows {
                 write_policy_row(writer, key, &row.actions, &row.regrets)?;
@@ -265,6 +270,7 @@ pub fn export_resident_policy(
         run.next_pass(),
         rows,
         counts,
+        run.buckets(),
         |writer| {
             run.visit_rows(|key, actions, regrets| write_policy_row(writer, key, actions, regrets))
         },
@@ -285,6 +291,7 @@ fn write_policy_row(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Explicit verified export contract.
 fn export_ordered(
     path: &Path,
     identity: &RunIdentity,
@@ -292,6 +299,7 @@ fn export_ordered(
     next_pass: u64,
     rows: u64,
     counts: [u64; 4],
+    buckets: [u16; 3],
     write_rows: impl FnOnce(&mut dyn Write) -> Result<(), PolicyError>,
 ) -> Result<PolicyReceipt, PolicyError> {
     check_identity(identity)?;
@@ -323,7 +331,7 @@ fn export_ordered(
     };
     file.as_file().sync_all()?;
     // Verify staged bytes and immutable row invariants before publication.
-    let verified = decode_policy(file.path(), identity, limits, false)?;
+    let verified = decode_policy(file.path(), identity, limits, false, buckets)?;
     if verified.source_boundary != next_pass || verified.policy_digest != digest.to_hex().as_str() {
         return Err(PolicyError::Invalid("staged export identity"));
     }
@@ -361,7 +369,16 @@ pub fn load_policy(
     expected: &RunIdentity,
     limits: &RunLimits,
 ) -> Result<Policy, PolicyError> {
-    decode_policy(path, expected, limits, true)
+    load_policy_with_profile(path, expected, limits, [4; 3])
+}
+
+pub fn load_policy_with_profile(
+    path: &Path,
+    expected: &RunIdentity,
+    limits: &RunLimits,
+    buckets: [u16; 3],
+) -> Result<Policy, PolicyError> {
+    decode_policy(path, expected, limits, true, buckets)
 }
 
 fn decode_policy(
@@ -369,7 +386,9 @@ fn decode_policy(
     expected: &RunIdentity,
     limits: &RunLimits,
     retain: bool,
+    buckets: [u16; 3],
 ) -> Result<Policy, PolicyError> {
+    adapter::supported_buckets(buckets)?;
     check_identity(expected)?;
     limits.validate()?;
     let rules = adapter::reference_rules()?;
@@ -380,11 +399,24 @@ fn decode_policy(
     if !metadata.file_type().is_file() {
         return Err(PolicyError::Invalid("policy must be a regular file"));
     }
-    // Serialized rows are bounded by map reservations plus the small header.
-    let max_file = limits
-        .map_bytes
-        .checked_add(4096)
+    // The local12 streaming verification path retains at most two rows.
+    // Its serialized file ceiling follows admitted row and slot geometry.
+    let streaming = !retain && buckets == [12; 3];
+    let row_bytes = limits
+        .max_path
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(7))
         .ok_or(PolicyError::Capacity)?;
+    let max_file = if streaming {
+        limits
+            .max_rows
+            .checked_mul(row_bytes)
+            .and_then(|n| n.checked_add(limits.max_slots.checked_mul(13)?))
+    } else {
+        Some(limits.map_bytes)
+    }
+    .and_then(|n| n.checked_add(4096))
+    .ok_or(PolicyError::Capacity)?;
     if metadata.len() > u64::try_from(max_file).map_err(|_| PolicyError::Capacity)? {
         return Err(PolicyError::Capacity);
     }
@@ -422,9 +454,13 @@ fn decode_policy(
     for n in &mut counts {
         *n = read_u64(&mut reader)?;
     }
-    let mut committed_bytes = count
-        .checked_mul(size_of::<PolicyRow>())
-        .ok_or(PolicyError::Capacity)?;
+    let mut committed_bytes = if streaming {
+        2 * size_of::<PolicyRow>()
+    } else {
+        count
+            .checked_mul(size_of::<PolicyRow>())
+            .ok_or(PolicyError::Capacity)?
+    };
     if count > limits.max_rows
         || committed_bytes > limits.map_bytes
         || checked_sum(counts)? != u64::try_from(count).map_err(|_| PolicyError::Capacity)?
@@ -444,8 +480,7 @@ fn decode_policy(
     let mut actual_counts = [0_u64; 4];
     let mut slots = 0_usize;
     for _ in 0..count {
-        let key = read_key(&mut reader, limits)?;
-        adapter::validate_key(&key, limits.max_path)?;
+        let key = read_key_with_buckets(&mut reader, limits, buckets)?;
         if previous
             .as_ref()
             .is_some_and(|previous| previous.key >= key)
@@ -464,7 +499,7 @@ fn decode_policy(
                 ));
             }
         } else {
-            adapter::validate_key_and_actions(&key, &actions, &rules)?;
+            adapter::validate_key_and_actions_with_buckets(&key, &actions, &rules, buckets)?;
         }
         slots = slots
             .checked_add(actions.len())
@@ -493,13 +528,32 @@ fn decode_policy(
             .capacity()
             .checked_mul(size_of::<f32>())
             .ok_or(PolicyError::Capacity)?;
-        committed_bytes = committed_bytes
-            .checked_add(key_bytes)
-            .and_then(|n| n.checked_add(action_bytes))
+        let row_charge = key_bytes
+            .checked_add(action_bytes)
             .and_then(|n| n.checked_add(probability_bytes))
             .ok_or(PolicyError::Capacity)?;
-        if committed_bytes > limits.map_bytes {
-            return Err(PolicyError::Capacity);
+        if streaming {
+            // Previous and current row buffers may coexist.
+            let previous_charge = previous.as_ref().map_or(0, |row| {
+                row.key.path.capacity() * size_of::<PathEdge>()
+                    + row.actions.capacity() * size_of::<Action>()
+                    + row.probabilities.capacity() * size_of::<f32>()
+            });
+            let simultaneous = committed_bytes
+                .checked_add(row_charge)
+                .and_then(|n| n.checked_add(previous_charge))
+                .and_then(|n| n.checked_add(8192))
+                .ok_or(PolicyError::Capacity)?;
+            if simultaneous > limits.scratch_bytes {
+                return Err(PolicyError::Capacity);
+            }
+        } else {
+            committed_bytes = committed_bytes
+                .checked_add(row_charge)
+                .ok_or(PolicyError::Capacity)?;
+            if committed_bytes > limits.map_bytes {
+                return Err(PolicyError::Capacity);
+            }
         }
         let street_count = &mut actual_counts[street_index(key.street)];
         *street_count = street_count.checked_add(1).ok_or(PolicyError::Capacity)?;
@@ -530,6 +584,7 @@ fn decode_policy(
     Ok(Policy {
         identity,
         limits: *limits,
+        buckets,
         source_boundary,
         rows,
         rows_by_street: counts,
@@ -611,6 +666,7 @@ impl Policy {
     ) -> Result<(), PolicyError> {
         if self.identity.rules != *rules.fingerprint().as_bytes()
             || self.identity.artifact != model.identity()
+            || self.buckets != adapter::model_buckets(model)?
         {
             return Err(PolicyError::Incompatible("rules or card artifact identity"));
         }

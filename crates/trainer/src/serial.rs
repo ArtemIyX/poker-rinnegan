@@ -258,13 +258,28 @@ impl SerialRun {
         model: &VerifiedArtifact,
         cache: &mut AssignmentCache,
     ) -> Result<Vec<String>, TrainError> {
-        use crate::epoch::EPOCH_PASSES;
+        self.run_frozen_epoch_reference_with_schedule(
+            rules,
+            model,
+            cache,
+            crate::epoch::EPOCH_PASSES,
+        )
+    }
+
+    pub fn run_frozen_epoch_reference_with_schedule(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        cache: &mut AssignmentCache,
+        epoch_passes: u64,
+    ) -> Result<Vec<String>, TrainError> {
+        crate::epoch::contract(epoch_passes)?;
         self.validate_run()?;
         let next = self
             .next_pass
-            .checked_add(EPOCH_PASSES)
+            .checked_add(epoch_passes)
             .ok_or(TrainError::Numeric("oracle pass boundary"))?;
-        if !self.next_pass.is_multiple_of(EPOCH_PASSES) || next > self.identity.stop_after_passes {
+        if !self.next_pass.is_multiple_of(epoch_passes) || next > self.identity.stop_after_passes {
             return Err(TrainError::Invalid("oracle epoch boundary"));
         }
         let mut pending = BTreeMap::<DecisionKey, (Vec<Action>, Vec<Vec<f64>>)>::new();
@@ -281,6 +296,7 @@ impl SerialRun {
                 model,
                 cache,
                 false,
+                [4; 3],
             )?;
             counters = counters.checked_add(draft.counters)?;
             trace_digests.push(draft.trace_digest);
@@ -347,7 +363,7 @@ impl SerialRun {
         }
         let mut seat_passes = self.seat_passes;
         for count in &mut seat_passes {
-            add(count, EPOCH_PASSES / 6)?;
+            add(count, epoch_passes / 6)?;
         }
         let candidate = Self {
             identity: self.identity,
@@ -383,6 +399,7 @@ impl SerialRun {
             model,
             cache,
             trace,
+            [4; 3],
         )?;
         let pass = self.next_pass;
         let target = Seat::ORDER[(pass % 6) as usize];
@@ -447,6 +464,8 @@ pub(crate) struct PassDraft {
     pub scratch_used: usize,
     pub trace_digest: String,
     pub trace: Vec<TraceEvent>,
+    pub assignment_micros: u64,
+    pub lookup_micros: u64,
 }
 
 #[allow(clippy::too_many_arguments)] // Shared logical inputs are independent of storage.
@@ -459,17 +478,14 @@ pub(crate) fn walk_pass(
     model: &VerifiedArtifact,
     cache: &mut AssignmentCache,
     trace: bool,
+    buckets: [u16; 3],
 ) -> Result<PassDraft, TrainError> {
     if pass >= identity.stop_after_passes {
         return Err(TrainError::Invalid("pass exceeds stop boundary"));
     }
     if identity.rules != *rules.fingerprint().as_bytes()
         || identity.artifact != model.identity()
-        || model
-            .manifest()
-            .streets
-            .iter()
-            .any(|street| street.buckets != 4)
+        || adapter::model_buckets(model)? != buckets
         || cache.stats().bytes > limits.cache_bytes
     {
         return Err(TrainError::Invalid("incompatible trainer input"));
@@ -493,6 +509,8 @@ pub(crate) fn walk_pass(
         trace: Vec::new(),
         retain_trace: trace,
         trace_hash: blake3::Hasher::new(),
+        assignment_nanos: 0,
+        lookup_nanos: 0,
     };
     // Same bounded recursion and state/path accounting for both backends.
     walk.charge(
@@ -512,6 +530,8 @@ pub(crate) fn walk_pass(
         scratch_used: walk.scratch_used,
         trace_digest: walk.trace_hash.finalize().to_hex().to_string(),
         trace: walk.trace,
+        assignment_micros: walk.assignment_nanos / 1_000,
+        lookup_micros: walk.lookup_nanos / 1_000,
     })
 }
 
@@ -530,6 +550,8 @@ struct Walk<'a> {
     trace: Vec<TraceEvent>,
     retain_trace: bool,
     trace_hash: blake3::Hasher,
+    assignment_nanos: u64,
+    lookup_nanos: u64,
 }
 
 impl Walk<'_> {
@@ -649,17 +671,26 @@ impl Walk<'_> {
                     );
                 }
                 let input = adapter::observation(&state, self.context, actor)?;
+                let assignment_started = std::time::Instant::now();
+                let bucket = adapter::bucket(self.model, self.cache, &input)?;
+                self.assignment_nanos = self.assignment_nanos.saturating_add(
+                    u64::try_from(assignment_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
                 let key = DecisionKey {
                     path: path.clone(),
                     street: input.street(),
                     actor,
-                    bucket: adapter::bucket(self.model, self.cache, &input)?,
+                    bucket,
                 };
                 let mut visible = blake3::Hasher::new();
                 visible.update(input.canonical().as_bytes());
                 visible.update(&serde_json::to_vec(&key)?);
                 let visible_digest = visible.finalize().to_hex().to_string();
+                let lookup_started = std::time::Instant::now();
                 let frozen = self.rows.regrets(&key, actions)?;
+                self.lookup_nanos = self.lookup_nanos.saturating_add(
+                    u64::try_from(lookup_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
                 let miss = frozen.is_none();
                 let policy = if let Some(regrets) = frozen {
                     rinnegan_cfr::full::regret_matching(regrets)?

@@ -3,7 +3,7 @@ use std::mem::size_of;
 
 use crate::{
     TrainError,
-    epoch::{CHUNK_BYTES, CHUNK_PASSES, LOGICAL_CHUNKS},
+    epoch::{CHUNK_BYTES, CHUNK_PASSES, logical_chunks},
     resident::capacity,
     serial::RunCounters,
     worker::Chunk,
@@ -17,6 +17,13 @@ pub(crate) struct ReducedInputs {
     pub scratch: usize,
     pub input_bytes: usize,
     pub trace_digests: Vec<String>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub deal_cache_hits: u64,
+    pub assignment_micros: u64,
+    pub lookup_micros: u64,
+    pub slowest_chunk_micros: u64,
 }
 
 pub(crate) fn remap(
@@ -25,17 +32,29 @@ pub(crate) fn remap(
     first_pass: u64,
     merge: usize,
     max_path: usize,
+    epoch_passes: u64,
 ) -> Result<ReducedInputs, TrainError> {
-    if chunks.len() != LOGICAL_CHUNKS {
+    let count_chunks = logical_chunks(epoch_passes)?;
+    first_pass
+        .checked_add(epoch_passes)
+        .ok_or(TrainError::Numeric("epoch boundary"))?;
+    if chunks.len() != count_chunks {
         return Err(TrainError::Invalid("missing epoch chunks"));
     }
     chunks.sort_unstable_by_key(|chunk| chunk.id);
     let mut counters = RunCounters::default();
     let mut probes = ProbeStats::default();
     let mut scratch = 0;
+    let mut cache_hits = 0u64;
+    let mut cache_misses = 0u64;
+    let mut cache_evictions = 0u64;
+    let mut deal_cache_hits = 0u64;
+    let mut assignment_micros = 0u64;
+    let mut lookup_micros = 0u64;
+    let mut slowest_chunk_micros = 0;
     let mut bytes = chunks.capacity() * size_of::<Chunk>();
     let mut count = 0usize;
-    let mut trace_digests = Vec::with_capacity(LOGICAL_CHUNKS * CHUNK_PASSES);
+    let mut trace_digests = Vec::with_capacity(count_chunks * CHUNK_PASSES);
     bytes += trace_digests.capacity() * (size_of::<String>() + 64);
     for (id, chunk) in chunks.iter().enumerate() {
         if id != chunk.id || generation != chunk.generation {
@@ -113,6 +132,19 @@ pub(crate) fn remap(
         counters = counters.checked_add(chunk.counters)?;
         probes = probes.checked_add(chunk.probes)?;
         scratch = scratch.max(chunk.scratch);
+        for (total, increment) in [
+            (&mut cache_hits, chunk.cache.hits),
+            (&mut cache_misses, chunk.cache.misses),
+            (&mut cache_evictions, chunk.cache.evictions),
+            (&mut deal_cache_hits, chunk.cache.deal_hits),
+        ] {
+            *total = total
+                .checked_add(increment)
+                .ok_or(TrainError::Numeric("cache counter"))?;
+        }
+        assignment_micros = assignment_micros.saturating_add(chunk.assignment_micros);
+        lookup_micros = lookup_micros.saturating_add(chunk.lookup_micros);
+        slowest_chunk_micros = slowest_chunk_micros.max(chunk.elapsed_micros);
     }
     // Reserve all update headers once; path/action/delta vectors are charged per
     // visit with the simultaneously retained compact chunks still in scope.
@@ -175,13 +207,20 @@ pub(crate) fn remap(
         scratch,
         input_bytes: bytes,
         trace_digests,
+        cache_hits,
+        cache_misses,
+        cache_evictions,
+        deal_cache_hits,
+        assignment_micros,
+        lookup_micros,
+        slowest_chunk_micros,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epoch::TRAVERSAL_BYTES;
+    use crate::epoch::{LOGICAL_CHUNKS, TRAVERSAL_BYTES};
 
     fn chunks() -> Vec<Chunk> {
         (0..LOGICAL_CHUNKS)
@@ -198,12 +237,16 @@ mod tests {
                 },
                 probes: ProbeStats::default(),
                 scratch: TRAVERSAL_BYTES,
+                cache: Default::default(),
+                assignment_micros: 0,
+                lookup_micros: 0,
+                elapsed_micros: 0,
             })
             .collect()
     }
 
     fn accepts(chunks: Vec<Chunk>) -> bool {
-        remap(chunks, 1, 96, 48 << 20, 244).is_ok()
+        remap(chunks, 1, 96, 48 << 20, 244, 96).is_ok()
     }
 
     #[test]

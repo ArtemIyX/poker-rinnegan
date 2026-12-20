@@ -20,6 +20,21 @@ use crate::{
 
 pub const R1_CONTRACT: &str = "resident-r1-v1/external-sampling/current-v1/f64-le/no-pruning/6-pass-chunk/96-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
 pub const EPOCH_PASSES: u64 = 96;
+pub const BENCHMARK_EPOCH_PASSES: u64 = 384;
+pub const R1_BENCHMARK_CONTRACT: &str = "resident-r1-v1/external-sampling/current-v1/f64-le/no-pruning/6-pass-chunk/384-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
+
+pub fn contract(epoch_passes: u64) -> Result<&'static str, TrainError> {
+    match epoch_passes {
+        EPOCH_PASSES => Ok(R1_CONTRACT),
+        BENCHMARK_EPOCH_PASSES => Ok(R1_BENCHMARK_CONTRACT),
+        _ => Err(TrainError::Invalid("unsupported R1 epoch width")),
+    }
+}
+
+pub fn logical_chunks(epoch_passes: u64) -> Result<usize, TrainError> {
+    contract(epoch_passes)?;
+    Ok(epoch_passes as usize / CHUNK_PASSES)
+}
 pub const CHUNK_PASSES: usize = 6;
 pub const LOGICAL_CHUNKS: usize = EPOCH_PASSES as usize / CHUNK_PASSES;
 pub const STACK_BYTES: usize = 2 << 20;
@@ -54,6 +69,15 @@ pub struct EpochReport {
     pub card_bytes: usize,
     pub max_queue_depth: usize,
     pub reduction_micros: u64,
+    pub traversal_micros: u64,
+    pub commit_micros: u64,
+    pub slowest_chunk_micros: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub deal_cache_hits: u64,
+    pub assignment_micros: u64,
+    pub lookup_micros: u64,
     pub trace_digests: Vec<String>,
     pub merge_bytes: usize,
     pub peak_active_workers: usize,
@@ -135,6 +159,10 @@ pub(crate) fn dispatch(
     active: usize,
     options: EpochOptions,
 ) -> Result<DispatchResult, TrainError> {
+    let logical_chunks = logical_chunks(inputs.epoch_passes)?;
+    if active == 0 || active > logical_chunks {
+        return Err(TrainError::Invalid("invalid R1 worker count"));
+    }
     let cursor = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
     let live_workers = AtomicUsize::new(0);
@@ -143,7 +171,7 @@ pub(crate) fn dispatch(
     let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
     let mut results = Vec::new();
     results
-        .try_reserve_exact(LOGICAL_CHUNKS)
+        .try_reserve_exact(logical_chunks)
         .map_err(|_| TrainError::Limit("epoch chunk results"))?;
     thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -163,11 +191,11 @@ pub(crate) fn dispatch(
                             let mut cache = AssignmentCache::new(inputs.limits.cache_bytes)?;
                             while !cancel.load(Ordering::Acquire) {
                                 let claimed = cursor.fetch_add(1, Ordering::Relaxed);
-                                if claimed >= LOGICAL_CHUNKS {
+                                if claimed >= logical_chunks {
                                     break;
                                 }
                                 let id = match options.delivery {
-                                    Delivery::Reversed => LOGICAL_CHUNKS - 1 - claimed,
+                                    Delivery::Reversed => logical_chunks - 1 - claimed,
                                     _ => claimed,
                                 };
                                 if options.panic_chunk == Some(id) {
@@ -214,7 +242,7 @@ pub(crate) fn dispatch(
         }
         drop(sender);
         let mut received = 0;
-        let mut completion_order = Vec::with_capacity(LOGICAL_CHUNKS);
+        let mut completion_order = Vec::with_capacity(logical_chunks);
         while let Some(message) = queue.recv(&receiver) {
             match message {
                 Ok(chunk) => {
