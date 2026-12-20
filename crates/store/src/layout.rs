@@ -179,6 +179,16 @@ impl LayoutStorage {
         }
     }
 
+    /// Check all expanded fields, including wide/compact vacant metadata.
+    /// Occupied-only layouts have no attached storage for a vacant cell.
+    pub(crate) fn vacant_is_zero(&self, flat: usize) -> bool {
+        match self {
+            Self::Wide(v) => v[flat].iter().all(|token| *token == ActionToken::default()),
+            Self::Compact(v) => v[flat] == [0; MAX_WIDTH],
+            Self::Occupied(_) => true,
+        }
+    }
+
     /// Existing vacant physical cells had five default tokens in v1.
     pub(crate) fn digest_layout(&self, flat: usize, key: u64, raw: u64) -> ActionLayout {
         match self {

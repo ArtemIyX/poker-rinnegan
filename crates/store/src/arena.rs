@@ -837,20 +837,34 @@ impl ResidentStore {
         for occupancy in self.index.occupancy() {
             hash.update(&(*occupancy as u64).to_le_bytes());
         }
+        const RECORD_BYTES: usize = 16 + MAX_WIDTH * 9;
+        let mut zero_slots = 0;
         for (flat, entry) in self.index.slots().iter().enumerate() {
+            if entry.key == 0 && entry.descriptor == 0 && self.layouts.vacant_is_zero(flat) {
+                zero_slots += 1;
+                continue;
+            }
+            crate::digest_bytes::zeros(&mut hash, zero_slots, RECORD_BYTES);
+            zero_slots = 0;
             let layout = self
                 .layouts
                 .digest_layout(flat, entry.key, entry.descriptor);
-            hash.update(&entry.key.to_le_bytes());
-            hash.update(&entry.descriptor.to_le_bytes());
-            for token in layout {
-                hash.update(&[token.tag]);
-                hash.update(&token.total.to_le_bytes());
+            let mut record = [0; RECORD_BYTES];
+            record[..8].copy_from_slice(&entry.key.to_le_bytes());
+            record[8..16].copy_from_slice(&entry.descriptor.to_le_bytes());
+            for (record, token) in record[16..].as_chunks_mut::<9>().0.iter_mut().zip(layout) {
+                record[0] = token.tag;
+                record[1..].copy_from_slice(&token.total.to_le_bytes());
             }
+            hash.update(&record);
         }
-        for regret in &self.payload[..self.used] {
-            hash.update(&regret.to_bits().to_le_bytes());
-        }
+        crate::digest_bytes::zeros(&mut hash, zero_slots, RECORD_BYTES);
+        crate::digest_bytes::words(
+            &mut hash,
+            self.payload[..self.used]
+                .iter()
+                .map(|regret| regret.to_bits()),
+        );
         hash.finalize().to_hex().to_string()
     }
 
@@ -948,6 +962,124 @@ mod tests {
     }
     fn new() -> ResidentStore {
         ResidentStore::new(namespace(), ResidentLimits::default()).unwrap()
+    }
+
+    fn scalar_physical_digest(store: &ResidentStore) -> String {
+        let prefix = &store.prefixes;
+        let mut prefix_hash = blake3::Hasher::new();
+        prefix_hash.update(b"rinnegan-prefix-v1");
+        for value in [
+            prefix.max_nodes(),
+            prefix.max_depth(),
+            prefix.slot_count(),
+            prefix.count(),
+        ] {
+            prefix_hash.update(&(value as u64).to_le_bytes());
+        }
+        prefix_hash.update(&[store.limits.mixer.tag()]);
+        for node in prefix.nodes() {
+            prefix_hash.update(&node.parent.to_le_bytes());
+            prefix_hash.update(&node.edge.to_bytes());
+        }
+        for slot in prefix.slots() {
+            prefix_hash.update(&slot.to_le_bytes());
+        }
+        let expected_prefix = *prefix_hash.finalize().as_bytes();
+        assert_eq!(prefix.digest(), expected_prefix);
+
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"resident-store-physical-v1\0");
+        for value in [
+            store.generation,
+            store.next_pass,
+            store.rows as u64,
+            store.used as u64,
+        ] {
+            hash.update(&value.to_le_bytes());
+        }
+        hash.update(&store.namespace.digest());
+        hash.update(&expected_prefix);
+        for capacity in [
+            store.payload.len(),
+            store.limits.shard_count,
+            store.limits.slots_per_shard,
+        ] {
+            hash.update(&(capacity as u64).to_le_bytes());
+        }
+        for occupancy in store.index.occupancy() {
+            hash.update(&(*occupancy as u64).to_le_bytes());
+        }
+        for (flat, entry) in store.index.slots().iter().enumerate() {
+            let layout = store
+                .layouts
+                .digest_layout(flat, entry.key, entry.descriptor);
+            hash.update(&entry.key.to_le_bytes());
+            hash.update(&entry.descriptor.to_le_bytes());
+            for token in layout {
+                hash.update(&[token.tag]);
+                hash.update(&token.total.to_le_bytes());
+            }
+        }
+        for regret in &store.payload[..store.used] {
+            hash.update(&regret.to_bits().to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    #[test]
+    fn buffered_physical_digest_matches_original_fields() {
+        use crate::ActionLayoutKind;
+        for kind in [
+            ActionLayoutKind::Wide,
+            ActionLayoutKind::Compact,
+            ActionLayoutKind::Occupied,
+        ] {
+            let limits = ResidentLimits {
+                slots_per_shard: 4096,
+                prefix_slots: 16_384,
+                action_layout: kind,
+                ..ResidentLimits::default()
+            };
+            let mut store = ResidentStore::new(namespace(), limits).unwrap();
+            assert_eq!(store.physical_digest(), scalar_physical_digest(&store));
+            let changes: Vec<_> = (0..600)
+                .map(|id| {
+                    let mut change = update(id % 169, f64::from(id) * 0.125);
+                    change.key.actor = (id / 169) as u8;
+                    change.key.path.push(Edge::Action((id % 5) as u8));
+                    change
+                })
+                .collect();
+            for batch in changes.chunks(64) {
+                apply(&mut store, batch);
+            }
+            // Exercise exact f64 bits including a nonfinite corrupted value.
+            store.payload[0] = -0.0;
+            store.payload[1] = f64::from_bits(0x7ff8_0000_0000_0001);
+            assert_eq!(store.physical_digest(), scalar_physical_digest(&store));
+            let flat = store
+                .index
+                .slots()
+                .iter()
+                .position(|entry| entry.key == 0)
+                .unwrap();
+            // The vacant fast path must not silently erase corrupted fields.
+            match &mut store.layouts {
+                LayoutStorage::Wide(v) => v[flat][0] = ActionToken { tag: 3, total: 999 },
+                LayoutStorage::Compact(v) => v[flat][0] = 1001,
+                LayoutStorage::Occupied(_) => {}
+            }
+            assert_eq!(store.physical_digest(), scalar_physical_digest(&store));
+            store.index.publish(crate::shard::Placement {
+                shard: flat / limits.slots_per_shard,
+                slot: flat % limits.slots_per_shard,
+                entry: IndexSlot {
+                    key: 0,
+                    descriptor: 7,
+                },
+            });
+            assert_eq!(store.physical_digest(), scalar_physical_digest(&store));
+        }
     }
 
     #[test]

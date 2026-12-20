@@ -184,9 +184,17 @@ impl PrefixDictionary {
             h.update(&node.parent.to_le_bytes());
             h.update(&node.edge.to_bytes());
         }
-        for slot in &self.slots {
-            h.update(&slot.to_le_bytes());
+        let mut zero_slots = 0;
+        for &slot in &self.slots {
+            if slot == 0 {
+                zero_slots += 1;
+            } else {
+                crate::digest_bytes::zeros(&mut h, zero_slots, 8);
+                zero_slots = 0;
+                h.update(&slot.to_le_bytes());
+            }
         }
+        crate::digest_bytes::zeros(&mut h, zero_slots, 8);
         *h.finalize().as_bytes()
     }
 

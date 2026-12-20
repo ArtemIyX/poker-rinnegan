@@ -5,6 +5,7 @@ pub mod arena;
 pub mod capacity;
 mod checkpoint_path;
 pub mod codec;
+mod digest_bytes;
 pub mod key;
 mod layout;
 pub mod prefix;
