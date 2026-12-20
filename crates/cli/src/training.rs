@@ -343,11 +343,25 @@ fn read_checkpoint(directory: &Path, config: &TrainingConfig) -> Result<SerialRu
 }
 
 pub fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, LifecycleError> {
+    resume_with_workers(directory, additional_epochs, None)
+}
+
+pub fn resume_with_workers(
+    directory: &Path,
+    additional_epochs: u64,
+    workers: Option<u32>,
+) -> Result<Value, LifecycleError> {
     if crate::resident::native::is_native(directory)? {
         return Ok(crate::resident::native::resume(
             directory,
             additional_epochs,
+            workers,
         )?);
+    }
+    if workers.is_some() {
+        return Err(
+            ConfigError::invalid("worker override requires mutable R1 continuation").into(),
+        );
     }
     let started = Instant::now();
     let config = training_config(&directory.join(SNAPSHOT))?;
@@ -408,7 +422,7 @@ pub fn play(
     seed: u64,
     deal_index: u64,
 ) -> Result<Value, LifecycleError> {
-    let config = training_config(config_path)?;
+    let config = crate::config::resident_training_config(config_path)?;
     let reader = load_policy(policy_path, &config.identity, &config.limits).map_err(policy)?;
     let report =
         simulate_play(&reader, &config.rules, &config.model, seed, deal_index).map_err(policy)?;

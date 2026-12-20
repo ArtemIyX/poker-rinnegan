@@ -2,7 +2,7 @@
 //! to the store; model, trainer identity and operator receipts belong here.
 use super::*;
 use crate::{
-    config::{TrainingConfig, read_bounded},
+    config::{TrainingConfig, read_bounded, resident_training_config},
     training::{self, CHECKPOINTS, LifecycleError, SNAPSHOT},
 };
 use rinnegan_store::{
@@ -112,7 +112,7 @@ fn other_allowance(limits: ResidentLimits, boundary: Boundary) -> Result<usize, 
 fn state_report(run: &ResidentRun, logical: &str) -> Value {
     let counters = run.counters();
     let slots = run.store().payload_slots();
-    json!({
+    let mut report = json!({
         "next_pass": run.next_pass(),
         "seat_passes": run.seat_passes(),
         "logical_digest": logical,
@@ -120,7 +120,17 @@ fn state_report(run: &ResidentRun, logical: &str) -> Value {
         "rows": run.store().row_count(),
         "slots": slots,
         "next_deal": run.next_deal().canonical_bytes(),
-    })
+    });
+    if run.is_r1() {
+        report["committed_epoch"] = json!(run.next_pass() / 96);
+        report["trainer_generation"] = json!(run.generation());
+        report["learning_fingerprint"] = json!(
+            blake3::Hash::from(run.identity().experiment)
+                .to_hex()
+                .to_string()
+        );
+    }
+    report
 }
 
 fn build_provenance() -> Value {
@@ -142,7 +152,7 @@ fn metadata(
     let state = run
         .checkpoint_metadata()
         .map_err(|error| ResidentFailure::trainer(error, boundary))?;
-    Ok(json!({
+    let mut metadata = json!({
         "state": state,
         "build": build_provenance(),
         "run_id": config.spec.run_id,
@@ -155,7 +165,12 @@ fn metadata(
             "component": street.component,
             "digest": street.component_hash,
         })).collect::<Vec<_>>(),
-    }))
+    });
+    if config.is_r1() {
+        metadata["experiment_fingerprint"] = json!(config.spec.experiment_fingerprint);
+        metadata["learning_fingerprint"] = json!(config.spec.learning_fingerprint);
+    }
+    Ok(metadata)
 }
 
 fn state_metadata<'a>(
@@ -181,6 +196,16 @@ fn state_metadata<'a>(
     {
         return Err(NativeError::Incompatible(
             "resident run or storage configuration",
+        ));
+    }
+    if config.is_r1()
+        && (metadata["experiment_fingerprint"].as_str()
+            != Some(config.spec.experiment_fingerprint.as_str())
+            || metadata["learning_fingerprint"].as_str()
+                != config.spec.learning_fingerprint.as_deref())
+    {
+        return Err(NativeError::Incompatible(
+            "resident R1 experiment or learning identity",
         ));
     }
     let components = metadata
@@ -250,7 +275,7 @@ fn recover_run(
             .map_err(checkpoint_state_error)
         },
         |store, manifest| {
-            ResidentRun::from_checkpoint(
+            let run = ResidentRun::from_checkpoint(
                 store,
                 state_metadata(manifest, config)?,
                 config.identity,
@@ -259,7 +284,13 @@ fn recover_run(
                 &config.rules,
                 &manifest.logical_digest,
             )
-            .map_err(checkpoint_state_error)
+            .map_err(checkpoint_state_error)?;
+            if run.is_r1() != config.is_r1() {
+                return Err(NativeError::Incompatible(
+                    "resident checkpoint training variant",
+                ));
+            }
+            Ok(run)
         },
     )
     .map_err(|error| native_failure(error, Boundary::default()))
@@ -310,19 +341,29 @@ pub(super) fn start(
             boundary,
         ));
     }
-    let config =
-        training_config(config_path).map_err(|error| ResidentFailure::config(error, boundary))?;
+    let config = resident_training_config(config_path)
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
     let target = options
         .until_pass
         .unwrap_or(config.identity.stop_after_passes);
-    if target == 0 || target > config.identity.stop_after_passes {
+    if target == 0
+        || target > config.identity.stop_after_passes
+        || !target.is_multiple_of(config.spec.training.epoch_passes)
+    {
         return Err(invalid(
-            "until-pass must be within the validated schedule",
+            if config.is_r1() {
+                "until-pass must be aligned with the validated schedule"
+            } else {
+                "until-pass must be within the validated schedule"
+            },
             boundary,
         ));
     }
     let limits = make_limits(&config, options, boundary)?;
     other_allowance(limits, boundary)?;
+    let workers = config.spec.training.workers;
+    let mut peak = Peak::default();
+    admit_workers(&config, limits, workers, boundary, &mut peak)?;
     // Snapshot input components are bounded and copied before the resident
     // store is allocated. Drop the original model before reopening the copy.
     let snapshot_cards = checked_sum(&[config.model.model_bytes(), 2 << 20], boundary)?;
@@ -359,14 +400,22 @@ pub(super) fn start(
     .map_err(|error| lifecycle_failure(error, boundary))?;
     let identity = config.identity;
     let reference_limits = config.limits;
+    let experiment = config.spec.experiment_fingerprint.clone();
     drop(config);
-    let config = training_config(&directory.join(SNAPSHOT))
+    let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
-    if config.identity != identity || config.limits != reference_limits {
+    if config.identity != identity
+        || config.limits != reference_limits
+        || config.spec.experiment_fingerprint != experiment
+    {
         return Err(invalid("snapshotted experiment identity differs", boundary));
     }
-    let run = ResidentRun::new(config.identity, config.limits, limits)
-        .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    let run = if config.is_r1() {
+        ResidentRun::new_r1(config.identity, config.limits, limits)
+    } else {
+        ResidentRun::new(config.identity, config.limits, limits)
+    }
+    .map_err(|error| ResidentFailure::trainer(error, boundary))?;
     event(
         &directory,
         &json!({"event": "start", "run_id": config.spec.run_id, "next_pass": 0}),
@@ -382,14 +431,19 @@ pub(super) fn start(
         None,
         None,
         limits,
+        workers,
         Peak {
-            cards: snapshot_cards,
-            ..Peak::default()
+            cards: snapshot_cards.max(peak.cards),
+            ..peak
         },
     )
 }
 
-pub(crate) fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, ResidentFailure> {
+pub(crate) fn resume(
+    directory: &Path,
+    additional_epochs: u64,
+    override_workers: Option<u32>,
+) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let lock = if additional_epochs == 0 {
         WriterLock::acquire_reader(directory)
@@ -398,10 +452,24 @@ pub(crate) fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, 
     }
     .map_err(lock_error)?;
     let boundary = Boundary::default();
-    let config = training_config(&directory.join(SNAPSHOT))
+    let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
     other_allowance(limits, boundary)?;
+    if override_workers.is_some() && (!config.is_r1() || additional_epochs == 0) {
+        return Err(invalid(
+            "worker override requires mutable R1 continuation",
+            boundary,
+        ));
+    }
+    let workers = override_workers.unwrap_or(config.spec.training.workers);
+    let mut peak = Peak {
+        configured_workers: workers,
+        ..Peak::default()
+    };
+    if additional_epochs != 0 {
+        admit_workers(&config, limits, workers, boundary, &mut peak)?;
+    }
     let recovered = recover_run(directory, &config, limits)?;
     let run = recovered.value;
     let parent = recovered.receipt.identity.clone();
@@ -426,12 +494,12 @@ pub(crate) fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, 
             None,
             Some(receipt),
             Some(restore_nanos),
-            Peak::default(),
+            peak,
         );
     }
-    let target = run
-        .next_pass()
-        .checked_add(additional_epochs)
+    let target = additional_epochs
+        .checked_mul(config.spec.training.epoch_passes)
+        .and_then(|passes| run.next_pass().checked_add(passes))
         .filter(|&pass| pass <= config.identity.stop_after_passes)
         .ok_or_else(|| invalid("resume would exceed the validated schedule", boundary))?;
     event(
@@ -449,7 +517,8 @@ pub(crate) fn resume(directory: &Path, additional_epochs: u64) -> Result<Value, 
         Some(parent),
         Some((receipt, restore_nanos)),
         limits,
-        Peak::default(),
+        workers,
+        peak,
     )
 }
 
@@ -458,6 +527,52 @@ struct Peak {
     cards: usize,
     workers: usize,
     merge: usize,
+    configured_workers: u32,
+    active_workers: usize,
+    peak_active_workers: usize,
+    max_queue_depth: usize,
+    reduction_micros: u64,
+    checkpoint_nanos: u128,
+}
+
+fn admit_workers(
+    config: &TrainingConfig,
+    limits: ResidentLimits,
+    workers: u32,
+    boundary: Boundary,
+    peak: &mut Peak,
+) -> Result<(), ResidentFailure> {
+    peak.configured_workers = workers;
+    if !config.is_r1() {
+        return Ok(());
+    }
+    if workers == 0 {
+        return Err(invalid("workers must be positive", boundary));
+    }
+    let active = workers.min(16) as usize;
+    let cards_per_worker = checked_sum(
+        &[config.limits.cache_bytes, config.model.scratch_bytes()],
+        boundary,
+    )?;
+    let cards = checked_sum(
+        &[
+            config.model.model_bytes(),
+            active
+                .checked_mul(cards_per_worker)
+                .ok_or_else(|| numeric(boundary))?,
+        ],
+        boundary,
+    )?;
+    admit_category("cards", cards, limits.ledger.cards, boundary)?;
+    admit_category(
+        "workers",
+        active * (10 << 20),
+        limits.ledger.workers,
+        boundary,
+    )?;
+    admit_category("merge", 16 << 20, limits.ledger.merge, boundary)?;
+    peak.cards = cards;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,6 +586,7 @@ fn execute(
     mut parent: Option<ParentIdentity>,
     recovery: Option<(Value, String)>,
     limits: ResidentLimits,
+    workers: u32,
     mut peak: Peak,
 ) -> Result<Value, ResidentFailure> {
     let first_pass = run.next_pass();
@@ -484,51 +600,87 @@ fn execute(
     while run.next_pass() < target {
         let pass = run.next_pass();
         boundary.attempted_pass = Some(pass);
-        let mut cache = AssignmentCache::new(config.limits.cache_bytes)
-            .map_err(TrainError::from)
-            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
-        let cards = checked_sum(
-            &[
-                config.model.model_bytes(),
-                cache.stats().bytes,
-                config.model.scratch_bytes(),
-            ],
-            boundary,
-        )?;
-        admit_category("cards", cards, limits.ledger.cards, boundary)?;
-        peak.cards = peak.cards.max(cards);
-        let report = run
-            .run_pass(&config.rules, &config.model, &mut cache, pass < 6)
-            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
-        drop(cache);
-        boundary.committed = run.next_pass();
-        boundary.attempted_pass = None;
-        peak.workers = peak.workers.max(report.peak_scratch_bytes);
-        if pass < 6 {
-            training::write_json(
-                &directory.join(format!("traces/pass-{pass:06}.json")),
-                &report,
-            )
-            .map_err(|error| lifecycle_failure(error, boundary))?;
-        }
+        let step_report = if config.is_r1() {
+            let report = run
+                .run_epoch(&config.rules, &config.model, workers as usize)
+                .map_err(|error| {
+                    let mut failure = ResidentFailure::trainer(error, boundary);
+                    failure.receipt["attempted_epoch"] =
+                        json!(pass / config.spec.training.epoch_passes);
+                    failure
+                })?;
+            boundary.committed = run.next_pass();
+            boundary.attempted_pass = None;
+            peak.workers = peak.workers.max(report.peak_scratch_bytes);
+            peak.active_workers = peak.active_workers.max(report.active_workers);
+            peak.peak_active_workers = peak.peak_active_workers.max(report.peak_active_workers);
+            peak.merge = peak.merge.max(report.merge_bytes);
+            peak.cards = peak.cards.max(report.card_bytes);
+            peak.max_queue_depth = peak.max_queue_depth.max(report.max_queue_depth);
+            peak.reduction_micros = peak
+                .reduction_micros
+                .checked_add(report.reduction_micros)
+                .ok_or_else(|| numeric(boundary))?;
+            json!({
+                "first_pass": report.first_pass, "next_pass": report.next_pass,
+                "counters": report.counters,
+                "configured_workers": workers,
+                "spawned_workers": report.active_workers,
+                "active_workers": report.peak_active_workers,
+                "max_queue_depth": report.max_queue_depth,
+                "completion_order": report.completion_order,
+                "trace_digests": report.trace_digests,
+                "reduction_micros": report.reduction_micros,
+                "peak_scratch_bytes": report.peak_scratch_bytes,
+                "merge_bytes": report.merge_bytes,
+                "card_bytes": report.card_bytes,
+            })
+        } else {
+            let mut cache = AssignmentCache::new(config.limits.cache_bytes)
+                .map_err(TrainError::from)
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+            let cards = checked_sum(
+                &[
+                    config.model.model_bytes(),
+                    cache.stats().bytes,
+                    config.model.scratch_bytes(),
+                ],
+                boundary,
+            )?;
+            admit_category("cards", cards, limits.ledger.cards, boundary)?;
+            peak.cards = peak.cards.max(cards);
+            let report = run
+                .run_pass(&config.rules, &config.model, &mut cache, pass < 6)
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+            drop(cache);
+            boundary.committed = run.next_pass();
+            boundary.attempted_pass = None;
+            peak.workers = peak.workers.max(report.peak_scratch_bytes);
+            if pass < 6 {
+                training::write_json(
+                    &directory.join(format!("traces/pass-{pass:06}.json")),
+                    &report,
+                )
+                .map_err(|error| lifecycle_failure(error, boundary))?;
+            }
+            json!({
+                "pass": report.pass, "target": report.target, "utility": report.utility,
+                "counters": report.counters, "trace_digest": report.trace_digest,
+            })
+        };
         logical = run
             .logical_digest()
             .map_err(|error| ResidentFailure::trainer(error, boundary))?;
         let mut diagnostic = state_report(&run, &logical);
-        diagnostic["report"] = json!({
-            "pass": report.pass, "target": report.target, "utility": report.utility,
-            "counters": report.counters, "trace_digest": report.trace_digest,
-        });
+        diagnostic["report"] = step_report;
         training::write_json(
             &directory.join(format!("diagnostics/pass-{pass:06}.json")),
             &diagnostic,
         )
         .map_err(|error| lifecycle_failure(error, boundary))?;
         drop(diagnostic);
-        drop(report);
         if run.next_pass() == target
-            || run
-                .next_pass()
+            || (run.next_pass() / config.spec.training.epoch_passes)
                 .is_multiple_of(config.spec.storage.checkpoint_every_epochs)
         {
             peak.merge = peak.merge.max(
@@ -560,11 +712,16 @@ fn execute(
             })?;
             parent = Some(receipt.identity.clone());
             boundary.durable = Some(run.next_pass());
+            let checkpoint_nanos = checkpoint_started.elapsed().as_nanos();
+            peak.checkpoint_nanos = peak
+                .checkpoint_nanos
+                .checked_add(checkpoint_nanos)
+                .ok_or_else(|| numeric(boundary))?;
             event(
                 directory,
                 &json!({
                     "event": "checkpoint", "next_pass": run.next_pass(),
-                    "last_durable_pass": boundary.durable, "elapsed_nanos": checkpoint_started.elapsed().as_nanos().to_string(),
+                    "last_durable_pass": boundary.durable, "elapsed_nanos": checkpoint_nanos.to_string(),
                     "receipt": receipt,
                 }),
                 boundary,
@@ -662,13 +819,22 @@ fn finish_report(
         "elapsed_nanos": started.elapsed().as_nanos().to_string(),
         "restore_nanos": restore_nanos,
     });
+    if config.is_r1() {
+        report["reservations"] = json!(limits.ledger);
+        report["configured_workers"] = json!(peak.configured_workers);
+        report["spawned_workers"] = json!(peak.active_workers);
+        report["active_workers"] = json!(peak.peak_active_workers);
+        report["max_queue_depth"] = json!(peak.max_queue_depth);
+        report["timings"]["reduction_micros"] = json!(peak.reduction_micros);
+        report["timings"]["checkpoint_nanos"] = json!(peak.checkpoint_nanos.to_string());
+    }
     Ok(report)
 }
 
 pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, ResidentFailure> {
     let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
     let boundary = Boundary::default();
-    let config = training_config(&directory.join(SNAPSHOT))
+    let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
     other_allowance(limits, boundary)?;

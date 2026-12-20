@@ -307,4 +307,173 @@ fn native_run_dispatch_and_read_only_recovery() {
         .code(),
         Some(2)
     );
+    assert_eq!(
+        invoke(
+            root,
+            &[
+                "resume",
+                "--run",
+                run_path,
+                "--additional-epochs",
+                "1",
+                "--workers",
+                "8"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn r1_native_epoch_resume_and_policy_identity() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let config = root.join("configs");
+    fs::create_dir_all(config.join("rules")).unwrap();
+    let source = include_str!("../../../configs/micro-r1-96.toml");
+    let parallel = "configs/micro-r1-96.toml";
+    let serial = "configs/micro-r1-one.toml";
+    fs::write(root.join(parallel), source).unwrap();
+    fs::write(
+        root.join(serial),
+        source
+            .replace("micro-r1-96-seed17", "micro-r1-one")
+            .replace("workers = 16", "workers = 1"),
+    )
+    .unwrap();
+    fs::write(
+        config.join("rules/sixmax-v1.toml"),
+        include_str!("../../../configs/rules/sixmax-v1.toml"),
+    )
+    .unwrap();
+    ok(root, &["cards", "build", "--config", parallel]);
+
+    let run_path = "runs/micro-r1-96-seed17";
+    let run = root.join(run_path);
+    for args in [
+        vec!["train", "--config", parallel],
+        vec!["resident", "--config", parallel],
+        vec![
+            "resident",
+            "--config",
+            parallel,
+            "--checkpoint",
+            "--until-pass",
+            "97",
+        ],
+    ] {
+        assert_eq!(invoke(root, &args).status.code(), Some(2));
+        assert!(!run.exists());
+    }
+    let first = ok(
+        root,
+        &[
+            "resident",
+            "--config",
+            parallel,
+            "--checkpoint",
+            "--until-pass",
+            "96",
+        ],
+    );
+    assert_eq!(first["committed_epoch"], 1);
+    assert_eq!(first["trainer_generation"], 1);
+    assert_eq!(first["next_pass"], 96);
+    assert_eq!(
+        first["seat_passes"],
+        serde_json::json!([16, 16, 16, 16, 16, 16])
+    );
+    let before = inventory(&run);
+    let restored = ok(
+        root,
+        &["resume", "--run", run_path, "--additional-epochs", "0"],
+    );
+    assert_eq!(restored["logical_digest"], first["logical_digest"]);
+    assert_eq!(restored["checkpoint_published"], false);
+    assert_eq!(inventory(&run), before);
+    assert_eq!(
+        invoke(
+            root,
+            &[
+                "resume",
+                "--run",
+                run_path,
+                "--additional-epochs",
+                "0",
+                "--workers",
+                "1"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(inventory(&run), before);
+
+    let second = ok(
+        root,
+        &[
+            "resume",
+            "--run",
+            run_path,
+            "--additional-epochs",
+            "1",
+            "--workers",
+            "32",
+        ],
+    );
+    assert_eq!(second["next_pass"], 192);
+    assert_eq!(second["configured_workers"], 32);
+    assert!(second["active_workers"].as_u64().unwrap() <= 16);
+    let before = inventory(&run);
+    let restored = ok(
+        root,
+        &["resume", "--run", run_path, "--additional-epochs", "0"],
+    );
+    assert_eq!(restored["logical_digest"], second["logical_digest"]);
+    assert_eq!(inventory(&run), before);
+
+    let final_split = ok(
+        root,
+        &["resume", "--run", run_path, "--additional-epochs", "1"],
+    );
+    assert_eq!(final_split["next_pass"], 288);
+    assert_eq!(final_split["configured_workers"], 16);
+    let control = ok(root, &["resident", "--config", serial, "--checkpoint"]);
+    assert_ne!(
+        control["experiment_fingerprint"],
+        final_split["experiment_fingerprint"]
+    );
+    for field in [
+        "learning_fingerprint",
+        "logical_digest",
+        "next_deal",
+        "counters",
+        "seat_passes",
+    ] {
+        assert_eq!(control[field], final_split[field], "{field}");
+    }
+    let first_policy = ok(root, &["export", "--run", run_path]);
+    let control_policy = ok(root, &["export", "--run", "runs/micro-r1-one"]);
+    assert_eq!(
+        first_policy["policy_digest"],
+        control_policy["policy_digest"]
+    );
+    assert_eq!(
+        fs::read(run.join("policy.f32.bin")).unwrap(),
+        fs::read(root.join("runs/micro-r1-one/policy.f32.bin")).unwrap()
+    );
+    let play = ok(
+        root,
+        &[
+            "play",
+            "--config",
+            serial,
+            "--policy",
+            "runs/micro-r1-96-seed17/policy.f32.bin",
+        ],
+    );
+    assert_eq!(play["source_boundary"], 288);
 }

@@ -316,17 +316,40 @@ pub(crate) struct TrainingConfig {
 
 /// Validate the entire run before creating a directory or installing state.
 pub(crate) fn training_config(path: &Path) -> Result<TrainingConfig, ConfigError> {
+    checked_training_config(path, false)
+}
+
+pub(crate) fn resident_training_config(path: &Path) -> Result<TrainingConfig, ConfigError> {
+    checked_training_config(path, true)
+}
+
+impl TrainingConfig {
+    pub(crate) fn is_r1(&self) -> bool {
+        self.spec.training.variant == "R1"
+    }
+}
+
+fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig, ConfigError> {
     let config = prepare(path)?;
     let raw = &config.raw;
-    if raw.profile != "micro"
-        || raw.training.variant != "R0"
-        || raw.training.workers != 1
-        || raw.training.epoch_passes != 1
-        || raw.training.logical_chunk != 1
-    {
-        return Err(ConfigError::invalid(
-            "reference training requires micro R0, one worker and one pass per epoch",
-        ));
+    let r0 = raw.training.variant == "R0"
+        && raw.training.workers == 1
+        && raw.training.epoch_passes == 1
+        && raw.training.logical_chunk == 1;
+    let r1 = allow_r1
+        && raw.training.variant == "R1"
+        && raw.training.epoch_passes == 96
+        && raw.training.logical_chunk == 6
+        && raw.training.stop_after_passes == 288
+        && raw.storage.checkpoint_every_epochs == 1
+        && raw.storage.keep_generations == 2
+        && config.ledger.shards == 4;
+    if raw.profile != "micro" || !(r0 || r1) {
+        return Err(ConfigError::invalid(if allow_r1 {
+            "resident training requires micro R0 or the 96-pass micro R1 schedule"
+        } else {
+            "reference training requires micro R0, one worker and one pass per epoch"
+        }));
     }
     let host = HostLimits::detect()?;
     config.ledger.admit(&host)?;
@@ -386,8 +409,12 @@ pub(crate) fn training_config(path: &Path) -> Result<TrainingConfig, ConfigError
     };
     let menu = *config.menu.digest().as_bytes();
     let spec = config.into_spec(&host, artifact)?;
-    let experiment = blake3::Hash::from_hex(&spec.experiment_fingerprint)
-        .map_err(|e| ConfigError::invalid(e.to_string()))?;
+    let experiment = blake3::Hash::from_hex(
+        spec.learning_fingerprint
+            .as_deref()
+            .unwrap_or(&spec.experiment_fingerprint),
+    )
+    .map_err(|e| ConfigError::invalid(e.to_string()))?;
     let identity = RunIdentity {
         experiment: *experiment.as_bytes(),
         rules: *rules.fingerprint().as_bytes(),
@@ -599,6 +626,7 @@ impl ValidatedConfig {
                 seed: raw.seed,
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
+                learning_fingerprint: None,
                 fingerprint_schema: manifest::FINGERPRINT_SCHEMA,
                 chance: rinnegan_cards::CHANCE_IDENTITY,
                 rules_fingerprint: self.rules.fingerprint().to_string(),
@@ -642,6 +670,7 @@ impl ValidatedConfig {
                 },
             };
         spec.experiment_fingerprint = manifest::fingerprint(&spec);
+        spec.learning_fingerprint = manifest::learning_fingerprint(&spec);
         Ok(spec)
     }
 }

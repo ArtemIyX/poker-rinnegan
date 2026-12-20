@@ -15,6 +15,8 @@ pub struct RunSpec {
     pub(crate) seed: u64,
     pub(crate) input_digest: String,
     pub(crate) experiment_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) learning_fingerprint: Option<String>,
     pub(crate) fingerprint_schema: u32,
     pub(crate) chance: ChanceIdentity,
     pub(crate) rules_fingerprint: String,
@@ -112,10 +114,32 @@ pub(crate) fn fingerprint(spec: &RunSpec) -> String {
     blake3::hash(&canonical_bytes(spec)).to_hex().to_string()
 }
 
+pub(crate) fn learning_fingerprint(spec: &RunSpec) -> Option<String> {
+    (spec.profile == "micro"
+        && spec.training.variant == "R1"
+        && spec.training.epoch_passes == 96
+        && spec.training.logical_chunk == 6)
+        .then(|| {
+            blake3::hash(&identity_bytes(spec, true))
+                .to_hex()
+                .to_string()
+        })
+}
+
 fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
+    identity_bytes(spec, false)
+}
+
+fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
     let mut hash = Vec::new();
-    hash.extend_from_slice(b"rinnegan-experiment\0");
-    hash.extend_from_slice(&spec.fingerprint_schema.to_le_bytes());
+    if learning {
+        hash.extend_from_slice(b"rinnegan-learning-r1\0");
+        hash.extend_from_slice(&1u32.to_le_bytes());
+        string(&mut hash, rinnegan_trainer::epoch::R1_CONTRACT);
+    } else {
+        hash.extend_from_slice(b"rinnegan-experiment\0");
+        hash.extend_from_slice(&spec.fingerprint_schema.to_le_bytes());
+    }
     fn string(hash: &mut Vec<u8>, value: &str) {
         hash.extend_from_slice(&(value.len() as u64).to_le_bytes());
         hash.extend_from_slice(value.as_bytes());
@@ -147,27 +171,31 @@ fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
         string(&mut hash, value);
     }
     hash.extend_from_slice(&[u8::from(training.pruning)]);
+    if !learning {
+        hash.extend_from_slice(&u64::from(training.workers).to_le_bytes());
+    }
     for value in [
-        u64::from(training.workers),
         training.logical_chunk,
         training.epoch_passes,
         training.stop_after_passes,
     ] {
         hash.extend_from_slice(&value.to_le_bytes());
     }
-    let ledger = &spec.ledger;
-    for bytes in [ledger.internal_bytes, ledger.environment_bytes]
-        .into_iter()
-        .chain(ledger.reservations.as_array())
-    {
-        hash.extend_from_slice(&bytes.to_le_bytes());
+    if !learning {
+        let ledger = &spec.ledger;
+        for bytes in [ledger.internal_bytes, ledger.environment_bytes]
+            .into_iter()
+            .chain(ledger.reservations.as_array())
+        {
+            hash.extend_from_slice(&bytes.to_le_bytes());
+        }
+        hash.extend_from_slice(&ledger.max_load.to_bits().to_le_bytes());
+        hash.extend_from_slice(&ledger.shards.to_le_bytes());
+        string(&mut hash, &spec.storage.mode);
+        hash.extend_from_slice(&spec.storage.keep_generations.to_le_bytes());
+        hash.extend_from_slice(&spec.storage.checkpoint_every_epochs.to_le_bytes());
+        hash.extend_from_slice(&spec.storage.min_free_bytes.to_le_bytes());
     }
-    hash.extend_from_slice(&ledger.max_load.to_bits().to_le_bytes());
-    hash.extend_from_slice(&ledger.shards.to_le_bytes());
-    string(&mut hash, &spec.storage.mode);
-    hash.extend_from_slice(&spec.storage.keep_generations.to_le_bytes());
-    hash.extend_from_slice(&spec.storage.checkpoint_every_epochs.to_le_bytes());
-    hash.extend_from_slice(&spec.storage.min_free_bytes.to_le_bytes());
     let chance = spec.chance;
     for value in [
         chance.generator,

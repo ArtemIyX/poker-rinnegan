@@ -37,7 +37,7 @@ enum Command {
         #[arg(long)]
         until_pass: Option<u64>,
     },
-    /// Train the bounded resident micro R0 store, optionally publishing a checkpoint.
+    /// Train the bounded resident micro R0 or frozen R1 store.
     Resident {
         #[arg(long, value_name = "PATH")]
         config: PathBuf,
@@ -72,6 +72,9 @@ enum Command {
         run: PathBuf,
         #[arg(long)]
         additional_epochs: u64,
+        /// Override physical workers for mutable R1 continuation.
+        #[arg(long)]
+        workers: Option<u32>,
     },
     /// Export the current policy from a committed checkpoint.
     Export {
@@ -217,7 +220,12 @@ fn main() -> ExitCode {
         Command::Resume {
             run,
             additional_epochs,
-        } => write_lifecycle(rinnegan_cli::training::resume(&run, additional_epochs)),
+            workers,
+        } => write_lifecycle(rinnegan_cli::training::resume_with_workers(
+            &run,
+            additional_epochs,
+            workers,
+        )),
         Command::Export {
             run,
             policy,

@@ -234,7 +234,13 @@ fn make_limits(
             boundary,
         ));
     }
-    let defaults = ResidentLimits::default();
+    let mut defaults = ResidentLimits::default();
+    if config.is_r1() {
+        defaults.payload_slots = 32_768;
+        defaults.slots_per_shard = 2_048;
+        defaults.prefix_nodes = 16_384;
+        defaults.prefix_slots = 32_768;
+    }
     Ok(ResidentLimits {
         ledger,
         shard_count: usize::try_from(config.spec.ledger.shards).map_err(|_| numeric(boundary))?,
