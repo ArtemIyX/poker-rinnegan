@@ -23,6 +23,7 @@ use crate::{
     DecisionKey, PathEdge, RunIdentity, RunLimits, SerialRun, TrainError, adapter,
     digest::{read_actions, read_identity, read_key, write_actions, write_identity, write_key},
     micro_io::CodecError,
+    resident::ResidentRun,
 };
 
 const MAGIC: &[u8; 8] = b"RNGPOL01";
@@ -57,6 +58,12 @@ pub enum PolicyError {
     Invalid(&'static str),
     #[error("policy capacity exceeded")]
     Capacity,
+}
+
+impl From<rinnegan_store::StoreError> for PolicyError {
+    fn from(error: rinnegan_store::StoreError) -> Self {
+        Self::Train(TrainError::Store(error))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -222,14 +229,77 @@ fn identical_export(staged: &Path, installed: &Path) -> Result<bool, PolicyError
 /// An identical existing regular file is an idempotent success.
 pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, PolicyError> {
     run.validate_run()?;
-    check_identity(&run.identity)?;
+    let counts = row_count_by_street(run)?;
+    let rows = u64::try_from(run.rows.len()).map_err(|_| PolicyError::Capacity)?;
+    export_ordered(
+        path,
+        &run.identity,
+        &run.limits,
+        run.next_pass,
+        rows,
+        counts,
+        |writer| {
+            for (key, row) in &run.rows {
+                write_policy_row(writer, key, &row.actions, &row.regrets)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Stream the existing policy format directly from the committed resident
+/// store. The policy's bytes are identical to the serial reference export.
+pub fn export_resident_policy(
+    path: &Path,
+    run: &ResidentRun,
+) -> Result<PolicyReceipt, PolicyError> {
+    let rows = u64::try_from(run.store().row_count()).map_err(|_| PolicyError::Capacity)?;
+    let counts = run.counters().streets.map(|counter| counter.new_rows);
+    if checked_sum(counts)? != rows {
+        return Err(PolicyError::Invalid("resident policy row counts"));
+    }
+    export_ordered(
+        path,
+        &run.identity(),
+        &run.limits(),
+        run.next_pass(),
+        rows,
+        counts,
+        |writer| {
+            run.visit_rows(|key, actions, regrets| write_policy_row(writer, key, actions, regrets))
+        },
+    )
+}
+
+fn write_policy_row(
+    mut writer: &mut dyn Write,
+    key: &DecisionKey,
+    actions: &[Action],
+    regrets: &[f64],
+) -> Result<(), PolicyError> {
+    write_key(&mut writer, key)?;
+    write_actions(&mut writer, actions)?;
+    for probability in current_probabilities(regrets)? {
+        writer.write_all(&probability.to_bits().to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn export_ordered(
+    path: &Path,
+    identity: &RunIdentity,
+    limits: &RunLimits,
+    next_pass: u64,
+    rows: u64,
+    counts: [u64; 4],
+    write_rows: impl FnOnce(&mut dyn Write) -> Result<(), PolicyError>,
+) -> Result<PolicyReceipt, PolicyError> {
+    check_identity(identity)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    let counts = row_count_by_street(run)?;
-    let rows = u64::try_from(run.rows.len()).map_err(|_| PolicyError::Capacity)?;
     let (digest, checksum) = {
         let mut writer = HashWriter {
             inner: BufWriter::new(file.as_file_mut()),
@@ -237,19 +307,13 @@ pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, Poli
         };
         writer.write_all(MAGIC)?;
         writer.write_all(CONTRACT)?;
-        write_identity(&mut writer, &run.identity)?;
-        writer.write_all(&run.next_pass.to_le_bytes())?;
+        write_identity(&mut writer, identity)?;
+        writer.write_all(&next_pass.to_le_bytes())?;
         writer.write_all(&rows.to_le_bytes())?;
         for count in counts {
             writer.write_all(&count.to_le_bytes())?;
         }
-        for (key, row) in &run.rows {
-            write_key(&mut writer, key)?;
-            write_actions(&mut writer, &row.actions)?;
-            for probability in current_probabilities(&row.regrets)? {
-                writer.write_all(&probability.to_bits().to_le_bytes())?;
-            }
-        }
+        write_rows(&mut writer)?;
         let digest = writer.hasher.finalize();
         // Footer is the digest of all preceding bytes. File checksum includes
         // the footer and is kept separately from logical policy identity.
@@ -259,10 +323,8 @@ pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, Poli
     };
     file.as_file().sync_all()?;
     // Verify staged bytes and immutable row invariants before publication.
-    let verified = load_policy(file.path(), &run.identity, &run.limits)?;
-    if verified.source_boundary != run.next_pass
-        || verified.policy_digest != digest.to_hex().as_str()
-    {
+    let verified = decode_policy(file.path(), identity, limits, false)?;
+    if verified.source_boundary != next_pass || verified.policy_digest != digest.to_hex().as_str() {
         return Err(PolicyError::Invalid("staged export identity"));
     }
     if let Err(error) = file.persist_noclobber(path) {
@@ -277,7 +339,7 @@ pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, Poli
     }
     Ok(PolicyReceipt {
         path: path.to_path_buf(),
-        next_pass: run.next_pass,
+        next_pass,
         rows,
         policy_digest: digest.to_hex().to_string(),
         file_checksum: checksum.to_hex().to_string(),
@@ -298,6 +360,15 @@ pub fn load_policy(
     path: &Path,
     expected: &RunIdentity,
     limits: &RunLimits,
+) -> Result<Policy, PolicyError> {
+    decode_policy(path, expected, limits, true)
+}
+
+fn decode_policy(
+    path: &Path,
+    expected: &RunIdentity,
+    limits: &RunLimits,
+    retain: bool,
 ) -> Result<Policy, PolicyError> {
     check_identity(expected)?;
     limits.validate()?;
@@ -361,22 +432,28 @@ pub fn load_policy(
         return Err(PolicyError::Capacity);
     }
     let mut rows: Vec<PolicyRow> = Vec::new();
-    rows.try_reserve_exact(count)
-        .map_err(|_| PolicyError::Capacity)?;
-    committed_bytes = rows
-        .capacity()
-        .checked_mul(size_of::<PolicyRow>())
-        .ok_or(PolicyError::Capacity)?;
+    if retain {
+        rows.try_reserve_exact(count)
+            .map_err(|_| PolicyError::Capacity)?;
+        committed_bytes = rows
+            .capacity()
+            .checked_mul(size_of::<PolicyRow>())
+            .ok_or(PolicyError::Capacity)?;
+    }
+    let mut previous: Option<PolicyRow> = None;
     let mut actual_counts = [0_u64; 4];
     let mut slots = 0_usize;
     for _ in 0..count {
         let key = read_key(&mut reader, limits)?;
         adapter::validate_key(&key, limits.max_path)?;
-        if rows.last().is_some_and(|previous| previous.key >= key) {
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.key >= key)
+        {
             return Err(PolicyError::Invalid("duplicate or unsorted policy key"));
         }
         let actions = read_actions(&mut reader)?;
-        if let Some(previous) = rows.last().filter(|previous| {
+        if let Some(previous) = previous.as_ref().filter(|previous| {
             previous.key.path == key.path
                 && previous.key.street == key.street
                 && previous.key.actor == key.actor
@@ -426,11 +503,17 @@ pub fn load_policy(
         }
         let street_count = &mut actual_counts[street_index(key.street)];
         *street_count = street_count.checked_add(1).ok_or(PolicyError::Capacity)?;
-        rows.push(PolicyRow {
+        let prior = previous.replace(PolicyRow {
             key,
             actions,
             probabilities,
         });
+        if retain && let Some(prior) = prior {
+            rows.push(prior);
+        }
+    }
+    if retain && let Some(prior) = previous {
+        rows.push(prior);
     }
     if actual_counts != counts {
         return Err(PolicyError::Invalid("per-street row counts"));

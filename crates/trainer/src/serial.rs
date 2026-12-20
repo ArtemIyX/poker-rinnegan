@@ -152,6 +152,24 @@ impl SerialRun {
     }
 
     pub fn validate_run(&self) -> Result<(), TrainError> {
+        self.validate_boundary()?;
+        let mut rows_by_street = [0u64; 4];
+        let mut slots_by_street = [0u64; 4];
+        for (key, row) in &self.rows {
+            let street = street_index(key.street);
+            add(&mut rows_by_street[street], 1)?;
+            add(
+                &mut slots_by_street[street],
+                u64::try_from(row.actions.len()).map_err(|_| TrainError::Numeric("row slots"))?,
+            )?;
+        }
+        self.validate_counters(rows_by_street, slots_by_street)?;
+        map::usage(&self.rows, self.limits)?;
+        Ok(())
+    }
+
+    /// Validate shared run metadata independently of the row representation.
+    pub(crate) fn validate_boundary(&self) -> Result<(), TrainError> {
         self.limits.validate()?;
         if self.identity.stop_after_passes == 0
             || self.next_pass > self.identity.stop_after_passes
@@ -165,16 +183,14 @@ impl SerialRun {
                 return Err(TrainError::Invalid("seat pass counters"));
             }
         }
-        let mut rows_by_street = [0u64; 4];
-        let mut slots_by_street = [0u64; 4];
-        for (key, row) in &self.rows {
-            let street = street_index(key.street);
-            add(&mut rows_by_street[street], 1)?;
-            add(
-                &mut slots_by_street[street],
-                u64::try_from(row.actions.len()).map_err(|_| TrainError::Numeric("row slots"))?,
-            )?;
-        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_counters(
+        &self,
+        rows_by_street: [u64; 4],
+        slots_by_street: [u64; 4],
+    ) -> Result<(), TrainError> {
         // Each traversal node is one decision, terminal, reveal or showdown.
         // Wide u128 intermediates cover any combination of persisted u64 counts
         // without narrowing, including the product of pass and node limits.
@@ -230,7 +246,6 @@ impl SerialRun {
         {
             return Err(TrainError::Invalid("inconsistent terminal counters"));
         }
-        map::usage(&self.rows, self.limits)?;
         Ok(())
     }
 

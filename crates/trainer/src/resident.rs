@@ -7,11 +7,85 @@ use rinnegan_abstraction::{artifact::VerifiedArtifact, cache::AssignmentCache};
 use rinnegan_cards::{Deal, deal};
 use rinnegan_game::{Action, Chips, Seat, Street, ValidatedRules};
 use rinnegan_store::{
-    Edge, StoreError,
+    Edge, PackedKey, StoreError,
     arena::{ActionToken, LogicalKey, LogicalRow, Namespace, ResidentStore, StoreReport, Update},
     capacity::ResidentLimits,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    digest::{self, LogicalHasher},
+    micro_io::CodecError,
+};
+
+const CHECKPOINT_CONTRACT: &str = "resident-r0-v1/external-sampling/current-v1/f64-le/no-pruning/1-worker/1-pass-chunk/1-pass-epoch/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
+/// Includes two bounded path/action records, legal replay, JSON metadata and
+/// buffering used by the policy verifier. Canonical traversal scratch belongs
+/// to the store's merge category independently of this charge.
+pub const RESIDENT_CHECKPOINT_OTHER_SCRATCH: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointState {
+    contract: String,
+    averaging: bool,
+    snapshots: [(); 0],
+    identity: RunIdentity,
+    limits: RunLimits,
+    trainer_generation: u64,
+    committed_epoch: u64,
+    next_pass: u64,
+    seat_passes: [u64; 6],
+    counters: RunCounters,
+}
+
+impl CheckpointState {
+    fn decode(
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+    ) -> Result<Self, TrainError> {
+        // The store bounds the complete manifest before parsing. Deserialize
+        // directly from the borrowed JSON value without copying its tree.
+        let state = Self::deserialize(metadata)?;
+        if state.identity != identity || state.limits != limits {
+            return Err(TrainError::Invalid("checkpoint trainer identity or limits"));
+        }
+        if state.contract != CHECKPOINT_CONTRACT || state.averaging {
+            return Err(TrainError::Invalid("checkpoint trainer convention"));
+        }
+        if state.trainer_generation != state.next_pass || state.committed_epoch != state.next_pass {
+            return Err(TrainError::Invalid(
+                "checkpoint committed epoch or generation",
+            ));
+        }
+        state.progress().validate_boundary()?;
+        Ok(state)
+    }
+
+    fn progress(&self) -> SerialRun {
+        // Metadata-only reference value shares the established validation
+        // rules; the intentionally empty map never allocates.
+        SerialRun {
+            identity: self.identity,
+            limits: self.limits,
+            rows: Default::default(),
+            next_pass: self.next_pass,
+            seat_passes: self.seat_passes,
+            counters: self.counters,
+        }
+    }
+}
+
+fn digest_error(error: CodecError) -> TrainError {
+    match error {
+        CodecError::Train(error) => error,
+        CodecError::Io(error) => TrainError::Io(error),
+        CodecError::Invalid(reason) => TrainError::Invalid(reason),
+        CodecError::Allocation => TrainError::Limit("logical digest allocation"),
+    }
+}
 
 fn capacity(component: &'static str, required: usize, available: usize) -> Result<(), TrainError> {
     if required > available {
@@ -45,17 +119,18 @@ fn action_token(action: Action) -> ActionToken {
     ActionToken { tag, total }
 }
 
+fn action_from_token(token: &ActionToken) -> Result<Action, TrainError> {
+    match (token.tag, token.total) {
+        (0, 0) => Ok(Action::Fold),
+        (1, 0) => Ok(Action::Check),
+        (2, 0) => Ok(Action::Call),
+        (3, total) => Ok(Action::RaiseTo(Chips::new(total))),
+        _ => Err(TrainError::Invalid("resident action token")),
+    }
+}
+
 fn actions_from_tokens(tokens: &[ActionToken]) -> Result<Vec<Action>, TrainError> {
-    tokens
-        .iter()
-        .map(|token| match (token.tag, token.total) {
-            (0, 0) => Ok(Action::Fold),
-            (1, 0) => Ok(Action::Check),
-            (2, 0) => Ok(Action::Call),
-            (3, total) => Ok(Action::RaiseTo(Chips::new(total))),
-            _ => Err(TrainError::Invalid("resident action token")),
-        })
-        .collect()
+    tokens.iter().map(action_from_token).collect()
 }
 
 fn to_key(key: &DecisionKey) -> LogicalKey {
@@ -250,6 +325,197 @@ impl ResidentRun {
             peak_worker_bytes: 0,
             card_bytes: 0,
         })
+    }
+
+    /// Borrow the frozen, committed store. No pending traversal or mutation
+    /// can coexist with the immutable borrow used during publication.
+    pub fn store(&self) -> &ResidentStore {
+        &self.store
+    }
+
+    fn admit_checkpoint_scratch(&self) -> Result<(), TrainError> {
+        capacity(
+            "other",
+            RESIDENT_OTHER_METADATA
+                .checked_add(RESIDENT_CHECKPOINT_OTHER_SCRATCH)
+                .ok_or(TrainError::Limit("checkpoint scratch accounting"))?,
+            self.resident_limits.ledger.other,
+        )?;
+        Ok(())
+    }
+
+    pub fn checkpoint_metadata(&self) -> Result<Value, TrainError> {
+        self.admit_checkpoint_scratch()?;
+        let state = CheckpointState {
+            contract: CHECKPOINT_CONTRACT.to_owned(),
+            averaging: false,
+            snapshots: [],
+            identity: self.identity,
+            limits: self.limits,
+            trainer_generation: self.generation(),
+            committed_epoch: self.next_pass(),
+            next_pass: self.next_pass(),
+            seat_passes: self.seat_passes,
+            counters: self.counters,
+        };
+        state.progress().validate_boundary()?;
+        Ok(serde_json::to_value(state)?)
+    }
+
+    pub fn validate_checkpoint_metadata(
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+    ) -> Result<(), TrainError> {
+        CheckpointState::decode(metadata, identity, limits)?;
+        Ok(())
+    }
+
+    /// Install a reconstructed store only after metadata, legal paths, row
+    /// counts, counters and the canonical bitwise digest agree.
+    pub fn from_checkpoint(
+        store: ResidentStore,
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        rules: &ValidatedRules,
+        logical_digest: &str,
+    ) -> Result<Self, TrainError> {
+        let state = CheckpointState::decode(metadata, identity, limits)?;
+        if store.namespace() != namespace(identity)
+            || store.limits() != resident_limits
+            || identity.rules != *rules.fingerprint().as_bytes()
+            || store.generation() != state.trainer_generation
+            || store.next_pass() != state.next_pass
+        {
+            return Err(TrainError::Invalid("resident checkpoint state binding"));
+        }
+        capacity(
+            "workers",
+            limits.scratch_bytes,
+            resident_limits.ledger.workers,
+        )?;
+        capacity("cards", limits.cache_bytes, resident_limits.ledger.cards)?;
+        capacity("history depth", limits.max_path, resident_limits.max_depth)?;
+        let run = Self {
+            identity,
+            limits,
+            resident_limits,
+            store,
+            seat_passes: state.seat_passes,
+            counters: state.counters,
+            import_scratch_bytes: RESIDENT_CHECKPOINT_OTHER_SCRATCH,
+            peak_worker_bytes: 0,
+            card_bytes: 0,
+        };
+        if run.digest_with_validation(Some(rules))? != logical_digest {
+            return Err(TrainError::Invalid("resident checkpoint logical digest"));
+        }
+        Ok(run)
+    }
+
+    /// Canonical traversal expands one bounded key and action layout at a
+    /// time. Regrets remain borrowed from their final slab.
+    pub(crate) fn visit_rows<E: From<TrainError> + From<StoreError>>(
+        &self,
+        mut visit: impl FnMut(&DecisionKey, &[Action], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.admit_checkpoint_scratch()?;
+        let mut key = DecisionKey {
+            path: Vec::new(),
+            street: Street::Preflop,
+            actor: Seat::ORDER[0],
+            bucket: 0,
+        };
+        key.path
+            .try_reserve_exact(self.limits.max_path)
+            .map_err(|_| TrainError::Limit("resident canonical key"))?;
+        let mut layout = [Action::Fold; rinnegan_abstraction::MAX_MENU_WIDTH];
+        self.store
+            .visit_canonical(|path: &[Edge], packed: PackedKey, actions, regrets| {
+                if path.len() > self.limits.max_path || actions.len() > layout.len() {
+                    return Err(TrainError::Invalid("resident canonical row bounds").into());
+                }
+                key.path.clear();
+                for edge in path {
+                    key.path.push(match *edge {
+                        Edge::Action(a) => PathEdge::ActionOrdinal(a),
+                        Edge::Street(s) => PathEdge::Street(street(s)?),
+                    });
+                }
+                key.street = street(packed.street())?;
+                key.actor = *Seat::ORDER
+                    .get(usize::from(packed.actor()))
+                    .ok_or(TrainError::Invalid("resident actor"))?;
+                key.bucket = packed.bucket();
+                for (action, token) in layout.iter_mut().zip(actions) {
+                    *action = action_from_token(token)?;
+                }
+                visit(&key, &layout[..actions.len()], regrets)
+            })
+    }
+
+    pub fn logical_digest(&self) -> Result<String, TrainError> {
+        self.digest_with_validation(None)
+    }
+
+    fn digest_with_validation(&self, rules: Option<&ValidatedRules>) -> Result<String, TrainError> {
+        let progress = SerialRun {
+            identity: self.identity,
+            limits: self.limits,
+            rows: Default::default(),
+            next_pass: self.next_pass(),
+            seat_passes: self.seat_passes,
+            counters: self.counters,
+        };
+        progress.validate_boundary()?;
+        let mut writer = LogicalHasher::new();
+        digest::write_identity(&mut writer, &self.identity).map_err(digest_error)?;
+        digest::write_limits(&mut writer, &self.limits).map_err(digest_error)?;
+        digest::write_u64(&mut writer, self.next_pass()).map_err(digest_error)?;
+        for count in self.seat_passes {
+            digest::write_u64(&mut writer, count).map_err(digest_error)?;
+        }
+        digest::write_counters(&mut writer, &self.counters).map_err(digest_error)?;
+        let row_count = u64::try_from(self.store.row_count())
+            .map_err(|_| TrainError::Numeric("resident row count"))?;
+        digest::write_u64(&mut writer, row_count).map_err(digest_error)?;
+        let mut rows_by_street = [0u64; 4];
+        let mut slots_by_street = [0u64; 4];
+        self.visit_rows(|key, actions, regrets| -> Result<(), TrainError> {
+            adapter::validate_key(key, self.limits.max_path)?;
+            if let Some(rules) = rules {
+                adapter::validate_key_and_actions(key, actions, rules)?;
+            }
+            if actions.len() != regrets.len() || regrets.iter().any(|regret| !regret.is_finite()) {
+                return Err(TrainError::Invalid("resident checkpoint row regrets"));
+            }
+            let street = map::street_index(key.street);
+            rows_by_street[street] = rows_by_street[street]
+                .checked_add(1)
+                .ok_or(TrainError::Numeric("resident row count"))?;
+            slots_by_street[street] = slots_by_street[street]
+                .checked_add(actions.len() as u64)
+                .ok_or(TrainError::Numeric("resident slot count"))?;
+            digest::write_key(&mut writer, key).map_err(digest_error)?;
+            digest::write_actions(&mut writer, actions).map_err(digest_error)?;
+            for regret in regrets {
+                digest::write_u64(&mut writer, regret.to_bits()).map_err(digest_error)?;
+            }
+            Ok(())
+        })?;
+        let actual_rows = rows_by_street.iter().sum::<u64>();
+        let actual_slots = slots_by_street.iter().sum::<u64>();
+        if actual_rows != row_count {
+            return Err(TrainError::Invalid("resident canonical row count"));
+        }
+        if actual_rows > self.limits.max_rows as u64 || actual_slots > self.limits.max_slots as u64
+        {
+            return Err(TrainError::Limit("resident logical row or slot count"));
+        }
+        progress.validate_counters(rows_by_street, slots_by_street)?;
+        Ok(writer.digest())
     }
 
     pub fn identity(&self) -> RunIdentity {
