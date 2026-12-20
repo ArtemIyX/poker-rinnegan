@@ -1,4 +1,4 @@
-# Milestone 10 local verification receipts
+# Milestone 11 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
@@ -122,4 +122,19 @@ cargo test --release --locked -p rinnegan-trainer --test phase_17 -- --nocapture
 python -B scripts/verification/frozen_workers.py --out target/verification/frozen-focused --executable target/release/rinnegan --model-directory <verified-micro-artifact-directory>
 ```
 
-A successful attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.
+Phase 18 extends the native regression harness with `pilot_receipt`, `slope_stop`, `cycle_growth`, and the lossless action-layout comparison. The CPU Docker runtime also refuses the certified local12 pilot in its 2 GiB enclosure. These fast gates and their platform comparisons are separate from production qualification.
+
+On a target host with the verified local12 artifact, run:
+
+```sh
+cargo build --release --locked -p rinnegan-cli
+python -B scripts/verification/local12_qualification.py --out target/verification/local12-qualification --executable target/release/rinnegan --model-directory <verified-local12-artifact-directory>
+```
+
+On Windows use `rinnegan.exe`. The launcher assigns the workload to an enforced 48 GiB Windows Job Object before allowing it to execute, and records the verified job limit and peak commit. On Linux launch inside an independently administered 48 GiB cgroup; the trainer verifies the effective enclosing limits and records available measurements. The launcher leaves the host's runtime configuration intact. The certified profile requires the 40 GiB internal ledger, 3 GiB availability guard, and 50 GiB free disk floor.
+
+The qualification starts with ten exact local12 epochs across wide, compact and occupied-only action representations. It then runs three measured layout repeats, bounded discovery and the independent 384-pass diagnostic worker cohort. Pass `--diagnostic` to stop there; those receipts are explicitly noncertified. The default continues to the 100,032-pass pilot, its five checkpoint events and exact zero-work/isolated continuation. Each longer segment is subject to independent growth forecasting with a 20% margin. The 384-pass benchmark has its own common checkpoints and uses three warmup/timed repeats at each admitted mature boundary. R1 learning state is compared at identical schedules and pass ranges.
+
+Long native or production runs should be launched with a process supervisor that preserves their logs and allows runs to finish beyond interactive command timeouts. `qualification.json` records each completed stage and any capacity refusal. `phase18_accepted` is true only after the actual certified pilot, both required extensions and both production benchmark cohorts pass.
+
+A successful regression attempt writes `completed.json` only after all checks pass. Each command retains its actual output, UTC start time, monotonic elapsed time and expected/actual exit status. Preserve failed receipts alongside successful attempts.

@@ -1,4 +1,4 @@
-"""Milestone 10 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 11 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -89,6 +89,11 @@ PHASE17_MARKERS = {
     "chunk_order": "PHASE17_CHUNK_ORDER",
     "worker_abort": "PHASE17_WORKER_ABORT",
     "epoch_freshness": "PHASE17_EPOCH_FRESHNESS",
+}
+PHASE18_MARKERS = {
+    "pilot_receipt": "PHASE18_PILOT_RECEIPT",
+    "slope_stop": "PHASE18_SLOPE_STOP",
+    "cycle_growth": "PHASE18_CYCLE_GROWTH",
 }
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
@@ -235,6 +240,8 @@ def write_source_receipt(evidence):
         "verification_script_sha256": sha256(Path(__file__)),
         "recovery_script_sha256": sha256(Path(__file__).with_name("resident_recovery.py")),
         "frozen_script_sha256": sha256(Path(__file__).with_name("frozen_workers.py")),
+        "qualification_script_sha256": sha256(Path(__file__).with_name("local12_qualification.py")),
+        "job_launcher_sha256": sha256(Path(__file__).with_name("job_launcher.py")),
     })
 
 
@@ -1424,6 +1431,13 @@ def native(evidence, local12=False, restricted_reference=None):
         )
         from frozen_workers import run_frozen
         run_frozen(evidence, source, executable, evidence.path / "card-artifacts" / "micro" / "build-1")
+        verify_milestone_phase(
+            evidence, source, env, "phase_18", "rinnegan-cli", PHASE18_MARKERS,
+        )
+        evidence.run("local12-layout-release", (
+            "cargo", "test", "--release", "--locked", "-p", "rinnegan-store",
+            "--test", "local12_layout", "--", "--nocapture",
+        ), cwd=source, env=env)
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
@@ -1468,7 +1482,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-10"
+    image = "rinnegan:milestone-11"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -1510,7 +1524,12 @@ def docker(evidence):
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 --workers 32 > r1-save-192.json; '
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-192.json; '
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 > r1-save-288.json; '
-        'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json'
+        'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json; '
+        'if rinnegan resident --config configs/local12-pilot.toml --checkpoint --until-pass 96 '
+        '> local12-pilot-refusal-out.log 2> local12-pilot-refusal-err.log; '
+        'then status=0; else status=$?; fi; '
+        'printf "%s\\n" "$status" > local12-pilot-refusal-exit.txt; test "$status" -eq 3; '
+        'grep -q HOST_LIMIT local12-pilot-refusal-err.log; test ! -e runs/local12-pilot-seed17'
     )
     evidence.run("docker-run", (
         "docker", "run", "--rm", "--platform=linux/amd64", "--memory=2g", "--memory-swap=2g",
@@ -1559,7 +1578,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
             raise RuntimeError(f"incomplete {mode} verification: {directory}")
 
     sources = [read(directory, "source.json") for directory in receipts]
-    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256"):
+    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256", "qualification_script_sha256", "job_launcher_sha256"):
         if any(source[key] != sources[0][key] for source in sources):
             raise RuntimeError(f"platform receipt mismatch in {key}")
 
@@ -1617,7 +1636,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
         ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS), ("phase_16", PHASE16_MARKERS),
-        ("phase_17", PHASE17_MARKERS),
+        ("phase_17", PHASE17_MARKERS), ("phase_18", PHASE18_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1704,6 +1723,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         "resident_docker": docker_recovery,
         "resident_interchange": interchange_receipts,
         "milestone_10_vectors": milestone_vectors["phase_17"],
+        "milestone_11_vectors": milestone_vectors["phase_18"],
         "frozen_workers": frozen_left,
         "frozen_docker": frozen_docker,
         "frozen_interchange": frozen_peer,
