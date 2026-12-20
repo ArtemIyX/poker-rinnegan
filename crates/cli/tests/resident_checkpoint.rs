@@ -96,6 +96,23 @@ fn native_run_dispatch_and_read_only_recovery() {
         root,
         &["cards", "build", "--config", "configs/micro-r0.toml"],
     );
+    #[cfg(windows)]
+    let deep_root = {
+        // Match qualification: copy the prebuilt verified artifact into a
+        // nested fixture where its hashed snapshot filenames exceed MAX_PATH.
+        let files = inventory(root);
+        let padding = 180usize.saturating_sub(root.as_os_str().len() + 1).max(1);
+        let path = root.join("x".repeat(padding));
+        for (relative, bytes) in files {
+            let output = path.join(relative);
+            fs::create_dir_all(output.parent().unwrap()).unwrap();
+            fs::write(output, bytes).unwrap();
+        }
+        path
+    };
+    #[cfg(windows)]
+    let root = deep_root.as_path();
+    let config = root.join("configs");
     let run_path = "runs/micro-r0-seed17";
     let run = root.join(run_path);
 
@@ -119,12 +136,13 @@ fn native_run_dispatch_and_read_only_recovery() {
         assert_eq!(invoke(root, &arguments).status.code(), Some(2));
         assert!(!run.exists());
     }
+    let config_path = config.join("micro-r0.toml");
     let first = ok(
         root,
         &[
             "resident",
             "--config",
-            "configs/micro-r0.toml",
+            config_path.to_str().unwrap(),
             "--checkpoint",
             "--until-pass",
             "48",
@@ -194,25 +212,35 @@ fn native_run_dispatch_and_read_only_recovery() {
 
     let pointer = run.join("checkpoints/CURRENT");
     let previous_pointer = fs::read(&pointer).unwrap();
-    let failed = Command::new(env!("CARGO_BIN_EXE_rinnegan"))
-        .args(["resume", "--run", run_path, "--additional-epochs", "48"])
-        .env(
-            "RINNEGAN_CHECKPOINT_ERRORPOINT",
-            "before-staging-sync:short-write",
-        )
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert_eq!(failed.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&failed.stderr);
-    let receipt: Value =
-        serde_json::from_str(stderr.trim().strip_prefix("CHECKPOINT_IO: ").unwrap()).unwrap();
-    assert_eq!(receipt["operation"], "publish_checkpoint");
-    assert_eq!(receipt["last_committed_pass"], 96);
-    assert_eq!(receipt["last_durable_pass"], 48);
-    assert_eq!(receipt["potential_lost_passes"], 48);
-    assert_eq!(receipt["checkpoint_published"], false);
-    assert_eq!(fs::read(&pointer).unwrap(), previous_pointer);
+    for (fault, exit_code, code) in [
+        ("short-write", 4, "CHECKPOINT_IO"),
+        ("controlled-interruption", 6, "CONTROLLED_INTERRUPTION"),
+    ] {
+        let failed = Command::new(env!("CARGO_BIN_EXE_rinnegan"))
+            .args(["resume", "--run", run_path, "--additional-epochs", "48"])
+            .env(
+                "RINNEGAN_CHECKPOINT_ERRORPOINT",
+                format!("before-staging-sync:{fault}"),
+            )
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(exit_code));
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        let receipt: Value =
+            serde_json::from_str(stderr.trim().strip_prefix(&format!("{code}: ")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["operation"], "publish_checkpoint");
+        assert_eq!(receipt["last_committed_pass"], 96);
+        assert_eq!(receipt["last_durable_pass"], 48);
+        assert_eq!(receipt["potential_lost_passes"], 48);
+        assert_eq!(receipt["checkpoint_published"], false);
+        assert_eq!(fs::read(&pointer).unwrap(), previous_pointer);
+        if exit_code == 6 {
+            assert_eq!(receipt["status"], "interrupted");
+            assert_eq!(receipt["interruption_boundary"], "before-staging-sync");
+        }
+    }
 
     let second = ok(
         root,

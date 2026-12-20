@@ -30,9 +30,9 @@ fn lifecycle_failure(error: LifecycleError, boundary: Boundary) -> ResidentFailu
 fn native_failure(error: NativeError, boundary: Boundary) -> ResidentFailure {
     match error {
         NativeError::Incompatible(_) => ResidentFailure::new("CHECKPOINT", 2, error, boundary),
-        NativeError::Store(error @ (StoreError::Capacity { .. } | StoreError::Allocation)) => {
-            ResidentFailure::store(error, boundary)
-        }
+        NativeError::Store(
+            error @ (StoreError::Capacity { .. } | StoreError::Allocation | StoreError::Numeric(_)),
+        ) => ResidentFailure::store(error, boundary),
         NativeError::DiskFloor {
             required,
             available,
@@ -40,6 +40,14 @@ fn native_failure(error: NativeError, boundary: Boundary) -> ResidentFailure {
             let mut receipt = ResidentFailure::new("DISK_FLOOR", 3, error, boundary);
             receipt.receipt["required"] = json!(required);
             receipt.receipt["available"] = json!(available);
+            receipt
+        }
+        NativeError::Interrupted {
+            boundary: ref stage,
+        } => {
+            let mut receipt = ResidentFailure::new("CONTROLLED_INTERRUPTION", 6, &error, boundary);
+            receipt.receipt["status"] = json!("interrupted");
+            receipt.receipt["interruption_boundary"] = json!(stage);
             receipt
         }
         _ => ResidentFailure::new("CHECKPOINT_IO", 4, error, boundary),
@@ -686,13 +694,18 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
             boundary,
         ));
     }
-    let receipt = export_resident_policy(path, &run).map_err(|error| match error {
+    let destination = output_parent.join(
+        path.file_name()
+            .ok_or_else(|| invalid("missing policy output filename", boundary))?,
+    );
+    let receipt = export_resident_policy(&destination, &run).map_err(|error| match error {
         PolicyError::Capacity => ResidentFailure::new("CAPACITY", 3, error, boundary),
         PolicyError::Io(error) => io_failure(error, boundary),
         _ => ResidentFailure::new("POLICY", 2, error, boundary),
     })?;
     let mut result = serde_json::to_value(receipt)
         .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
+    result["path"] = json!(path);
     result["selected_generation"] =
         json!(format!("gen-{:06}", recovered.receipt.identity.generation));
     result["recovery"] = json!(recovered.receipt);
@@ -711,7 +724,8 @@ fn free_space(path: &Path) -> io::Result<u64> {
 fn free_space(path: &Path) -> io::Result<u64> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let absolute = fs::canonicalize(path)?;
+    let mut path: Vec<u16> = absolute.as_os_str().encode_wide().collect();
     if path.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -163,6 +163,7 @@ fn terminal(error: &CodecError) -> bool {
         error,
         CodecError::Incompatible(_)
             | CodecError::DiskFloor { .. }
+            | CodecError::Interrupted { .. }
             | CodecError::Store(StoreError::Capacity { .. } | StoreError::Allocation)
     )
 }

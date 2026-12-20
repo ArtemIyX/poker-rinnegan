@@ -290,21 +290,24 @@ def run_recovery(evidence, source, executable, model_directory, reference=None):
         faults.append(dict(marker, before=third_before, after=checkpoint_inventory(third), selected_pass=120))
         # Exercise I/O refusal without manufacturing a real host-wide disk-full event.
         errors = {
-            "disk-full": "before-history-write:disk-full",
-            "short-write": "after-history-header:short-write",
-            "denied-rename": "before-generation-rename:denied-rename",
-            "failed-sync": "before-history-sync:failed-sync",
-            "pointer-replace": "before-pointer-replace",
+            "disk-full": ("before-history-write:disk-full", 4),
+            "short-write": ("after-history-header:short-write", 4),
+            "denied-rename": ("before-generation-rename:denied-rename", 4),
+            "failed-sync": ("before-history-sync:failed-sync", 4),
+            "pointer-replace": ("before-pointer-replace", 4),
+            "controlled-interruption": ("before-staging-sync:controlled-interruption", 6),
         }
-        for label, point in errors.items():
+        for label, (point, exit_code) in errors.items():
             branch = work / f"error-{label}"
             shutil.copytree(archive_a, branch)
             injected = os.environ.copy()
             injected["RINNEGAN_CHECKPOINT_ERRORPOINT"] = point
             failure = evidence.run(f"resident-error-{label}", (
                 executable, "resume", "--run", branch, "--additional-epochs", "48",
-            ), cwd=branch, env=injected, expected=4)
-            failure_receipt = v.object_receipt(failure.partition(": ")[2], "publication I/O refusal")
+            ), cwd=branch, env=injected, expected=exit_code)
+            failure_receipt = v.object_receipt(failure.partition(": ")[2], "publication refusal")
+            if exit_code == 6 and failure_receipt["status"] != "interrupted":
+                raise RuntimeError("controlled interruption is missing its final status")
             v.require_matching(failure_receipt["last_committed_pass"], 96, "failed save committed boundary")
             v.require_matching(failure_receipt["last_durable_pass"], 48, "failed save durable boundary")
             v.require_matching(failure_receipt["potential_lost_passes"], 48, "failed save lost-work exposure")

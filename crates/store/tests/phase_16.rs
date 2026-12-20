@@ -236,6 +236,27 @@ fn torn_publish() {
     let lock = WriterLock::acquire(run.path()).unwrap();
     let a = save(&lock, &store, None);
     step(&mut store);
+    let interrupted = publish_with_boundary(
+        &lock,
+        &store,
+        json!({"fixture":"phase16"}),
+        logical(&store),
+        Some(a.identity.clone()),
+        2,
+        FLOOR,
+        |_| Ok(u64::MAX),
+        |name| {
+            if name == "before-manifest-write" {
+                Err(CodecError::Interrupted {
+                    boundary: name.into(),
+                })
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(matches!(interrupted, Err(CodecError::Interrupted { .. })));
+    assert_eq!(load(run.path()).unwrap().receipt.identity, a.identity);
     let b = save(&lock, &store, Some(a.identity.clone()));
     step(&mut store);
     let c = save(&lock, &store, Some(b.identity.clone()));

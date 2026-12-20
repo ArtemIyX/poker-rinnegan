@@ -129,6 +129,11 @@ pub fn environment_boundary(name: &str) -> Result<(), CodecError> {
             .split_once(':')
             .unwrap_or((&specification, "io"));
         if point == name {
+            if failure == "controlled-interruption" {
+                return Err(CodecError::Interrupted {
+                    boundary: name.to_owned(),
+                });
+            }
             let kind = match failure {
                 "disk-full" => io::ErrorKind::StorageFull,
                 "short-write" => io::ErrorKind::WriteZero,

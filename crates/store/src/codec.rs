@@ -47,6 +47,8 @@ pub enum CodecError {
     Recovery(String),
     #[error("checkpoint disk floor: required {required}, available {available}")]
     DiskFloor { required: u64, available: u64 },
+    #[error("controlled checkpoint interruption at {boundary}")]
+    Interrupted { boundary: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

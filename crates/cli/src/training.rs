@@ -2,7 +2,7 @@
 use std::{
     fs::{self, File},
     io::{BufWriter, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -87,18 +87,31 @@ fn acquire_writer(run: &Path) -> Result<WriterLock, LifecycleError> {
     WriterLock::acquire(run).map_err(|error| crate::resident::native::lock_error(error).into())
 }
 
+// The platform's rename API needs a normalized absolute destination. On
+// Windows canonicalizing the existing parent also supplies its extended-length
+// path prefix, which protects long hashed artifact filenames during persistence.
+fn immutable_destination(path: &Path) -> Result<(PathBuf, PathBuf), LifecycleError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| ConfigError::invalid("missing output filename"))?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let destination = parent.join(name);
+    Ok((parent, destination))
+}
+
 /// Write one immutable trace or diagnostic. An interrupted writer may leave
 /// already-published evidence for a pass that was not checkpointed. Retry only
 /// accepts identical bytes from deterministic recomputation.
 pub(crate) fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), LifecycleError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
-    fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let (parent, destination) = immutable_destination(path)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&parent)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(path) {
+    match temporary.persist_noclobber(&destination) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
             if read_bounded(path, bytes.len())? == bytes {
@@ -116,11 +129,8 @@ pub(crate) fn write_new_exact(path: &Path, bytes: &[u8]) -> Result<(), Lifecycle
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), LifecycleError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| ConfigError::invalid("missing output parent"))?;
-    fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let (parent, destination) = immutable_destination(path)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&parent)?;
     {
         let mut writer = BufWriter::new(temporary.as_file_mut());
         serde_json::to_writer(&mut writer, value)?;
@@ -128,7 +138,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), Life
         writer.flush()?;
     }
     temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(path) {
+    match temporary.persist_noclobber(&destination) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
             // Compare retry output without allocating another serialized trace.
