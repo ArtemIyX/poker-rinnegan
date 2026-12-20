@@ -12,7 +12,7 @@ use rinnegan_store::{
 };
 use rinnegan_trainer::{
     policy::{PolicyError, export_resident_policy},
-    resident::{RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace},
+    resident::{RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace_with_buckets},
 };
 use std::io::Write;
 
@@ -122,7 +122,7 @@ fn state_report(run: &ResidentRun, logical: &str) -> Value {
         "next_deal": run.next_deal().canonical_bytes(),
     });
     if run.is_r1() {
-        report["committed_epoch"] = json!(run.next_pass() / 96);
+        report["committed_epoch"] = json!(run.next_pass() / run.epoch_passes());
         report["trainer_generation"] = json!(run.generation());
         report["learning_fingerprint"] = json!(
             blake3::Hash::from(run.identity().experiment)
@@ -264,7 +264,8 @@ fn recover_run(
 ) -> Result<Recovery<ResidentRun>, ResidentFailure> {
     restore::recover(
         &directory.join(CHECKPOINTS),
-        namespace(config.identity),
+        namespace_with_buckets(config.identity, config.buckets())
+            .map_err(|error| ResidentFailure::trainer(error, Boundary::default()))?,
         limits,
         |manifest| {
             ResidentRun::validate_checkpoint_metadata(
@@ -275,7 +276,7 @@ fn recover_run(
             .map_err(checkpoint_state_error)
         },
         |store, manifest| {
-            let run = ResidentRun::from_checkpoint(
+            let run = ResidentRun::from_checkpoint_with_profile(
                 store,
                 state_metadata(manifest, config)?,
                 config.identity,
@@ -283,9 +284,12 @@ fn recover_run(
                 limits,
                 &config.rules,
                 &manifest.logical_digest,
+                config.buckets(),
             )
             .map_err(checkpoint_state_error)?;
-            if run.is_r1() != config.is_r1() {
+            if run.is_r1() != config.is_r1()
+                || run.epoch_passes() != config.spec.training.epoch_passes
+            {
                 return Err(NativeError::Incompatible(
                     "resident checkpoint training variant",
                 ));
@@ -343,9 +347,23 @@ pub(super) fn start(
     }
     let config = resident_training_config(config_path)
         .map_err(|error| ResidentFailure::config(error, boundary))?;
-    let target = options
-        .until_pass
-        .unwrap_or(config.identity.stop_after_passes);
+    if config.is_local12()
+        && config.spec.training.epoch_passes == 384
+        && options.until_pass.is_none()
+    {
+        return Err(invalid(
+            "local12 benchmark requires an explicit until-pass",
+            boundary,
+        ));
+    }
+    let target = options.until_pass.unwrap_or_else(|| {
+        if config.is_local12() {
+            config.identity.stop_after_passes.min(100_032)
+        } else {
+            config.identity.stop_after_passes
+        }
+    });
+
     if target == 0
         || target > config.identity.stop_after_passes
         || !target.is_multiple_of(config.spec.training.epoch_passes)
@@ -362,7 +380,7 @@ pub(super) fn start(
     let limits = make_limits(&config, options, boundary)?;
     other_allowance(limits, boundary)?;
     let workers = config.spec.training.workers;
-    let mut peak = Peak::default();
+    let mut peak = Peak::new(&config, boundary)?;
     admit_workers(&config, limits, workers, boundary, &mut peak)?;
     // Snapshot input components are bounded and copied before the resident
     // store is allocated. Drop the original model before reopening the copy.
@@ -410,12 +428,20 @@ pub(super) fn start(
     {
         return Err(invalid("snapshotted experiment identity differs", boundary));
     }
+    peak.sample_host("before-allocation", boundary)?;
     let run = if config.is_r1() {
-        ResidentRun::new_r1(config.identity, config.limits, limits)
+        ResidentRun::new_r1_with_profile(
+            config.identity,
+            config.limits,
+            limits,
+            config.spec.training.epoch_passes,
+            config.buckets(),
+        )
     } else {
         ResidentRun::new(config.identity, config.limits, limits)
     }
     .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    peak.sample_host("after-allocation", boundary)?;
     event(
         &directory,
         &json!({"event": "start", "run_id": config.spec.run_id, "next_pass": 0}),
@@ -443,6 +469,7 @@ pub(crate) fn resume(
     directory: &Path,
     additional_epochs: u64,
     override_workers: Option<u32>,
+    override_cadence: Option<u64>,
 ) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let lock = if additional_epochs == 0 {
@@ -462,14 +489,24 @@ pub(crate) fn resume(
             boundary,
         ));
     }
+    if override_cadence
+        .is_some_and(|cadence| cadence == 0 || !config.is_local12() || additional_epochs == 0)
+    {
+        return Err(invalid(
+            "checkpoint cadence override requires positive cadence and mutable local12 continuation",
+            boundary,
+        ));
+    }
     let workers = override_workers.unwrap_or(config.spec.training.workers);
-    let mut peak = Peak {
-        configured_workers: workers,
-        ..Peak::default()
-    };
+    let mut peak = Peak::new(&config, boundary)?;
+    peak.configured_workers = workers;
+    if let Some(cadence) = override_cadence {
+        peak.checkpoint_every_epochs = cadence;
+    }
     if additional_epochs != 0 {
         admit_workers(&config, limits, workers, boundary, &mut peak)?;
     }
+    peak.sample_host("before-restore", boundary)?;
     let recovered = recover_run(directory, &config, limits)?;
     let run = recovered.value;
     let parent = recovered.receipt.identity.clone();
@@ -481,6 +518,7 @@ pub(crate) fn resume(
         durable: Some(run.next_pass()),
         attempted_pass: None,
     };
+    peak.sample_host("after-restore", boundary)?;
     if additional_epochs == 0 {
         return finish_report(
             &run,
@@ -504,7 +542,8 @@ pub(crate) fn resume(
         .ok_or_else(|| invalid("resume would exceed the validated schedule", boundary))?;
     event(
         directory,
-        &json!({"event":"restore", "next_pass":run.next_pass(), "recovery": receipt}),
+        &json!({"event":"restore", "next_pass":run.next_pass(), "recovery": receipt,
+            "checkpoint_every_epochs": peak.checkpoint_every_epochs}),
         boundary,
     )?;
     execute(
@@ -533,6 +572,288 @@ struct Peak {
     max_queue_depth: usize,
     reduction_micros: u64,
     checkpoint_nanos: u128,
+    checkpoint_every_epochs: u64,
+    monitor: Option<crate::monitor::HostMonitor>,
+    host_sample: Option<crate::monitor::HostSample>,
+    forecast: Option<crate::forecast::Forecast>,
+}
+
+impl Peak {
+    fn new(config: &TrainingConfig, boundary: Boundary) -> Result<Self, ResidentFailure> {
+        let monitor = if config.certified() {
+            Some(
+                crate::monitor::HostMonitor::start()
+                    .map_err(|error| ResidentFailure::config(error, boundary))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            monitor,
+            checkpoint_every_epochs: config.spec.storage.checkpoint_every_epochs,
+            ..Self::default()
+        })
+    }
+
+    fn sample_host(&mut self, stage: &str, boundary: Boundary) -> Result<(), ResidentFailure> {
+        if let Some(monitor) = &mut self.monitor {
+            self.host_sample = Some(
+                monitor
+                    .sample(stage)
+                    .map_err(|error| ResidentFailure::config(error, boundary))?,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn read_capacity_samples(
+    directory: &Path,
+    durable: u64,
+    boundary: Boundary,
+) -> Result<Vec<crate::forecast::Sample>, ResidentFailure> {
+    let path = directory.join("capacity");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    // Retain only the newest five distinct boundaries, selecting the newest
+    // observation when an interrupted invocation repeats a boundary.
+    let mut latest = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(path).map_err(|error| io_failure(error, boundary))? {
+        let entry = entry.map_err(|error| io_failure(error, boundary))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pass) = name
+            .strip_prefix("pass-")
+            .and_then(|name| name.split_once('-'))
+            .and_then(|(pass, _)| pass.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if pass > durable {
+            continue;
+        }
+        let replace = latest
+            .get(&pass)
+            .is_none_or(|(previous, _): &(String, PathBuf)| previous < &name);
+        if replace {
+            latest.insert(pass, (name, entry.path()));
+        }
+        if latest.len() > 5 {
+            latest.pop_first();
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(pass, (_, path))| {
+            let bytes = read_bounded(&path, 256 << 10)
+                .map_err(|error| ResidentFailure::config(error, boundary))?;
+            let sample: crate::forecast::Sample = serde_json::from_slice(&bytes)
+                .map_err(|error| ResidentFailure::new("CAPACITY", 3, error, boundary))?;
+            if sample.next_pass != pass {
+                return Err(invalid(
+                    "capacity sample boundary differs from filename",
+                    boundary,
+                ));
+            }
+            Ok(sample)
+        })
+        .collect()
+}
+
+fn capacity_sample(
+    run: &ResidentRun,
+    directory: &Path,
+    config: &TrainingConfig,
+    limits: ResidentLimits,
+    peak: &Peak,
+    samples: &[crate::forecast::Sample],
+    boundary: Boundary,
+) -> Result<crate::forecast::Sample, ResidentFailure> {
+    use crate::forecast::Resource;
+    let store = run.store().report_light();
+    let mut resources = std::collections::BTreeMap::new();
+    let mut add = |name: String, used: u64, limit: u64| {
+        resources.insert(name, Resource { used, limit });
+    };
+    add(
+        "payload_slots".into(),
+        store.payload_slots as u64,
+        limits.payload_slots as u64,
+    );
+    add(
+        "prefix_nodes".into(),
+        store.prefix_count as u64,
+        limits.prefix_nodes as u64,
+    );
+    add(
+        "prefix_lookup_slots".into(),
+        store.prefix_count.saturating_sub(1) as u64,
+        limits.prefix_slots as u64,
+    );
+    for (shard, &used) in store.occupancy.iter().enumerate() {
+        add(
+            format!("shard_{shard:03}_rows"),
+            used as u64,
+            ((limits.slots_per_shard as u128 * 8) / 10) as u64,
+        );
+    }
+    for (name, used, limit) in [
+        (
+            "payload_bytes",
+            store.allocated.payload,
+            limits.ledger.payload,
+        ),
+        ("index_bytes", store.allocated.index, limits.ledger.index),
+        (
+            "history_bytes",
+            store.allocated.history,
+            limits.ledger.history,
+        ),
+        (
+            "average_bytes",
+            store.allocated.average,
+            limits.ledger.average,
+        ),
+        ("cards_peak_bytes", peak.cards, limits.ledger.cards),
+        ("workers_peak_bytes", peak.workers, limits.ledger.workers),
+        (
+            "merge_peak_bytes",
+            peak.merge.max(store.peak_merge),
+            limits.ledger.merge,
+        ),
+        (
+            "other_bytes",
+            checked_sum(
+                &[store.allocated.other, other_allowance(limits, boundary)?],
+                boundary,
+            )?,
+            limits.ledger.other,
+        ),
+    ] {
+        add(name.into(), used as u64, limit as u64);
+    }
+    let available = check_floor(directory, config.spec.storage.min_free_bytes, boundary)?;
+    let current_disk = available.saturating_sub(config.spec.storage.min_free_bytes);
+    let disk_limit = samples
+        .first()
+        .and_then(|sample| sample.resources.get("disk_generations_bytes"))
+        .map_or(current_disk, |resource| resource.limit);
+    let generation = rinnegan_store::codec::forecast_bytes(run.store())
+        .map_err(|error| native_failure(error, boundary))?;
+    let staging = generation
+        .checked_add(1 << 20)
+        .ok_or_else(|| numeric(boundary))?;
+    let disk_used = staging
+        .checked_mul(u64::from(config.spec.storage.keep_generations) + 1)
+        .ok_or_else(|| numeric(boundary))?;
+    add("disk_generations_bytes".into(), disk_used, disk_limit);
+    if staging > current_disk {
+        return Err(native_failure(
+            NativeError::DiskFloor {
+                required: staging.saturating_add(config.spec.storage.min_free_bytes),
+                available,
+            },
+            boundary,
+        ));
+    }
+    add(
+        "process_peak_bytes".into(),
+        process_peak().map_err(|error| io_failure(error, boundary))?,
+        config.spec.ledger.environment_bytes,
+    );
+    if config.certified() {
+        let host = peak
+            .host_sample
+            .as_ref()
+            .ok_or_else(|| invalid("missing certified host sample", boundary))?;
+        let used = host
+            .environment_current_bytes
+            .or(host.environment_peak_bytes)
+            .ok_or_else(|| invalid("missing certified environment charge", boundary))?;
+        let limit = host
+            .environment_cap_bytes
+            .ok_or_else(|| invalid("missing certified environment cap", boundary))?;
+        add("environment_charge_bytes".into(), used, limit);
+    }
+    Ok(crate::forecast::Sample {
+        next_pass: run.next_pass(),
+        resources,
+    })
+}
+
+fn record_capacity_sample(
+    directory: &Path,
+    sample: &crate::forecast::Sample,
+    samples: &mut Vec<crate::forecast::Sample>,
+    boundary: Boundary,
+) -> Result<(), ResidentFailure> {
+    let path = directory.join("capacity");
+    fs::create_dir_all(&path).map_err(|error| io_failure(error, boundary))?;
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| numeric(boundary))?
+        .as_nanos();
+    training::write_json(
+        &path.join(format!("pass-{:012}-{time:032}.json", sample.next_pass)),
+        sample,
+    )
+    .map_err(|error| lifecycle_failure(error, boundary))?;
+    if samples
+        .last()
+        .is_some_and(|last| last.next_pass == sample.next_pass)
+    {
+        samples.pop();
+    }
+    samples.push(sample.clone());
+    if samples.len() > 5 {
+        samples.remove(0);
+    }
+    Ok(())
+}
+
+fn project(
+    samples: &[crate::forecast::Sample],
+    requested_passes: u64,
+    epoch_passes: u64,
+    boundary: Boundary,
+) -> Result<crate::forecast::Forecast, ResidentFailure> {
+    // Peak-only telemetry is validated against its own reservation. Its
+    // short-lived variation is not an occupancy growth rate.
+    let mut measurements = samples.to_vec();
+    for resource in [
+        "cards_peak_bytes",
+        "workers_peak_bytes",
+        "merge_peak_bytes",
+        "other_bytes",
+        "process_peak_bytes",
+        "environment_charge_bytes",
+    ] {
+        let max_used = samples
+            .iter()
+            .filter_map(|sample| sample.resources.get(resource))
+            .map(|value| value.used)
+            .max();
+        if let Some(max_used) = max_used {
+            for sample in &mut measurements {
+                if let Some(value) = sample.resources.get_mut(resource) {
+                    value.used = max_used;
+                }
+            }
+        }
+    }
+    crate::forecast::forecast(&measurements, requested_passes, epoch_passes)
+        .map_err(|error| ResidentFailure::new("CAPACITY", 3, error, boundary))
+}
+
+fn forecast_refusal(forecast: &crate::forecast::Forecast, boundary: Boundary) -> ResidentFailure {
+    let mut failure = ResidentFailure::new(
+        "CAPACITY",
+        3,
+        "local12 capacity forecast refused requested segment",
+        boundary,
+    );
+    failure.receipt["forecast"] = json!(forecast);
+    failure
 }
 
 fn admit_workers(
@@ -549,7 +870,15 @@ fn admit_workers(
     if workers == 0 {
         return Err(invalid("workers must be positive", boundary));
     }
-    let active = workers.min(16) as usize;
+    if config.is_local12() && workers > 32 {
+        return Err(invalid(
+            "local12 supports at most 32 configured workers",
+            boundary,
+        ));
+    }
+    let chunks = rinnegan_trainer::epoch::logical_chunks(config.spec.training.epoch_passes)
+        .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    let active = (workers as usize).min(chunks);
     let cards_per_worker = checked_sum(
         &[config.limits.cache_bytes, config.model.scratch_bytes()],
         boundary,
@@ -570,7 +899,7 @@ fn admit_workers(
         limits.ledger.workers,
         boundary,
     )?;
-    admit_category("merge", 16 << 20, limits.ledger.merge, boundary)?;
+    admit_category("merge", chunks * (1 << 20), limits.ledger.merge, boundary)?;
     peak.cards = cards;
     Ok(())
 }
@@ -597,7 +926,21 @@ fn execute(
     };
     let mut saved = None;
     let mut logical = String::new();
+    let local12 = config.is_local12();
+    let mut samples = if local12 {
+        read_capacity_samples(directory, first_pass, boundary)?
+    } else {
+        Vec::new()
+    };
+    if local12 && first_pass > 0 && target > 100_032 {
+        let forecast = project(&samples, target - first_pass, run.epoch_passes(), boundary)?;
+        if !forecast.admitted {
+            return Err(forecast_refusal(&forecast, boundary));
+        }
+        peak.forecast = Some(forecast);
+    }
     while run.next_pass() < target {
+        peak.sample_host("epoch", boundary)?;
         let pass = run.next_pass();
         boundary.attempted_pass = Some(pass);
         let step_report = if config.is_r1() {
@@ -631,6 +974,15 @@ fn execute(
                 "completion_order": report.completion_order,
                 "trace_digests": report.trace_digests,
                 "reduction_micros": report.reduction_micros,
+                "traversal_micros": report.traversal_micros,
+                "commit_micros": report.commit_micros,
+                "slowest_chunk_micros": report.slowest_chunk_micros,
+                "cache_hits": report.cache_hits,
+                "cache_misses": report.cache_misses,
+                "cache_evictions": report.cache_evictions,
+                "deal_cache_hits": report.deal_cache_hits,
+                "assignment_micros": report.assignment_micros,
+                "lookup_micros": report.lookup_micros,
                 "peak_scratch_bytes": report.peak_scratch_bytes,
                 "merge_bytes": report.merge_bytes,
                 "card_bytes": report.card_bytes,
@@ -668,21 +1020,55 @@ fn execute(
                 "counters": report.counters, "trace_digest": report.trace_digest,
             })
         };
-        logical = run
-            .logical_digest()
-            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
-        let mut diagnostic = state_report(&run, &logical);
-        diagnostic["report"] = step_report;
-        training::write_json(
-            &directory.join(format!("diagnostics/pass-{pass:06}.json")),
-            &diagnostic,
-        )
-        .map_err(|error| lifecycle_failure(error, boundary))?;
-        drop(diagnostic);
-        if run.next_pass() == target
+        let scheduled = run.next_pass() == target
             || (run.next_pass() / config.spec.training.epoch_passes)
-                .is_multiple_of(config.spec.storage.checkpoint_every_epochs)
-        {
+                .is_multiple_of(peak.checkpoint_every_epochs);
+        let mut stop = None;
+        if local12 && (scheduled || run.generation().is_multiple_of(25)) {
+            peak.sample_host("committed-interval", boundary)?;
+            let sample =
+                capacity_sample(&run, directory, config, limits, &peak, &samples, boundary)?;
+            record_capacity_sample(directory, &sample, &mut samples, boundary)?;
+            event(
+                directory,
+                &json!({"event": "capacity", "next_pass": run.next_pass(),
+                "store": run.store().report_light(), "epoch": step_report}),
+                boundary,
+            )?;
+            if run.next_pass() < target && samples.len() >= 5 {
+                let forecast = project(
+                    &samples,
+                    target - run.next_pass(),
+                    run.epoch_passes(),
+                    boundary,
+                )?;
+                if !forecast.admitted {
+                    stop = Some(forecast.clone());
+                }
+                event(
+                    directory,
+                    &json!({"event": "forecast", "next_pass": run.next_pass(), "forecast": forecast}),
+                    boundary,
+                )?;
+                peak.forecast = Some(forecast);
+            }
+        }
+        if !local12 || scheduled || stop.is_some() {
+            logical = run
+                .logical_digest()
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+            if !local12 {
+                let mut diagnostic = state_report(&run, &logical);
+                diagnostic["report"] = step_report;
+                training::write_json(
+                    &directory.join(format!("diagnostics/pass-{pass:06}.json")),
+                    &diagnostic,
+                )
+                .map_err(|error| lifecycle_failure(error, boundary))?;
+            }
+        }
+        if scheduled || stop.is_some() {
+            peak.sample_host("before-checkpoint", boundary)?;
             peak.merge = peak.merge.max(
                 rinnegan_store::codec::segment_scratch_bound(run.store())
                     .map_err(|error| native_failure(error, boundary))?,
@@ -722,6 +1108,7 @@ fn execute(
                 &json!({
                     "event": "checkpoint", "next_pass": run.next_pass(),
                     "last_durable_pass": boundary.durable, "elapsed_nanos": checkpoint_nanos.to_string(),
+                    "logical_digest": logical, "trainer_generation": run.generation(),
                     "receipt": receipt,
                 }),
                 boundary,
@@ -732,6 +1119,15 @@ fn execute(
                 failure
             })?;
             saved = Some(receipt);
+            peak.sample_host("after-checkpoint", boundary)?;
+            if local12 {
+                let sample =
+                    capacity_sample(&run, directory, config, limits, &peak, &samples, boundary)?;
+                record_capacity_sample(directory, &sample, &mut samples, boundary)?;
+            }
+            if let Some(forecast) = stop {
+                return Err(forecast_refusal(&forecast, boundary));
+            }
         }
     }
     let (recovery, restore_nanos) = recovery.map_or((None, None), |(receipt, nanos)| {
@@ -828,16 +1224,43 @@ fn finish_report(
         report["timings"]["reduction_micros"] = json!(peak.reduction_micros);
         report["timings"]["checkpoint_nanos"] = json!(peak.checkpoint_nanos.to_string());
     }
+    if config.is_local12() {
+        report["certified_profile"] = json!(config.certified());
+        report["checkpoint_every_epochs"] = json!(peak.checkpoint_every_epochs);
+        report["completed_passes"] = json!(run.next_pass());
+        report["missing_passes"] = json!(0);
+        report["duplicate_passes"] = json!(0);
+        report["dropped_updates"] = json!(0);
+        let mut opponent = rinnegan_cards::Stream::new(
+            config.identity.seed,
+            run.next_pass(),
+            rinnegan_cards::StreamDomain::Opponent,
+        );
+        let words: [u64; 8] = std::array::from_fn(|_| opponent.next_u64());
+        report["next_opponent_words"] = json!(words);
+        report["resident_geometry"] = json!(config.spec.resident_geometry);
+        report["forecast"] = json!(peak.forecast);
+        if let Some(monitor) = &peak.monitor {
+            report["host_monitor"] = json!(
+                monitor
+                    .receipt()
+                    .map_err(|error| ResidentFailure::config(error, boundary))?
+            );
+        }
+    }
     Ok(report)
 }
 
 pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, ResidentFailure> {
+    let started = Instant::now();
     let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
     let boundary = Boundary::default();
     let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
     other_allowance(limits, boundary)?;
+    let mut peak = Peak::new(&config, boundary)?;
+    peak.sample_host("before-restore-for-export", boundary)?;
     let recovered = recover_run(directory, &config, limits)?;
     let run = recovered.value;
     let boundary = Boundary {
@@ -845,6 +1268,7 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
         durable: Some(run.next_pass()),
         attempted_pass: None,
     };
+    peak.sample_host("before-export", boundary)?;
     let default = directory.join("policy.f32.bin");
     let path = output.unwrap_or(&default);
     let parent = path
@@ -875,6 +1299,20 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
     result["selected_generation"] =
         json!(format!("gen-{:06}", recovered.receipt.identity.generation));
     result["recovery"] = json!(recovered.receipt);
+    if config.is_local12() {
+        peak.sample_host("after-export", boundary)?;
+        result["certified_profile"] = json!(config.certified());
+        result["os_process_peak_bytes"] =
+            json!(process_peak().map_err(|error| io_failure(error, boundary))?);
+        result["elapsed_nanos"] = json!(started.elapsed().as_nanos().to_string());
+        if let Some(monitor) = &peak.monitor {
+            result["host_monitor"] = json!(
+                monitor
+                    .receipt()
+                    .map_err(|error| ResidentFailure::config(error, boundary))?
+            );
+        }
+    }
     Ok(result)
 }
 

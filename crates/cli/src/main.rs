@@ -75,6 +75,9 @@ enum Command {
         /// Override physical workers for mutable R1 continuation.
         #[arg(long)]
         workers: Option<u32>,
+        /// Override checkpoint cadence for this mutable local12 invocation.
+        #[arg(long)]
+        checkpoint_every_epochs: Option<u64>,
     },
     /// Export the current policy from a committed checkpoint.
     Export {
@@ -221,10 +224,12 @@ fn main() -> ExitCode {
             run,
             additional_epochs,
             workers,
-        } => write_lifecycle(rinnegan_cli::training::resume_with_workers(
+            checkpoint_every_epochs,
+        } => write_lifecycle(rinnegan_cli::training::resume_with_options(
             &run,
             additional_epochs,
             workers,
+            checkpoint_every_epochs,
         )),
         Command::Export {
             run,

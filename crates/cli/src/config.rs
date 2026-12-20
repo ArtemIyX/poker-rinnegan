@@ -15,7 +15,10 @@ use thiserror::Error;
 
 use crate::{
     limits::{BudgetLedger, HostLimits},
-    manifest::{self, ArtifactIdentity, GameSpec, RunSpec, Schedule, StorageSpec, TrainingSpec},
+    manifest::{
+        self, ArtifactIdentity, GameSpec, ResidentGeometry, RunSpec, Schedule, StorageSpec,
+        TrainingSpec,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -66,6 +69,8 @@ struct RawConfig {
     training: RawTraining,
     memory: RawMemory,
     storage: RawStorage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resident_geometry: Option<ResidentGeometry>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -213,7 +218,16 @@ pub fn resolve_config(path: &Path, host: &HostLimits) -> Result<RunSpec, ConfigE
 /// Actual CLI preflight; reject malformed input before probing host capacity.
 pub fn doctor_config(path: &Path) -> Result<RunSpec, ConfigError> {
     let config = prepare(path)?;
-    config.admit(&HostLimits::detect()?)
+    if config
+        .raw
+        .resident_geometry
+        .is_some_and(|geometry| geometry.certified)
+    {
+        let host = crate::monitor::HostMonitor::admit(&config.ledger)?;
+        config.resolve_artifact(&host)
+    } else {
+        config.admit(&HostLimits::detect()?)
+    }
 }
 
 /// Inputs to the card artifact lifecycle. Admission is independent of the
@@ -327,6 +341,20 @@ impl TrainingConfig {
     pub(crate) fn is_r1(&self) -> bool {
         self.spec.training.variant == "R1"
     }
+
+    pub(crate) fn is_local12(&self) -> bool {
+        self.spec.profile == "local12"
+    }
+
+    pub(crate) fn certified(&self) -> bool {
+        self.spec
+            .resident_geometry
+            .is_some_and(|geometry| geometry.certified)
+    }
+
+    pub(crate) fn buckets(&self) -> [u16; 3] {
+        self.spec.buckets.map(|value| value as u16)
+    }
 }
 
 fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig, ConfigError> {
@@ -344,15 +372,32 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         && raw.storage.checkpoint_every_epochs == 1
         && raw.storage.keep_generations == 2
         && config.ledger.shards == 4;
-    if raw.profile != "micro" || !(r0 || r1) {
+    let local12 = allow_r1
+        && raw.profile == "local12"
+        && raw.resident_geometry.is_some()
+        && raw.training.variant == "R1"
+        && matches!(raw.training.epoch_passes, 96 | 384)
+        && raw.training.logical_chunk == 6
+        && raw.training.workers <= 32
+        && raw.storage.keep_generations == 2
+        && config.ledger.shards == 256;
+    if !(local12 || raw.profile == "micro" && (r0 || r1)) {
         return Err(ConfigError::invalid(if allow_r1 {
-            "resident training requires micro R0 or the 96-pass micro R1 schedule"
+            "resident training requires micro R0, micro R1 or an explicit local12 geometry"
         } else {
             "reference training requires micro R0, one worker and one pass per epoch"
         }));
     }
-    let host = HostLimits::detect()?;
-    config.ledger.admit(&host)?;
+    let host = if raw
+        .resident_geometry
+        .is_some_and(|geometry| geometry.certified)
+    {
+        crate::monitor::HostMonitor::admit(&config.ledger)?
+    } else {
+        let host = HostLimits::detect()?;
+        config.ledger.admit(&host)?;
+        host
+    };
 
     let reservations = &config.ledger.reservations;
     let bytes = |n: u64| {
@@ -369,9 +414,9 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         .ok_or_else(|| ConfigError::invalid("map reservation overflow"))?;
     let artifact_spec = ArtifactSpec {
         seed: raw.seed,
-        buckets: [4; 3],
-        training_count: 128,
-        held_out_count: 32,
+        buckets: raw.abstraction.buckets.map(|value| value as u16),
+        training_count: if local12 { 10_000 } else { 128 },
+        held_out_count: if local12 { 2_000 } else { 32 },
         card_budget_bytes: bytes(reservations.cards_bytes)?,
     };
     let manifest_path = config.directory.join(&raw.abstraction.artifact);
@@ -390,6 +435,18 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
     limits.max_slots = limits
         .max_slots
         .min(bytes(reservations.payload_bytes)? / size_of::<f64>());
+    if let Some(geometry) = raw.resident_geometry {
+        limits.max_slots = geometry.payload_slots;
+        limits.max_rows = geometry
+            .slots_per_shard
+            .checked_mul(config.ledger.shards as usize)
+            .ok_or_else(|| ConfigError::invalid("resident row capacity overflow"))?;
+        limits.map_bytes = bytes(reservations.other_bytes)?;
+        // Reserve cache space for the largest supported worker cohort, regardless
+        // of the physical worker override used by a particular invocation.
+        limits.cache_bytes =
+            ((cache_budget / 32).saturating_sub(model.scratch_bytes())).min(limits.cache_bytes);
+    }
 
     // Snapshot config paths point only into the run or its containing directory.
     // These display/storage paths do not alter the experiment fingerprint.
@@ -575,6 +632,40 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
         scheduled_checkpoints: epochs / raw.storage.checkpoint_every_epochs,
     };
     let ledger = raw.memory.ledger()?;
+    if let Some(geometry) = raw.resident_geometry {
+        if raw.profile != "local12"
+            || raw.training.variant != "R1"
+            || !matches!(raw.training.epoch_passes, 96 | 384)
+            || raw.training.logical_chunk != 6
+            || ledger.shards != 256
+            || ledger.max_load != 0.8
+            || raw.training.workers > 32
+            || [
+                geometry.payload_slots,
+                geometry.slots_per_shard,
+                geometry.prefix_nodes,
+                geometry.prefix_slots,
+            ]
+            .contains(&0)
+            || geometry.prefix_slots < geometry.prefix_nodes
+        {
+            return Err(ConfigError::invalid(
+                "invalid local12 resident geometry or schedule",
+            ));
+        }
+        let gib = 1u64 << 30;
+        if geometry.certified
+            && (ledger.environment_bytes != 48 * gib
+                || ledger.internal_bytes != 40 * gib
+                || ledger.reservations.as_array() != [16, 10, 4, 2, 2, 2, 2, 2].map(|n| n * gib)
+                || raw.storage.min_free_gib < 50
+                || raw.seed != 17)
+        {
+            return Err(ConfigError::invalid(
+                "certified local12 requires seed 17, the 40/48 GiB ledger and 50 GiB disk floor",
+            ));
+        }
+    }
     Ok(ValidatedConfig {
         raw,
         rules,
@@ -595,6 +686,10 @@ fn parse_toml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ConfigE
 impl ValidatedConfig {
     fn admit(self, host: &HostLimits) -> Result<RunSpec, ConfigError> {
         self.ledger.admit(host)?;
+        self.resolve_artifact(host)
+    }
+
+    fn resolve_artifact(self, host: &HostLimits) -> Result<RunSpec, ConfigError> {
         let artifact = match fs::read(self.directory.join(&self.raw.abstraction.artifact)) {
             Ok(bytes) => ArtifactIdentity {
                 path: self.raw.abstraction.artifact.clone(),
@@ -627,7 +722,11 @@ impl ValidatedConfig {
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
                 learning_fingerprint: None,
-                fingerprint_schema: manifest::FINGERPRINT_SCHEMA,
+                fingerprint_schema: if raw.resident_geometry.is_some() {
+                    4
+                } else {
+                    manifest::FINGERPRINT_SCHEMA
+                },
                 chance: rinnegan_cards::CHANCE_IDENTITY,
                 rules_fingerprint: self.rules.fingerprint().to_string(),
                 game: GameSpec {
@@ -659,6 +758,7 @@ impl ValidatedConfig {
                 ledger: self.ledger,
                 schedule: self.schedule,
                 host: host.clone(),
+                resident_geometry: raw.resident_geometry,
                 storage: StorageSpec {
                     mode: raw.storage.mode,
                     run_root: raw.storage.run_root,
@@ -678,6 +778,69 @@ impl ValidatedConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local12_layout_and_execution_identity_are_separate_from_learning() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+        let host = HostLimits::new(40 << 30, 48 << 30);
+        let spec = |config: ValidatedConfig| {
+            config
+                .into_spec(
+                    &host,
+                    ArtifactIdentity {
+                        path: "fixture".into(),
+                        status: "verified",
+                        digest: Some("card-model".into()),
+                    },
+                )
+                .unwrap()
+        };
+        let original = spec(prepare(&fixtures.join("local12-pilot.toml")).unwrap());
+        for layout in [
+            rinnegan_store::ActionLayoutKind::Wide,
+            rinnegan_store::ActionLayoutKind::Occupied,
+        ] {
+            let mut config = prepare(&fixtures.join("local12-pilot.toml")).unwrap();
+            let geometry = config.raw.resident_geometry.as_mut().unwrap();
+            geometry.action_layout = layout;
+            geometry.payload_slots /= 2;
+            config.raw.training.workers = 8;
+            config.raw.storage.checkpoint_every_epochs = 500;
+            let changed = spec(config);
+            assert_eq!(changed.learning_fingerprint, original.learning_fingerprint);
+            assert_ne!(
+                changed.experiment_fingerprint,
+                original.experiment_fingerprint
+            );
+        }
+        let mut schedule = prepare(&fixtures.join("local12-benchmark.toml")).unwrap();
+        schedule.raw.training.stop_after_passes = 10_000_128;
+        let changed = spec(schedule);
+        let mut same_horizon = prepare(&fixtures.join("local12-pilot.toml")).unwrap();
+        same_horizon.raw.training.stop_after_passes = 10_000_128;
+        assert!(original.learning_fingerprint.is_some());
+        assert_ne!(
+            changed.learning_fingerprint,
+            spec(same_horizon).learning_fingerprint
+        );
+        let legacy = prepare(&fixtures.join("local12.toml"))
+            .unwrap()
+            .into_spec(
+                &host,
+                ArtifactIdentity {
+                    path: "fixture".into(),
+                    status: "pending",
+                    digest: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy.fingerprint_schema, 3);
+        assert_eq!(
+            legacy.experiment_fingerprint,
+            "cca3bd4531ece0cd1c584781920222c3db1bd831adbcbf034a7346384b9b1ce0"
+        );
+        assert!(legacy.learning_fingerprint.is_none());
+    }
 
     #[test]
     fn offline_card_stage_preserves_full_profile_admission() {

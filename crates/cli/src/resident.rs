@@ -241,7 +241,14 @@ fn make_limits(
         defaults.prefix_nodes = 16_384;
         defaults.prefix_slots = 32_768;
     }
-    Ok(ResidentLimits {
+    if let Some(geometry) = config.spec.resident_geometry {
+        defaults.payload_slots = geometry.payload_slots;
+        defaults.slots_per_shard = geometry.slots_per_shard;
+        defaults.prefix_nodes = geometry.prefix_nodes;
+        defaults.prefix_slots = geometry.prefix_slots;
+        defaults.action_layout = geometry.action_layout;
+    }
+    let resident = ResidentLimits {
         ledger,
         shard_count: usize::try_from(config.spec.ledger.shards).map_err(|_| numeric(boundary))?,
         payload_slots: options.payload_slots.unwrap_or(defaults.payload_slots),
@@ -250,7 +257,16 @@ fn make_limits(
         prefix_slots: options.prefix_slots.unwrap_or(defaults.prefix_slots),
         max_depth: config.limits.max_path,
         ..defaults
-    })
+    };
+    if config.is_local12() {
+        let required = resident
+            .required_allocations()
+            .map_err(|error| ResidentFailure::store(error, boundary))?;
+        ledger
+            .check(required)
+            .map_err(|error| ResidentFailure::store(error, boundary))?;
+    }
+    Ok(resident)
 }
 
 /// Copy a bounded immutable input into a private file before decode. The bound

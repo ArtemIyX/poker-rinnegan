@@ -1,5 +1,6 @@
 use rinnegan_cards::ChanceIdentity;
-use serde::Serialize;
+use rinnegan_store::ActionLayoutKind;
+use serde::{Deserialize, Serialize};
 
 use crate::limits::{BudgetLedger, HostLimits};
 
@@ -31,6 +32,8 @@ pub struct RunSpec {
     pub(crate) schedule: Schedule,
     pub(crate) host: HostLimits,
     pub(crate) storage: StorageSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resident_geometry: Option<ResidentGeometry>,
 }
 
 impl RunSpec {
@@ -97,6 +100,17 @@ pub struct Schedule {
     pub scheduled_checkpoints: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentGeometry {
+    pub payload_slots: usize,
+    pub slots_per_shard: usize,
+    pub prefix_nodes: usize,
+    pub prefix_slots: usize,
+    pub action_layout: ActionLayoutKind,
+    pub certified: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StorageSpec {
     pub(crate) mode: String,
@@ -115,15 +129,15 @@ pub(crate) fn fingerprint(spec: &RunSpec) -> String {
 }
 
 pub(crate) fn learning_fingerprint(spec: &RunSpec) -> Option<String> {
-    (spec.profile == "micro"
-        && spec.training.variant == "R1"
-        && spec.training.epoch_passes == 96
-        && spec.training.logical_chunk == 6)
-        .then(|| {
-            blake3::hash(&identity_bytes(spec, true))
-                .to_hex()
-                .to_string()
-        })
+    let supported = (spec.profile == "micro" && spec.training.epoch_passes == 96)
+        || (spec.profile == "local12"
+            && spec.resident_geometry.is_some()
+            && matches!(spec.training.epoch_passes, 96 | 384));
+    (supported && spec.training.variant == "R1" && spec.training.logical_chunk == 6).then(|| {
+        blake3::hash(&identity_bytes(spec, true))
+            .to_hex()
+            .to_string()
+    })
 }
 
 fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
@@ -135,7 +149,11 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
     if learning {
         hash.extend_from_slice(b"rinnegan-learning-r1\0");
         hash.extend_from_slice(&1u32.to_le_bytes());
-        string(&mut hash, rinnegan_trainer::epoch::R1_CONTRACT);
+        string(
+            &mut hash,
+            rinnegan_trainer::epoch::contract(spec.training.epoch_passes)
+                .expect("validated R1 schedule"),
+        );
     } else {
         hash.extend_from_slice(b"rinnegan-experiment\0");
         hash.extend_from_slice(&spec.fingerprint_schema.to_le_bytes());
@@ -195,6 +213,23 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         hash.extend_from_slice(&spec.storage.keep_generations.to_le_bytes());
         hash.extend_from_slice(&spec.storage.checkpoint_every_epochs.to_le_bytes());
         hash.extend_from_slice(&spec.storage.min_free_bytes.to_le_bytes());
+        if let Some(geometry) = spec.resident_geometry {
+            string(&mut hash, "resident-geometry-v1");
+            for value in [
+                geometry.payload_slots,
+                geometry.slots_per_shard,
+                geometry.prefix_nodes,
+                geometry.prefix_slots,
+            ] {
+                hash.extend_from_slice(&(value as u64).to_le_bytes());
+            }
+            hash.push(match geometry.action_layout {
+                ActionLayoutKind::Wide => 0,
+                ActionLayoutKind::Compact => 1,
+                ActionLayoutKind::Occupied => 2,
+            });
+            hash.push(u8::from(geometry.certified));
+        }
     }
     let chance = spec.chance;
     for value in [

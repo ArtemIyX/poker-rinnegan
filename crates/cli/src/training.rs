@@ -11,7 +11,7 @@ use rinnegan_trainer::{
     SerialRun, TrainError,
     digest::logical_digest,
     micro_io::{load_checkpoint, load_checkpoint_with_receipt, save_checkpoint},
-    policy::{export_policy, load_policy},
+    policy::export_policy,
     simulate::play as simulate_play,
 };
 use serde::Serialize;
@@ -351,12 +351,28 @@ pub fn resume_with_workers(
     additional_epochs: u64,
     workers: Option<u32>,
 ) -> Result<Value, LifecycleError> {
+    resume_with_options(directory, additional_epochs, workers, None)
+}
+
+pub fn resume_with_options(
+    directory: &Path,
+    additional_epochs: u64,
+    workers: Option<u32>,
+    checkpoint_every_epochs: Option<u64>,
+) -> Result<Value, LifecycleError> {
     if crate::resident::native::is_native(directory)? {
         return Ok(crate::resident::native::resume(
             directory,
             additional_epochs,
             workers,
+            checkpoint_every_epochs,
         )?);
+    }
+    if checkpoint_every_epochs.is_some() {
+        return Err(ConfigError::invalid(
+            "checkpoint cadence override requires mutable local12 continuation",
+        )
+        .into());
     }
     if workers.is_some() {
         return Err(
@@ -423,7 +439,13 @@ pub fn play(
     deal_index: u64,
 ) -> Result<Value, LifecycleError> {
     let config = crate::config::resident_training_config(config_path)?;
-    let reader = load_policy(policy_path, &config.identity, &config.limits).map_err(policy)?;
+    let reader = rinnegan_trainer::policy::load_policy_with_profile(
+        policy_path,
+        &config.identity,
+        &config.limits,
+        config.buckets(),
+    )
+    .map_err(policy)?;
     let report =
         simulate_play(&reader, &config.rules, &config.model, seed, deal_index).map_err(policy)?;
     Ok(serde_json::to_value(report)?)
