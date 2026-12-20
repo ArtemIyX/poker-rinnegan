@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::{
     Edge, PackedKey, PrefixDictionary, ShardIndex, StoreError,
     capacity::{Ledger, ResidentLimits, add, check, product},
+    layout::{LayoutGrowth, LayoutStorage, StagedLayout},
     prefix::PrefixNode,
     prepare::PreparedBatch,
     shard::{IndexSlot, ProbeOutcome},
@@ -256,7 +257,7 @@ pub struct FrozenStoreView<'a> {
     slots_per_shard: usize,
     prefixes: &'a PrefixDictionary,
     index: &'a ShardIndex,
-    layouts: &'a [ActionLayout],
+    layouts: &'a LayoutStorage,
     payload: &'a [f64],
 }
 
@@ -289,7 +290,9 @@ impl<'a> FrozenStoreView<'a> {
     ) -> Result<std::ops::Range<usize>, StoreError> {
         let desc = Descriptor::decode(descriptor)?;
         let flat = shard * self.slots_per_shard + slot;
-        if desc.width() != actions.len() || self.layouts[flat][..desc.width()] != *actions {
+        if desc.width() != actions.len()
+            || self.layouts.read(flat, desc)?[..desc.width()] != *actions
+        {
             return Err(StoreError::Invalid("regenerated action layout mismatch"));
         }
         desc.span(self.payload.len())
@@ -328,7 +331,7 @@ pub struct ResidentStore {
     pub(crate) limits: ResidentLimits,
     pub(crate) prefixes: PrefixDictionary,
     pub(crate) index: ShardIndex,
-    pub(crate) layouts: Vec<ActionLayout>,
+    pub(crate) layouts: LayoutStorage,
     pub(crate) payload: Vec<f64>,
     pub(crate) used: usize,
     pub(crate) rows: usize,
@@ -365,15 +368,23 @@ fn filled<T: Copy>(count: usize, value: T) -> Result<Vec<T>, StoreError> {
     Ok(result)
 }
 
-impl ResidentStore {
-    pub fn new(namespace: Namespace, limits: ResidentLimits) -> Result<Self, StoreError> {
-        namespace.validate()?;
-        limits.validate()?;
+impl ResidentLimits {
+    /// Charge conservative initial fixed-array geometry before allocating any slab.
+    pub fn required_allocations(self) -> Result<Ledger, StoreError> {
+        self.validate()?;
+        let limits = self;
         let slots = product(limits.shard_count, limits.slots_per_shard)?;
         let payload_bytes = product(limits.payload_slots, size_of::<f64>())?;
         let index_bytes = add(
             add(
-                product(slots, size_of::<IndexSlot>() + size_of::<ActionLayout>())?,
+                add(
+                    product(slots, size_of::<IndexSlot>())?,
+                    LayoutStorage::initial_bytes(
+                        limits.action_layout,
+                        slots,
+                        limits.payload_slots,
+                    )?,
+                )?,
                 product(limits.shard_count, size_of::<usize>())?,
             )?,
             size_of::<ShardIndex>(),
@@ -385,13 +396,21 @@ impl ResidentStore {
             )?,
             size_of::<PrefixDictionary>(),
         )?;
-        limits.ledger.check(Ledger {
+        Ok(Ledger {
             payload: payload_bytes,
             index: index_bytes,
             history: history_bytes,
             other: OTHER_METADATA,
             ..Ledger::default()
-        })?;
+        })
+    }
+}
+
+impl ResidentStore {
+    pub fn new(namespace: Namespace, limits: ResidentLimits) -> Result<Self, StoreError> {
+        namespace.validate()?;
+        limits.ledger.check(limits.required_allocations()?)?;
+        let slots = product(limits.shard_count, limits.slots_per_shard)?;
         let prefixes = PrefixDictionary::new(
             limits.prefix_nodes,
             limits.prefix_slots,
@@ -399,14 +418,11 @@ impl ResidentStore {
             limits.mixer,
         )?;
         let index = ShardIndex::new(limits.shard_count, limits.slots_per_shard, limits.mixer)?;
-        let layouts = filled(slots, [ActionToken::default(); MAX_WIDTH])?;
+        let layouts = LayoutStorage::new(limits.action_layout, slots, limits.payload_slots)?;
         let payload = filled(limits.payload_slots, 0.0)?;
         let allocated = Ledger {
             payload: product(payload.capacity(), size_of::<f64>())?,
-            index: add(
-                index.allocated_bytes(),
-                product(layouts.capacity(), size_of::<ActionLayout>())?,
-            )?,
+            index: add(index.allocated_bytes(), layouts.allocated_bytes())?,
             history: prefixes.allocated_bytes(),
             other: OTHER_METADATA,
             ..Ledger::default()
@@ -453,6 +469,54 @@ impl ResidentStore {
     }
     pub const fn limits(&self) -> ResidentLimits {
         self.limits
+    }
+
+    pub(crate) fn layout_at(
+        &self,
+        flat: usize,
+        desc: Descriptor,
+    ) -> Result<ActionLayout, StoreError> {
+        self.layouts.read(flat, desc)
+    }
+
+    pub(crate) fn prepare_layout_growth(
+        &self,
+        next_slot: usize,
+        merge_limit: usize,
+    ) -> Result<LayoutGrowth, StoreError> {
+        let index_base = self.index.allocated_bytes();
+        self.layouts.prepare_growth(
+            next_slot,
+            self.limits.payload_slots,
+            index_base,
+            self.allocated.index - index_base,
+            self.limits.ledger.index,
+            merge_limit,
+        )
+    }
+
+    pub(crate) fn publish_layout_growth(&mut self, growth: LayoutGrowth) {
+        self.allocated.index = self.index.allocated_bytes() + growth.allocated_after;
+        self.layouts.publish_growth(growth);
+    }
+
+    /// Reconstruction reserves only the actual committed action extent.
+    pub(crate) fn restore_layouts(&mut self, extent: usize) -> Result<(), StoreError> {
+        let growth = self.prepare_layout_growth(extent, self.limits.ledger.merge)?;
+        self.peak_merge = self.peak_merge.max(growth.scratch);
+        self.publish_layout_growth(growth);
+        Ok(())
+    }
+
+    pub(crate) fn restore_layout(
+        &mut self,
+        flat: usize,
+        desc: Descriptor,
+        actions: &[ActionToken],
+    ) -> Result<(), StoreError> {
+        let layout = StagedLayout::new(self.limits.action_layout, actions)?;
+        self.layouts.publish(flat, desc, layout);
+        Ok(())
     }
 
     pub(crate) fn flat_slot(&self, shard: usize, slot: usize) -> usize {
@@ -554,8 +618,8 @@ impl ResidentStore {
                         if let ProbeOutcome::Hit { slot, descriptor } = probe.outcome {
                             let desc = Descriptor::decode(descriptor)?;
                             let span = desc.span(self.used)?;
-                            let actions =
-                                &self.layouts[self.flat_slot(probe.shard, slot)][..desc.width()];
+                            let layout = self.layout_at(self.flat_slot(probe.shard, slot), desc)?;
+                            let actions = &layout[..desc.width()];
                             ActionToken::validate(actions)?;
                             let regrets = &self.payload[span];
                             if regrets.iter().any(|value| !value.is_finite()) {
@@ -616,7 +680,7 @@ impl ResidentStore {
             let desc = Descriptor::decode(entry.descriptor)?;
             let span = desc.span(self.used)?;
             spans.push(span.clone());
-            let actions = self.layouts[flat][..desc.width()].to_vec();
+            let actions = self.layout_at(flat, desc)?[..desc.width()].to_vec();
             ActionToken::validate(&actions)?;
             let key = LogicalKey {
                 path: self.prefixes.expand(packed.history())?,
@@ -773,7 +837,10 @@ impl ResidentStore {
         for occupancy in self.index.occupancy() {
             hash.update(&(*occupancy as u64).to_le_bytes());
         }
-        for (entry, layout) in self.index.slots().iter().zip(&self.layouts) {
+        for (flat, entry) in self.index.slots().iter().enumerate() {
+            let layout = self
+                .layouts
+                .digest_layout(flat, entry.key, entry.descriptor);
             hash.update(&entry.key.to_le_bytes());
             hash.update(&entry.descriptor.to_le_bytes());
             for token in layout {
@@ -788,6 +855,13 @@ impl ResidentStore {
     }
 
     pub fn report(&self) -> StoreReport {
+        let mut report = self.report_light();
+        report.physical_digest = self.physical_digest();
+        report
+    }
+
+    /// Constant-size counters and per-shard occupancy; no physical state scan.
+    pub fn report_light(&self) -> StoreReport {
         let stats = self.stats.get();
         let occupancy = self.index.occupancy().to_vec();
         let warn_shards = occupancy
@@ -818,7 +892,8 @@ impl ResidentStore {
                 payload: self.used * size_of::<f64>(),
                 index: size_of::<ShardIndex>()
                     + self.limits.shard_count * size_of::<usize>()
-                    + self.rows * (size_of::<IndexSlot>() + size_of::<ActionLayout>()),
+                    + self.rows * size_of::<IndexSlot>()
+                    + self.layouts.live_bytes(self.rows, self.used),
                 history: size_of::<PrefixDictionary>()
                     + self.prefixes.count() * size_of::<PrefixNode>()
                     + (self.prefixes.count() - 1) * size_of::<u64>(),
@@ -827,7 +902,7 @@ impl ResidentStore {
                 ..Ledger::default()
             },
             peak_merge: self.peak_merge,
-            physical_digest: self.physical_digest(),
+            physical_digest: String::new(),
         }
     }
 }

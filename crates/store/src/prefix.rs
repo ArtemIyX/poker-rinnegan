@@ -1,6 +1,11 @@
 //! Exact prefix interning with immutable preparation and canonical remapping.
 use crate::{HistoryId, MAX_HISTORY_ID, Mixer, StoreError, capacity_error};
-use std::mem::size_of;
+use std::{
+    mem::size_of,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_DICTIONARY_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const ROOT: HistoryId = 1;
 
@@ -44,7 +49,7 @@ struct Pending {
 
 #[derive(Debug)]
 pub struct PrefixPlan {
-    base_digest: [u8; 32],
+    instance: u64,
     base_count: usize,
     ids: Vec<HistoryId>,
     additions: Vec<Addition>,
@@ -77,6 +82,7 @@ pub struct PrefixDictionary {
     max_nodes: usize,
     max_depth: usize,
     mixer: Mixer,
+    instance: u64,
 }
 
 enum Probe {
@@ -126,12 +132,16 @@ impl PrefixDictionary {
         nodes.push(ROOT_NODE);
         let mut slots = reserved(slot_count)?;
         slots.resize(slot_count, 0);
+        let instance = NEXT_DICTIONARY_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| StoreError::Numeric("prefix dictionary instance exhausted"))?;
         Ok(Self {
             nodes,
             slots,
             max_nodes,
             max_depth,
             mixer,
+            instance,
         })
     }
     pub fn count(&self) -> usize {
@@ -489,7 +499,7 @@ impl PrefixDictionary {
             }
         }
         Ok(PrefixPlan {
-            base_digest: self.digest(),
+            instance: self.instance,
             base_count: self.nodes.len(),
             ids,
             additions,
@@ -498,7 +508,9 @@ impl PrefixDictionary {
     }
 
     pub fn validate_plan(&self, plan: &PrefixPlan) -> Result<(), StoreError> {
-        if self.nodes.len() != plan.base_count || self.digest() != plan.base_digest {
+        // Each committed prefix and slot is immutable; only append publication
+        // changes the dictionary, and increases the node count monotonically.
+        if self.instance != plan.instance || self.nodes.len() != plan.base_count {
             return Err(StoreError::Stale);
         }
         Ok(())

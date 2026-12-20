@@ -9,8 +9,9 @@ use std::{
 
 use crate::{
     PackedKey, PrefixPlan, StoreError,
-    arena::{ActionLayout, ActionToken, Descriptor, MAX_WIDTH, ProbeStats, ResidentStore},
+    arena::{ActionToken, Descriptor, MAX_WIDTH, ProbeStats, ResidentStore},
     capacity::{add, check, product},
+    layout::{LayoutGrowth, StagedLayout},
     shard::{IndexSlot, Placement, ProbeOutcome},
 };
 
@@ -27,7 +28,7 @@ struct Write {
     offset: usize,
     width: usize,
     values: [f64; MAX_WIDTH],
-    layout: ActionLayout,
+    layout: StagedLayout,
     placement: Option<Placement>,
 }
 
@@ -58,6 +59,7 @@ pub struct PreparedBatch {
     pass_after: u64,
     prefixes: PrefixPlan,
     writes: Vec<Write>,
+    layout_growth: LayoutGrowth,
     next_slot: usize,
     rows_after: usize,
     new_rows: [u64; 4],
@@ -354,8 +356,7 @@ fn prepare_batch(
                 });
             }
         };
-        let mut layout = [ActionToken::default(); MAX_WIDTH];
-        layout[..width].copy_from_slice(actions);
+        let layout = StagedLayout::new(store.limits.action_layout, actions)?;
         writes.push(Write {
             offset,
             width,
@@ -368,6 +369,10 @@ fn prepare_batch(
         .rows
         .checked_add(reserved.len())
         .ok_or(StoreError::Numeric("row count"))?;
+    // All layout slab allocation and accounting precede publication.
+    let layout_growth =
+        store.prepare_layout_growth(next_slot, store.limits.ledger.merge - scratch)?;
+    let scratch = add(scratch, layout_growth.scratch)?;
     // Probe arithmetic also checked before any publication.
     store.stats.get().checked_add(stats)?;
     Ok(PreparedBatch {
@@ -378,6 +383,7 @@ fn prepare_batch(
         pass_after,
         prefixes,
         writes,
+        layout_growth,
         next_slot,
         rows_after,
         new_rows,
@@ -399,12 +405,14 @@ pub(crate) fn commit(store: &mut ResidentStore, batch: PreparedBatch) -> Result<
     // From here no allocation, sorting, fallible arithmetic or external I/O.
     // The exclusive store borrow and private write set make intermediate states invisible.
     store.prefixes.publish(batch.prefixes);
+    store.publish_layout_growth(batch.layout_growth);
     for write in batch.writes {
         store.payload[write.offset..write.offset + write.width]
             .copy_from_slice(&write.values[..write.width]);
         if let Some(placement) = write.placement {
             let flat = store.flat_slot(placement.shard, placement.slot);
-            store.layouts[flat] = write.layout;
+            let desc = Descriptor::decode(placement.entry.descriptor).expect("prepared descriptor");
+            store.layouts.publish(flat, desc, write.layout);
             store.index.publish(placement);
         }
     }

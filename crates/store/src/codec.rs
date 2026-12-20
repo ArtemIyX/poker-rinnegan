@@ -647,7 +647,10 @@ pub(crate) fn write_segments_in(
         &mut boundary,
         |writer| {
             visit_offset_order(store, |flat, entry| {
-                writer.bytes(&row_record(entry, &store.layouts[flat]))
+                writer.bytes(&row_record(
+                    entry,
+                    &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
+                ))
             })
         },
     )?;
@@ -828,7 +831,12 @@ pub(crate) fn verify_segments_in(
     })?;
     read_segment(dir, &manifest.segments[1], manifest.generation, |reader| {
         visit_offset_order(store, |flat, entry| {
-            if reader.bytes::<ROW_WIDTH>()? != row_record(entry, &store.layouts[flat]) {
+            if reader.bytes::<ROW_WIDTH>()?
+                != row_record(
+                    entry,
+                    &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
+                )
+            {
                 return Err(CodecError::Invalid("row differs from frozen store"));
             }
             Ok(())
@@ -910,6 +918,7 @@ pub(crate) fn restore_segments_in(
     })?;
     let extent = usize::try_from(manifest.segments[2].count)
         .map_err(|_| CodecError::Invalid("payload count overflow"))?;
+    store.restore_layouts(extent)?;
     read_segment(dir, &manifest.segments[1], manifest.generation, |reader| {
         let mut cursor = 0;
         let mut path = [Edge::Action(0); 244];
@@ -946,7 +955,7 @@ pub(crate) fn restore_segments_in(
                 .check_insert(probe.shard, &[])
                 .map_err(|_| CodecError::Invalid("row exceeds shard load ceiling"))?;
             let flat = store.flat_slot(probe.shard, slot);
-            store.layouts[flat] = actions;
+            store.restore_layout(flat, desc, &actions[..desc.width()])?;
             store.index.publish(Placement {
                 shard: probe.shard,
                 slot,

@@ -1,7 +1,7 @@
 //! Independent resident allocation ceilings and live/allocated usage receipts.
 use serde::Serialize;
 
-use crate::{Mixer, StoreError};
+use crate::{ActionLayoutKind, Mixer, StoreError};
 
 const MIB: usize = 1 << 20;
 
@@ -119,6 +119,8 @@ pub struct ResidentLimits {
     pub max_depth: usize,
     pub ledger: Ledger,
     pub mixer: Mixer,
+    #[serde(default, skip_serializing_if = "ActionLayoutKind::is_wide")]
+    pub action_layout: ActionLayoutKind,
 }
 
 impl Default for ResidentLimits {
@@ -132,6 +134,7 @@ impl Default for ResidentLimits {
             max_depth: 244,
             ledger: Ledger::micro(),
             mixer: Mixer::Stable,
+            action_layout: ActionLayoutKind::Wide,
         }
     }
 }

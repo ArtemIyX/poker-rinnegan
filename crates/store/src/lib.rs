@@ -6,6 +6,7 @@ pub mod capacity;
 mod checkpoint_path;
 pub mod codec;
 pub mod key;
+mod layout;
 pub mod prefix;
 pub mod prepare;
 pub mod publish;
@@ -18,6 +19,7 @@ pub use arena::{
 };
 pub use capacity::{Ledger, ResidentLimits};
 pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};
+pub use layout::ActionLayoutKind;
 pub use prefix::{Edge, PrefixDictionary, PrefixPlan, ROOT};
 pub use prepare::PreparedBatch;
 pub use shard::{Mixer, ShardIndex};
