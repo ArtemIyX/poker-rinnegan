@@ -320,7 +320,7 @@ fn torn_publish() {
     assert!(path(run.path(), 3).is_dir());
     assert!(path(run.path(), 2).is_dir());
     println!(
-        "PHASE16_TORN_PUBLISH {}",
+        "PHASE16_TORN_PUBLISH={}",
         json!({"boundaries":boundaries.len(),"fallback":true})
     );
 }
@@ -456,7 +456,7 @@ fn hostile_length() {
     }
 
     println!(
-        "PHASE16_HOSTILE_LENGTH {}",
+        "PHASE16_HOSTILE_LENGTH={}",
         json!({"overflow":true,"cycle":true,"path_escape":true,"duplicate_key":true,
             "span":true,"nan":true,"major":true,"packed_fields":true,"parent_link":true,"directory_link":true})
     );
@@ -492,7 +492,7 @@ fn resume_peak() {
         assert_eq!(resumed.next_pass(), pass);
     }
     println!(
-        "PHASE16_RESUME_PEAK {}",
+        "PHASE16_RESUME_PEAK={}",
         json!({"passes":12,"restarts":2,"parity":true})
     );
 }
