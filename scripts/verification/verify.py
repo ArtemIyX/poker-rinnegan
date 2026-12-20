@@ -1,4 +1,4 @@
-"""Milestone 8 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
+"""Milestone 9 native build/test, CPU Docker, and platform parity receipts (Python 3.11+)."""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -79,6 +79,11 @@ PHASE15_MARKERS = {
     "map_parity": "PHASE15_MAP_PARITY",
     "last_slot": "PHASE15_LAST_SLOT",
     "shard_skew": "PHASE15_SHARD_SKEW",
+}
+PHASE16_MARKERS = {
+    "torn_publish": "PHASE16_TORN_PUBLISH",
+    "hostile_length": "PHASE16_HOSTILE_LENGTH",
+    "resume_peak": "PHASE16_RESUME_PEAK",
 }
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
@@ -223,6 +228,7 @@ def write_source_receipt(evidence):
         "lockfile_sha256": sha256(ROOT / "Cargo.lock"),
         "workspace_sha256": source_digest(ROOT),
         "verification_script_sha256": sha256(Path(__file__)),
+        "recovery_script_sha256": sha256(Path(__file__).with_name("resident_recovery.py")),
     })
 
 
@@ -1363,6 +1369,13 @@ def native(evidence, local12=False, restricted_reference=None):
         if builds[0]["version"] != builds[1]["version"]:
             raise RuntimeError("release builds reported different identities")
         evidence.write_json("clean-build.json", {"target": target, "builds": builds})
+        archived_executable = evidence.path / "native-executable" / executable.name
+        archived_executable.parent.mkdir()
+        shutil.copy2(executable, archived_executable)
+        evidence.write_json("native-executable.json", {
+            "filename": archived_executable.name, "sha256": sha256(archived_executable),
+            "target": target,
+        })
         manifest = evidence.run("micro-manifest", (
             executable, "doctor", "--config", source / "configs" / "micro.toml"
         ), cwd=source)
@@ -1390,6 +1403,16 @@ def native(evidence, local12=False, restricted_reference=None):
             evidence, source, env, "phase_15", "rinnegan-store", PHASE15_MARKERS,
         )
         verify_resident_store(evidence, source, executable, env)
+        verify_milestone_phase(
+            evidence, source, env, "phase_16", "rinnegan-store", PHASE16_MARKERS,
+        )
+        recovery_args = ("cargo", "test", "--locked", "-p", "rinnegan-trainer", "--test", "resident_recovery")
+        evidence.run("resident-recovery-list", (*recovery_args, "--", "--list"), cwd=source, env=env)
+        evidence.run("resident-recovery", ("cargo", "test", "--release", *recovery_args[2:], "--", "--nocapture"),
+                     cwd=source, env=env)
+        from resident_recovery import run_recovery
+        reference = json.loads((evidence.path / "micro-round-trip.json").read_text(encoding="utf-8"))
+        run_recovery(evidence, source, executable, evidence.path / "card-artifacts" / "micro" / "build-1", reference)
         evidence.run("workspace-tests", TEST_COMMAND, cwd=source, env=env)
 
         test_source = source / "crates" / "cli" / "tests" / "phase_00.rs"
@@ -1434,7 +1457,7 @@ def docker(evidence):
     write_source_receipt(evidence)
     original_source = source_digest(ROOT)
     evidence.run("docker-version", ("docker", "version"))
-    image = "rinnegan:milestone-08"
+    image = "rinnegan:milestone-09"
     args = ["docker", "build", "--platform=linux/amd64", "--tag", image]
     revision = os.environ.get("RINNEGAN_BUILD_REVISION")
     if revision:
@@ -1460,11 +1483,20 @@ def docker(evidence):
         'if rinnegan doctor --config probe/configs/local12.toml > local12-writable-stdout.log '
         '2> local12-writable-stderr.log; then status=0; else status=$?; fi; '
         'printf "%s\\n" "$status" > local12-writable-exit.txt; test "$status" -eq 3; '
-        'grep -q HOST_LIMIT local12-writable-stderr.log; test ! -e probe/runs'
+        'grep -q HOST_LIMIT local12-writable-stderr.log; test ! -e probe/runs; '
+        'mkdir -p phase16; cp -R /app/configs phase16/configs; cd phase16; '
+        'rinnegan cards build --config configs/micro-r0.toml > cards-build.json; '
+        'rinnegan cards verify --config configs/micro-r0.toml > cards-verify.json; '
+        'rinnegan resident --config configs/micro-r0.toml --checkpoint --until-pass 48 > save-48.json; '
+        'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 0 > zero-48.json; '
+        'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 48 > save-96.json; '
+        'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 0 > zero-96.json; '
+        'rinnegan resume --run runs/micro-r0-seed17 --additional-epochs 24 > save-120.json; '
+        'rinnegan export --run runs/micro-r0-seed17 --output policy.f32.bin > export.json'
     )
     evidence.run("docker-run", (
         "docker", "run", "--rm", "--platform=linux/amd64", "--memory=2g", "--memory-swap=2g",
-        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--network=none",
         "--mount", f"type=bind,source={mounted},target=/output",
         "--entrypoint", "/bin/sh", image, "-c", script,
     ))
@@ -1472,11 +1504,22 @@ def docker(evidence):
         raise RuntimeError("Docker CLI version changed across working directories")
     manifest = json.loads((mounted / "micro-manifest.json").read_text(encoding="utf-8"))
     evidence.write_json("manifest-identity.json", manifest_identity(manifest))
+    from resident_recovery import boundary, semantic_boundary, POLICY_SHA256
+    outcomes = {}
+    for label, expected in (("save-48", 48), ("zero-48", 48), ("save-96", 96),
+                            ("zero-96", 96), ("save-120", 120)):
+        outcomes[label] = semantic_boundary(boundary(
+            (mounted / "phase16" / f"{label}.json").read_text(encoding="utf-8"), expected,
+        ))
+    require_matching(outcomes["save-48"], outcomes["zero-48"], "Docker cold restore 48")
+    require_matching(outcomes["save-96"], outcomes["zero-96"], "Docker cold restore 96")
+    require_matching(sha256(mounted / "phase16" / "policy.f32.bin"), POLICY_SHA256, "Docker policy bytes")
+    evidence.write_json("resident-docker.json", outcomes)
     if source_digest(ROOT) != original_source:
         raise RuntimeError("workspace changed during Docker verification")
 
 
-def compare(evidence, windows, linux, container):
+def compare(evidence, windows, linux, container, windows_peer, linux_peer):
     def read(directory, filename):
         return json.loads((directory / filename).read_text(encoding="utf-8"))
 
@@ -1486,7 +1529,7 @@ def compare(evidence, windows, linux, container):
             raise RuntimeError(f"incomplete {mode} verification: {directory}")
 
     sources = [read(directory, "source.json") for directory in receipts]
-    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256"):
+    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256"):
         if any(source[key] != sources[0][key] for source in sources):
             raise RuntimeError(f"platform receipt mismatch in {key}")
 
@@ -1494,6 +1537,12 @@ def compare(evidence, windows, linux, container):
     for directory, expected in zip((windows, linux), expected_targets):
         if read(directory, "clean-build.json")["target"] != expected:
             raise RuntimeError(f"expected target {expected} in {directory}")
+        binary = read(directory, "native-executable.json")
+        filename = "rinnegan.exe" if expected.endswith("msvc") else "rinnegan"
+        if binary["filename"] != filename or binary["target"] != expected or (
+            binary["sha256"] != sha256(directory / "native-executable" / filename)
+        ):
+            raise RuntimeError(f"archived native executable differs: {directory}")
 
     native_vectors = read(windows, "chance-vectors.json")
     linux_vectors = read(linux, "chance-vectors.json")
@@ -1537,7 +1586,7 @@ def compare(evidence, windows, linux, container):
     for suite, markers in (
         ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
-        ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS),
+        ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS), ("phase_16", PHASE16_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1573,6 +1622,29 @@ def compare(evidence, windows, linux, container):
         if read(directory, "manifest-identity.json") != identity:
             raise RuntimeError(f"micro manifest identity mismatch: {directory}")
 
+    from resident_recovery import compare as compare_recovery
+    recovery_comparison = compare_recovery(windows, linux)
+    docker_recovery = read(container, "resident-docker.json")
+    for boundary in (48, 96, 120):
+        require_matching(docker_recovery[f"save-{boundary}"], recovery_comparison["boundaries"][str(boundary)],
+                         f"Docker/native recovery boundary {boundary}")
+    interchange_receipts = {}
+    for label, host, peer, interchange_path in (
+        ("windows", windows, linux, windows_peer), ("linux", linux, windows, linux_peer),
+    ):
+        result = read(interchange_path, "interchange.json")
+        host_recovery = read(host, "resident-recovery.json")
+        peer_recovery = read(peer, "resident-recovery.json")
+        require_matching(read(interchange_path, "completed.json"),
+                         {"mode": "resident-recovery", "passed": True}, f"{label} interchange completion")
+        expected = {
+            "platform": host_recovery["platform"], "peer_platform": peer_recovery["platform"],
+            "peer_archive": peer_recovery["archive_48"], "executable_sha256": read(host, "native-executable.json")["sha256"],
+            "boundary": recovery_comparison["boundaries"]["120"], "policy_sha256": recovery_comparison["policy_sha256"],
+            "passed": True,
+        }
+        require_matching(result, expected, f"{label} native cross-read")
+        interchange_receipts[label] = result
     evidence.write_json("platform-parity.json", {
         "sources": sources,
         "manifest_identity": identity,
@@ -1584,6 +1656,10 @@ def compare(evidence, windows, linux, container):
         "milestone_07_vectors": {key: milestone_vectors[key] for key in ("phase_12", "phase_13")},
         "milestone_08_vectors": {key: milestone_vectors[key] for key in ("phase_14", "phase_15")},
         "resident_store": compare_resident_store(windows, linux),
+        "milestone_09_vectors": milestone_vectors["phase_16"],
+        "resident_recovery": recovery_comparison,
+        "resident_docker": docker_recovery,
+        "resident_interchange": interchange_receipts,
         "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,
@@ -1606,6 +1682,8 @@ def main():
     parser.add_argument("--windows", type=Path, help="completed Windows native receipt")
     parser.add_argument("--linux", type=Path, help="completed Linux native receipt")
     parser.add_argument("--docker", type=Path, help="completed Docker receipt")
+    parser.add_argument("--windows-peer", type=Path, help="Windows reading Linux native checkpoint receipt")
+    parser.add_argument("--linux-peer", type=Path, help="Linux reading Windows native checkpoint receipt")
     parser.add_argument("--local12", action="store_true", help="run full local12 artifacts on a card-stage-qualified native host")
     parser.add_argument("--revision", help="committed source revision to embed in each build")
     parser.add_argument("--restricted-reference", type=Path, help="optional independent blueprint-sizing.mjs path")
@@ -1614,11 +1692,12 @@ def main():
         os.environ["RINNEGAN_BUILD_REVISION"] = args.revision
     if (args.local12 or args.restricted_reference) and args.mode != "native":
         parser.error("--local12 and --restricted-reference require native mode")
-    if args.mode == "compare" and not all((args.windows, args.linux, args.docker)):
-        parser.error("compare requires --windows, --linux and --docker")
+    if args.mode == "compare" and not all((args.windows, args.linux, args.docker,
+                                          args.windows_peer, args.linux_peer)):
+        parser.error("compare requires both native, Docker and cross-read receipts")
     evidence = Evidence(args.out.resolve())
     if args.mode == "compare":
-        compare(evidence, args.windows, args.linux, args.docker)
+        compare(evidence, args.windows, args.linux, args.docker, args.windows_peer, args.linux_peer)
     elif args.mode == "native":
         native(evidence, args.local12, args.restricted_reference)
     else:

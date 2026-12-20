@@ -1,11 +1,11 @@
-# Milestone 8 local verification receipts
+# Milestone 9 local verification receipts
 
 Run these commands from the workspace root with Python 3.11 or newer and Rustup. Native verification works on Windows and Linux.
 
 ```sh
-python scripts/verification/verify.py native --local12 --out target/verification/milestone-08-windows
-python scripts/verification/verify.py native --out target/verification/milestone-08-linux
-python scripts/verification/verify.py docker --out target/verification/milestone-08-docker
+python scripts/verification/verify.py native --local12 --out target/verification/milestone-09-windows
+python scripts/verification/verify.py native --out target/verification/milestone-09-linux
+python scripts/verification/verify.py docker --out target/verification/milestone-09-docker
 ```
 
 Run native verification with `--local12` on a host admitted for the 2 GiB local12 card stage. Its two complete local12 artifact builds can be expensive. Full-profile admission still requires the 48 GiB environment reservation and is recorded separately in the card receipts. The other native host can run the standard micro verification. Final platform comparison requires both native micro receipts and the complete local12 artifact evidence from at least one host.
@@ -53,12 +53,32 @@ cargo test --release --locked -p rinnegan-store --test phase_15 -- --nocapture
 cargo test --release --locked -p rinnegan-trainer --test resident_parity -- --nocapture
 ```
 
+Phase 16 follows Phase 15. The native harness requires the three named store tests and the live trainer recovery suite. It compares all 120 native pass states and action trace digests with the accepted serial oracle. A split native run publishes at passes 48, 96 and 120, restoring in fresh processes at both intermediate boundaries. The zero-work checkpoints must leave the entire run file inventory unchanged. The control and restarted exports must match the accepted f32 policy bytes and independent hand simulation.
+
+`resident_recovery.py` supervises external process termination at the announced publication boundaries in disposable run copies, checks the selected generation, and continues each recovery to pass 120. It records pointer bytes, manifest hashes, failpoint, exit status, selected pass and continuation digest. It also exercises failed publication, corrupted generations, a first-save refusal and an interrupted third-generation cleanup. Timings and platform/volume/filesystem observations remain separate from deterministic pass and policy comparisons. Native process high-water marks and category charges are checked against 128 MiB and the eight 8 MiB reservations. The Docker CPU run now also performs the native two-restart demonstration with read-only application inputs, no network and the existing 48 GiB full-profile refusal.
+
+```sh
+cargo test --locked -p rinnegan-store --test phase_16 -- --list
+cargo test --release --locked -p rinnegan-store --test phase_16 -- --nocapture
+cargo test --release --locked -p rinnegan-trainer --test resident_recovery -- --nocapture
+cargo build --release --locked -p rinnegan-cli
+python scripts/verification/resident_recovery.py --out target/verification/resident-recovery-focused --executable target/release/rinnegan --model-directory <verified-micro-artifact-directory>
+```
+
+For cross-platform read qualification, make each platform's native receipt directory accessible on the other host. Run the following on Windows with the Linux receipt and then on Linux with the Windows receipt. Use the executable archived under `native-executable/` in that host's native receipt so its revision and toolchain match the acceptance run. The copied peer generation is verified read-only at pass 48 before continuation to 120 and exact policy export.
+
+```sh
+python scripts/verification/resident_recovery.py --out target/verification/milestone-09-peer --executable target/release/rinnegan --peer <other-platform-native-receipt>
+```
+
+On Windows use `target/release/rinnegan.exe`. Retain both interchange receipts alongside the native and Docker evidence.
+
 Raw command receipts retain machine-specific timings and sampled OS process working-set high-water marks for card commands at 100 ms intervals. The local12 experiment requires an observed peak at most 2 GiB. Sampling can miss an increase at process exit, so the model's allocation reservation remains a separate bound. Phase 10 assignments and Phase 11 named test markers use deterministic JSON evidence, while cache latency markers and production sizing elapsed time remain separate.
 
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-08-windows --linux target/verification/milestone-08-linux --docker target/verification/milestone-08-docker --out target/verification/milestone-08-parity
+python scripts/verification/verify.py compare --windows target/verification/milestone-09-windows --linux target/verification/milestone-09-linux --docker target/verification/milestone-09-docker --windows-peer target/verification/milestone-09-windows-peer --linux-peer target/verification/milestone-09-linux-peer --out target/verification/milestone-09-parity
 ```
 
 The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
