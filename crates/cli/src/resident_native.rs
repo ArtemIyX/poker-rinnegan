@@ -996,43 +996,49 @@ fn project(
         }
     }
     let logical = ["payload_slots", "prefix_nodes", "prefix_lookup_slots"];
-    let missing_logical = logical
-        .iter()
-        .any(|name| !observed.resources.contains_key(*name))
+    // Each independently growing logical resource needs its own positive
+    // measurements or a floor established by related measurements. Positive
+    // row growth alone does not establish a bound for unobserved prefix growth.
+    let mut diagnostic_recommended = logical.iter().any(|name| {
+        observed
+            .resources
+            .get(*name)
+            .is_none_or(|resource| resource.slope_numerator == 0)
+    }) || observed
+        .resources
+        .get("rows")
+        .is_some_and(|resource| resource.slope_numerator == 0)
+        || worst_shard.is_none()
         || (0..256).any(|shard| {
             !observed
                 .resources
                 .contains_key(&format!("shard_{shard:03}_rows"))
         });
-    let any_growth = worst_shard.is_some()
-        || logical
-            .iter()
-            .filter_map(|name| observed.resources.get(*name))
-            .any(|resource| resource.slope_numerator > 0);
-    let mut diagnostic_recommended = missing_logical || !any_growth;
-    if layout == rinnegan_store::ActionLayoutKind::Occupied
-        && let Some(index) = observed.resources.get("index_bytes")
-        && index.slope_numerator == 0
-    {
-        if let Some(payload) = observed
-            .resources
-            .get("payload_slots")
-            .filter(|resource| resource.slope_numerator > 0)
-        {
+    if layout == rinnegan_store::ActionLayoutKind::Occupied {
+        if observed.resources.contains_key("index_bytes") {
+            let (numerator, denominator) =
+                observed
+                    .resources
+                    .get("payload_slots")
+                    .map_or(Ok((0, 1)), |payload| {
+                        let bytes = payload
+                            .slope_numerator
+                            .checked_mul(2)
+                            .ok_or_else(|| numeric(boundary))?;
+                        Ok((bytes, payload.slope_denominator))
+                    })?;
             // Occupied action codes use two bytes per initialized payload slot.
-            // Account for one additional 65,536-code slab to bound allocation
-            // rounding even when all observed intervals fit in an existing slab.
+            // Apply the larger of the measured allocation slope and the payload
+            // slope, and always reserve one extra slab for rounding.
             floors.insert(
                 "index_bytes".into(),
                 GrowthFloor {
-                    numerator: payload
-                        .slope_numerator
-                        .checked_mul(2)
-                        .ok_or_else(|| numeric(boundary))?,
-                    denominator: payload.slope_denominator,
+                    numerator,
+                    denominator,
                     fixed_reserve: 65_536 * 2,
                 },
             );
+            diagnostic_recommended |= numerator == 0;
         } else {
             diagnostic_recommended = true;
         }
@@ -1710,6 +1716,90 @@ mod tests {
         .unwrap();
         assert!(short.admitted && short.diagnostic_recommended);
         assert_eq!(short.resources["index_bytes"].slope_numerator, 0);
+    }
+
+    #[test]
+    fn independent_flat_resources_and_positive_occupied_index_slope_are_conservative() {
+        let mut samples: Vec<_> = (0..5)
+            .map(|index| {
+                let resource = |used, limit| Resource { used, limit };
+                let mut resources = std::collections::BTreeMap::from([
+                    ("payload_slots".into(), resource(100 + 20 * index, 100000)),
+                    ("prefix_nodes".into(), resource(100, 100000)),
+                    ("prefix_lookup_slots".into(), resource(99, 200000)),
+                    ("rows".into(), resource(2500 + 100 * index, 100000)),
+                    (
+                        "index_bytes".into(),
+                        resource(1_000_000 + 10 * index, 20_000_000),
+                    ),
+                ]);
+                for shard in 0..256 {
+                    resources.insert(
+                        format!("shard_{shard:03}_rows"),
+                        resource(10 + index, 100000),
+                    );
+                }
+                Sample {
+                    next_pass: index * 96,
+                    resources,
+                }
+            })
+            .collect();
+        let boundary = Boundary::default();
+        let forecast = project(
+            &samples,
+            26 * 96,
+            96,
+            rinnegan_store::ActionLayoutKind::Occupied,
+            boundary,
+        )
+        .unwrap();
+        assert!(!forecast.admitted && forecast.diagnostic_recommended);
+        assert_eq!(forecast.safe_passes, 25 * 96);
+        assert_eq!(
+            forecast.resources["index_bytes"].observed_slope_numerator,
+            10
+        );
+        assert_eq!(forecast.resources["index_bytes"].slope_numerator, 40);
+        assert_eq!(
+            forecast.resources["index_bytes"].fixed_growth_reserve,
+            131_072
+        );
+        for (index, sample) in samples.iter_mut().enumerate() {
+            sample.resources.get_mut("prefix_nodes").unwrap().used += index as u64;
+            sample
+                .resources
+                .get_mut("prefix_lookup_slots")
+                .unwrap()
+                .used += index as u64;
+            sample.resources.get_mut("index_bytes").unwrap().used += 100 * index as u64;
+        }
+        let forecast = project(
+            &samples,
+            26 * 96,
+            96,
+            rinnegan_store::ActionLayoutKind::Occupied,
+            boundary,
+        )
+        .unwrap();
+        assert!(forecast.admitted && !forecast.diagnostic_recommended);
+        assert_eq!(forecast.resources["index_bytes"].slope_numerator, 110);
+        assert_eq!(
+            forecast.resources["index_bytes"].fixed_growth_reserve,
+            131_072
+        );
+        for sample in &mut samples {
+            sample.resources.get_mut("rows").unwrap().used = 2900;
+        }
+        let forecast = project(
+            &samples,
+            26 * 96,
+            96,
+            rinnegan_store::ActionLayoutKind::Compact,
+            boundary,
+        )
+        .unwrap();
+        assert!(!forecast.admitted && forecast.diagnostic_recommended);
     }
 
     #[test]
