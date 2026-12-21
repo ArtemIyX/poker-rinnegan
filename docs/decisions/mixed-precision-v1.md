@@ -2,7 +2,7 @@
 
 Frozen before calibration. Control source: `3d1838c2278e9dd6c08f396af4b74b457439410c`. Keep f64 as the qualified default. Record control and candidate release executable SHA-256, source revisions, toolchain, lockfile SHA-256 and execution environment in the immutable qualification input receipt before dispatch. Build with locked dependencies, ordinary release profile, no fast-math, floating-point reassociation, or target-dependent numerical contraction. Verify native Windows x86_64 and pinned Linux x86_64. Retain the six chance identifiers, menu and verified local12 seed-17 model digest `9b7043eec5f501dd5b9892bfdd734b776f77848dd4fe4890e130af654653276c`.
 
-The pinned Windows control build from the detached source completed with Rust 1.99.1 (`58cf8f9c35b355199727627d07ae34a4e2846d67`, LLVM 23.1.1, x86_64-pc-windows-msvc). Executable SHA-256 `139b8a80bef12452e88857295d267631a026dbc44e146293e0a6ea66494f0a01`; control lockfile SHA-256 `e710bc774458eb24892d340ee6dbc1e4872ed592c2204cbe4cc05f805f39c104`.
+The pinned Windows control build from the detached source completed with Rust 1.99.1 (`58cf8f9c35b355199727627d07ae34a4e2846d67`, LLVM 23.1.1, x86_64-pc-windows-msvc). Revision-tagged executable SHA-256 `da1a6a88601b4597b6bd8572e9d8fb0d5d841125b933c34f077d0572527cb529`; preliminary untagged executable SHA-256 `139b8a80bef12452e88857295d267631a026dbc44e146293e0a6ea66494f0a01`; control lockfile SHA-256 `e710bc774458eb24892d340ee6dbc1e4872ed592c2204cbe4cc05f805f39c104`.
 
 ## Arithmetic and identity
 

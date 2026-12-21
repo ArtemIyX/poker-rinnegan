@@ -98,6 +98,10 @@ pub struct AggregateTrace {
     pub key: LogicalKey,
     pub actions: Vec<ActionToken>,
     pub aggregate_bits: Vec<u64>,
+    /// Raw contributions in canonical visit-major, action-minor order.
+    /// Older aggregate-only traces omit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contribution_bits: Vec<u64>,
     pub multiplicity: usize,
     pub generation: u64,
     pub next_pass: u64,
@@ -416,11 +420,12 @@ fn prepare_batch(
             }
         }
         if trace_limit_bytes != 0 {
+            let contribution_count = product(cursor - start, width)?;
             let requested = add(
                 product(first.key.path.len(), size_of::<crate::Edge>())?,
                 add(
                     product(width, size_of::<ActionToken>())?,
-                    product(width, size_of::<u64>())?,
+                    product(add(width, contribution_count)?, size_of::<u64>())?,
                 )?,
             )?;
             check(
@@ -443,11 +448,26 @@ fn prepare_batch(
                 .try_reserve_exact(width)
                 .map_err(|_| StoreError::Allocation)?;
             aggregate_bits.extend(values[..width].iter().map(|value| value.to_bits()));
+            let mut contribution_bits = Vec::new();
+            contribution_bits
+                .try_reserve_exact(contribution_count)
+                .map_err(|_| StoreError::Allocation)?;
+            for item in &ordered[start..cursor] {
+                contribution_bits.extend(
+                    updates[item.visit]
+                        .deltas
+                        .iter()
+                        .map(|value| value.to_bits()),
+                );
+            }
             let actual = add(
                 product(path.capacity(), size_of::<crate::Edge>())?,
                 add(
                     product(traced_actions.capacity(), size_of::<ActionToken>())?,
-                    product(aggregate_bits.capacity(), size_of::<u64>())?,
+                    product(
+                        add(aggregate_bits.capacity(), contribution_bits.capacity())?,
+                        size_of::<u64>(),
+                    )?,
                 )?,
             )?;
             trace_bytes = add(trace_bytes, actual)?;
@@ -463,6 +483,7 @@ fn prepare_batch(
                 },
                 actions: traced_actions,
                 aggregate_bits,
+                contribution_bits,
                 multiplicity: cursor - start,
                 generation: generation_after,
                 next_pass: expected_pass,

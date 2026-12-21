@@ -231,6 +231,9 @@ pub(crate) fn run(
                 || record.pass_count != passes
                 || record.multiplicity == 0
                 || record.actions.len() != record.aggregate_bits.len()
+                || (!record.contribution_bits.is_empty()
+                    && record.multiplicity.checked_mul(record.actions.len())
+                        != Some(record.contribution_bits.len()))
                 || !keys.insert(
                     serde_json::to_vec(&record.key)
                         .map_err(|error| trace_error(error, boundary))?,
@@ -268,6 +271,7 @@ pub(crate) fn run(
                     vector_bytes(&record.key.path, boundary)?,
                     vector_bytes(&record.actions, boundary)?,
                     vector_bytes(&record.aggregate_bits, boundary)?,
+                    vector_bytes(&record.contribution_bits, boundary)?,
                     vector_bytes(&row.key.path, boundary)?,
                     vector_bytes(&row.actions, boundary)?,
                     vector_bytes(&row.deltas, boundary)?,

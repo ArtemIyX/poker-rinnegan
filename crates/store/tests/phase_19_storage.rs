@@ -1,8 +1,8 @@
 use std::mem::size_of;
 
 use rinnegan_store::{
-    ActionLayoutKind, ActionToken, Descriptor, Edge, LogicalKey, Namespace, ProbeStats,
-    RegretFormat, RegretView, ResidentLimits, ResidentStore, StoreError, Update,
+    ActionLayoutKind, ActionToken, AggregateTrace, Descriptor, Edge, LogicalKey, Namespace,
+    ProbeStats, RegretFormat, RegretView, ResidentLimits, ResidentStore, StoreError, Update,
 };
 
 fn namespace() -> Namespace {
@@ -109,6 +109,91 @@ fn typed_storage_and_bounded_committed_trace() {
     assert_eq!(ranges[0].maximum_units, Some(1));
     assert_eq!(ranges[0].values_at_or_above_50_75_90_95, [0; 4]);
     assert_eq!(ranges[1].minimum_units, None);
+}
+
+#[test]
+fn raw_trace_preserves_visit_order_and_recomputes_adjacent_pair_bits() {
+    let limits = ResidentLimits {
+        action_layout: ActionLayoutKind::Occupied,
+        ..ResidentLimits::default()
+    };
+    let mut store = ResidentStore::new(namespace(), limits).unwrap();
+    let updates = [
+        update(0, [1e16, -0.0]),
+        update(0, [1.0, -0.0]),
+        update(1, [5.0, 0.0]),
+        update(0, [-1e16, -0.0]),
+        update(1, [7.0, 2.0]),
+        update(0, [1.0, -0.0]),
+        update(0, [3.0, -0.0]),
+    ];
+    // The metadata and reduced vectors alone would fit this cap. The
+    // raw vectors must count toward the same trace allocation budget.
+    let aggregate_only_bytes = 2
+        * (size_of::<AggregateTrace>()
+            + size_of::<Edge>()
+            + 2 * size_of::<ActionToken>()
+            + 2 * size_of::<u64>());
+    let before = store.physical_digest();
+    assert!(matches!(
+        store.prepare_epoch_traced(
+            &updates,
+            0,
+            0,
+            96,
+            ProbeStats::default(),
+            0,
+            aggregate_only_bytes
+        ),
+        Err(StoreError::Capacity {
+            component: "numeric trace",
+            ..
+        })
+    ));
+    assert_eq!(store.physical_digest(), before);
+    let batch = store
+        .prepare_epoch_traced(&updates, 0, 0, 96, ProbeStats::default(), 0, 8192)
+        .unwrap();
+    let trace = store.commit_traced(batch).unwrap();
+    assert_eq!(trace.len(), 2);
+    for row in trace {
+        let expected: Vec<_> = updates
+            .iter()
+            .filter(|update| update.key == row.key)
+            .flat_map(|update| update.deltas.iter().map(|value| value.to_bits()))
+            .collect();
+        let width = row.actions.len();
+        assert_eq!(row.contribution_bits, expected);
+        assert_eq!(row.contribution_bits.len(), row.multiplicity * width);
+        for action in 0..width {
+            // Independent bottom-up tree, carrying odd elements forward.
+            let mut level: Vec<_> = row
+                .contribution_bits
+                .iter()
+                .skip(action)
+                .step_by(width)
+                .map(|&bits| f64::from_bits(bits))
+                .collect();
+            while level.len() > 1 {
+                level = level
+                    .chunks(2)
+                    .map(|pair| {
+                        if pair.len() == 1 {
+                            pair[0]
+                        } else {
+                            pair[0] + pair[1]
+                        }
+                    })
+                    .collect();
+            }
+            assert_eq!(row.aggregate_bits[action], level[0].to_bits());
+        }
+        let mut legacy = serde_json::to_value(&row).unwrap();
+        legacy.as_object_mut().unwrap().remove("contribution_bits");
+        let decoded: AggregateTrace = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(decoded.contribution_bits.is_empty());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+    }
 }
 
 #[test]
