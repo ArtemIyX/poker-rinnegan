@@ -436,10 +436,12 @@ impl Manifest {
             }
             (Some(_), Some(_)) => false,
         };
-        let valid_minor = if self.average_blobs.is_empty() {
-            self.minor == 0
-        } else {
+        let averaging =
+            !self.average_blobs.is_empty() || self.trainer.get("averaging_window").is_some();
+        let valid_minor = if averaging {
             self.regret_format() == RegretFormat::F64 && self.minor == 1
+        } else {
+            self.minor == 0
         };
         validate_average_blobs(&self.average_blobs)?;
         if !valid_format
@@ -1014,7 +1016,7 @@ pub(crate) fn write_segments_in(
     let manifest = Manifest {
         format: format.to_owned(),
         major,
-        minor: 0,
+        minor: u16::from(trainer.get("averaging_window").is_some()),
         byte_order: "little-endian".to_owned(),
         validation: "sealed".to_owned(),
         generation,
@@ -1487,7 +1489,7 @@ fn convert_verified_f64_segments_to_format(
     if manifest.regret_format() != RegretFormat::F64 {
         return Err(CodecError::Incompatible("conversion source must be f64"));
     }
-    if !manifest.average_blobs.is_empty() {
+    if !manifest.average_blobs.is_empty() || manifest.trainer.get("averaging_window").is_some() {
         return Err(CodecError::Incompatible(
             "conversion source includes averaging contributions",
         ));

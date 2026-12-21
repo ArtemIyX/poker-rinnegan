@@ -50,6 +50,7 @@ impl AverageWindow {
     pub fn validate(self, epoch_passes: u64, horizon: u64) -> Result<(), TrainError> {
         if epoch_passes == 0
             || self.sample_count == 0
+            || self.sample_count > (1u64 << 53)
             || self.interval == 0
             || self.warmup_end < self.start
             || self.first_boundary <= self.warmup_end

@@ -1,12 +1,15 @@
 //! Durable resident run lifecycle. Checkpoint files and recovery selection belong
 //! to the store; model, trainer identity and operator receipts belong here.
 use super::*;
+#[path = "resident_averaging.rs"]
+mod averaging;
 #[path = "regret_replay.rs"]
 pub(super) mod replay;
 use crate::{
     config::{TrainingConfig, read_bounded, resident_training_config},
     training::{self, CHECKPOINTS, LifecycleError, ResumeProfile, SNAPSHOT},
 };
+use averaging::WindowState;
 use rinnegan_store::{
     codec::{CodecError as NativeError, Manifest, ParentIdentity},
     publish::{self, PublishReceipt, WriterLock},
@@ -330,7 +333,7 @@ fn recover_run(
     directory: &Path,
     config: &TrainingConfig,
     limits: ResidentLimits,
-) -> Result<Recovery<(ResidentRun, DigestTimings)>, ResidentFailure> {
+) -> Result<Recovery<(ResidentRun, DigestTimings, usize)>, ResidentFailure> {
     let boundary = Boundary::default();
     let expected_marker = match config.regret_format() {
         rinnegan_store::RegretFormat::F64 => FORMAT,
@@ -345,6 +348,7 @@ fn recover_run(
             boundary,
         ));
     }
+    let average_peak = std::cell::Cell::new(0);
     restore::recover_with_format(
         &directory.join(CHECKPOINTS),
         namespace_with_buckets(config.identity, config.buckets())
@@ -358,7 +362,15 @@ fn recover_run(
                 config.limits,
                 config.regret_format(),
             )
-            .map_err(checkpoint_state_error)
+            .map_err(checkpoint_state_error)?;
+            if let Some(window) = WindowState::decode(manifest, config)? {
+                average_peak.set(
+                    average_peak
+                        .get()
+                        .max(window.validate_files(directory, config, limits)?),
+                );
+            }
+            Ok(())
         },
         |store, manifest| {
             let (run, timings) = ResidentRun::from_checkpoint_with_profile_timed(
@@ -379,7 +391,7 @@ fn recover_run(
                     "resident checkpoint training variant",
                 ));
             }
-            Ok((run, timings))
+            Ok((run, timings, average_peak.get()))
         },
     )
     .map_err(|error| native_failure(error, Boundary::default()))
@@ -474,6 +486,13 @@ pub(super) fn start(
     other_allowance(limits, boundary)?;
     let workers = config.spec.training.workers;
     let mut peak = Peak::new(&config, boundary)?;
+    if let Some(request) = options.averaging {
+        peak.averaging = Some(
+            WindowState::open(request, 0, &config, 0, None)
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?,
+        );
+        peak.new_averaging_window = true;
+    }
     if (options.numeric_trace_bytes.is_some() || options.choice_trace_bytes.is_some())
         && !config.is_r1()
     {
@@ -615,10 +634,10 @@ pub(crate) fn resume(
         ));
     }
     if override_cadence
-        .is_some_and(|cadence| cadence == 0 || !config.is_local12() || additional_epochs == 0)
+        .is_some_and(|cadence| cadence == 0 || !config.is_r1() || additional_epochs == 0)
     {
         return Err(invalid(
-            "checkpoint cadence override requires positive cadence and mutable local12 continuation",
+            "checkpoint cadence override requires positive cadence and mutable R1 continuation",
             boundary,
         ));
     }
@@ -638,8 +657,9 @@ pub(crate) fn resume(
     let restore_started = Instant::now();
     let recovered = recover_run(directory, &config, limits)?;
     peak.profile.restore_nanos = restore_started.elapsed().as_nanos();
-    let (run, digest_timings) = recovered.value;
+    let (run, digest_timings, average_peak) = recovered.value;
     peak.profile.restore_digest = digest_timings;
+    peak.average_peak = average_peak;
     let parent = recovered.receipt.identity.clone();
     let receipt = serde_json::to_value(recovered.receipt)
         .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
@@ -649,6 +669,38 @@ pub(crate) fn resume(
         durable: Some(run.next_pass()),
         attempted_pass: None,
     };
+    peak.averaging = WindowState::decode(&recovered.manifest, &config)
+        .map_err(|error| native_failure(error, boundary))?;
+    if profile.disable_averaging && peak.averaging.is_some() {
+        return Err(invalid(
+            "existing averaging window cannot be disabled",
+            boundary,
+        ));
+    }
+    if let Some(request) = profile.averaging {
+        if peak.averaging.is_some() {
+            return Err(invalid(
+                "existing averaging window cannot be changed",
+                boundary,
+            ));
+        }
+        let warmup_end = profile
+            .warmup_epochs
+            .checked_mul(run.epoch_passes())
+            .and_then(|passes| run.next_pass().checked_add(passes))
+            .ok_or_else(|| numeric(boundary))?;
+        peak.averaging = Some(
+            WindowState::open(request, run.next_pass(), &config, warmup_end, Some(&parent))
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?,
+        );
+        peak.new_averaging_window = true;
+    }
+    if override_cadence.is_some() && !config.is_local12() && peak.averaging.is_none() {
+        return Err(invalid(
+            "micro checkpoint cadence override requires an averaging window",
+            boundary,
+        ));
+    }
     peak.sample_host("after-restore", boundary)?;
     if additional_epochs == 0 {
         return finish_report(
@@ -716,6 +768,9 @@ struct Peak {
     checkpoint_retained_cache_bytes: usize,
     checkpoint_retained_stack_bytes: usize,
     warmup_logical_digest: Option<String>,
+    averaging: Option<WindowState>,
+    new_averaging_window: bool,
+    average_peak: usize,
 }
 
 /// Separate coordinator wall time from aggregate worker timings, which overlap.
@@ -1033,7 +1088,7 @@ fn capacity_sample(
         ),
         (
             "average_bytes",
-            store.allocated.average,
+            store.allocated.average.max(peak.average_peak),
             limits.ledger.average,
         ),
         ("cards_peak_bytes", peak.cards, limits.ledger.cards),
@@ -1441,6 +1496,41 @@ fn execute(
     } else {
         None
     };
+    // Persist the schedule before any learning can advance. Otherwise a
+    // failed first sweep could restore a legacy generation and silently
+    // resume without the requested window.
+    if peak.new_averaging_window {
+        let window = peak
+            .averaging
+            .as_ref()
+            .ok_or_else(|| invalid("missing new averaging window", boundary))?;
+        let mut checkpoint_metadata = metadata(&run, config, boundary)?;
+        checkpoint_metadata["averaging_window"] = json!(window);
+        logical = run
+            .logical_digest()
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        let receipt = publish::publish_with_average_blobs(
+            writer,
+            run.store(),
+            checkpoint_metadata,
+            logical.clone(),
+            parent,
+            config.spec.storage.keep_generations as usize,
+            config.spec.storage.min_free_bytes,
+            free_space,
+            &window.references(),
+        )
+        .map_err(|error| native_failure(error, boundary))?;
+        parent = Some(receipt.identity.clone());
+        boundary.durable = Some(run.next_pass());
+        event(
+            directory,
+            &json!({"event": "averaging-window-opened", "next_pass": run.next_pass(),
+            "receipt": receipt}),
+            boundary,
+        )?;
+        saved = Some(receipt);
+    }
     while run.next_pass() < target {
         let epoch_started = Instant::now();
         let warming = run.next_pass() < warmup_end;
@@ -1631,6 +1721,15 @@ fn execute(
                 "counters": report.counters, "trace_digest": report.trace_digest,
             })
         };
+        if let Some(window) = &mut peak.averaging
+            && let Some((receipt, average_peak, merge_peak)) =
+                window.advance(&run, writer, directory, config, limits, boundary)?
+        {
+            peak.average_peak = peak.average_peak.max(average_peak);
+            peak.merge = peak.merge.max(merge_peak);
+            event(directory, &receipt, boundary)?;
+            peak.sample_host("after-averaging", boundary)?;
+        }
         let scheduled = run.next_pass() == target
             || (run.next_pass() / config.spec.training.epoch_passes)
                 .is_multiple_of(peak.checkpoint_every_epochs);
@@ -1742,15 +1841,23 @@ fn execute(
                 failure.receipt["operation"] = json!("publish_checkpoint");
                 failure
             };
-            let receipt = publish::publish(
+            let mut checkpoint_metadata = metadata(&run, config, boundary).map_err(save_failure)?;
+            let references = if let Some(window) = &peak.averaging {
+                checkpoint_metadata["averaging_window"] = json!(window);
+                window.references()
+            } else {
+                Vec::new()
+            };
+            let receipt = publish::publish_with_average_blobs(
                 writer,
                 run.store(),
-                metadata(&run, config, boundary).map_err(save_failure)?,
+                checkpoint_metadata,
                 logical.clone(),
                 parent,
                 config.spec.storage.keep_generations as usize,
                 config.spec.storage.min_free_bytes,
                 free_space,
+                &references,
             )
             .map_err(|error| {
                 save_failure(match error {
@@ -1873,6 +1980,7 @@ fn finish_report(
     };
     let physical_report_nanos = finish_started.elapsed().as_nanos();
     let peak_charge = Ledger {
+        average: peak.average_peak.max(store.allocated.average),
         cards: peak.cards.max(config.model.model_bytes()),
         workers: peak.workers.max(store.allocated.workers),
         merge: peak.merge.max(store.peak_merge).max(
@@ -1891,6 +1999,10 @@ fn finish_report(
         .check(peak_charge)
         .map_err(|error| ResidentFailure::store(error, boundary))?;
     let mut report = state_report(run, logical);
+    if let Some(window) = &peak.averaging {
+        report["averaging_window"] = json!(window);
+        report["average_peak_bytes"] = json!(peak.average_peak);
+    }
     report["status"] = json!("ok");
     report["backend"] = json!(match config.regret_format() {
         rinnegan_store::RegretFormat::F64 => "resident-v1",
@@ -2265,7 +2377,7 @@ pub(super) fn evaluate(
     visit_output: Option<&Path>,
 ) -> Result<Value, ResidentFailure> {
     use rinnegan_trainer::{
-        drift::ProbeCollector, policy::load_indexed_policy,
+        drift::ProbeCollector, policy::load_indexed_policy_with_average_budget,
         simulate::evaluate_frozen_lineup_with_visits,
     };
     let boundary = Boundary::default();
@@ -2286,6 +2398,10 @@ pub(super) fn evaluate(
     let opponent_limits = opponent_config.limits;
     let opponent_buckets = opponent_config.buckets();
     let opponent_format = opponent_config.regret_format();
+    let opponent_average_budget = bytes(
+        opponent_config.spec.ledger.reservations.average_bytes,
+        boundary,
+    )?;
     drop(opponent_config);
     let config = resident_training_config(config_path)
         .map_err(|error| ResidentFailure::config(error, boundary))?;
@@ -2325,21 +2441,23 @@ pub(super) fn evaluate(
                 boundary,
             )
         })?;
-    let focal = load_indexed_policy(
+    let focal = load_indexed_policy_with_average_budget(
         focal_path,
         &config.identity,
         &config.limits,
         config.buckets(),
         policy_budget,
+        bytes(config.spec.ledger.reservations.average_bytes, boundary)?,
     )
     .map_err(policy_failure)?;
     peak.sample_host("after-focal-policy-load", boundary)?;
-    let opponent = load_indexed_policy(
+    let opponent = load_indexed_policy_with_average_budget(
         opponent_path,
         &opponent_identity,
         &opponent_limits,
         opponent_buckets,
         policy_budget.saturating_sub(focal.retained_bytes()),
+        opponent_average_budget,
     )
     .map_err(policy_failure)?;
     if focal.regret_format() != config.regret_format()
@@ -2506,7 +2624,11 @@ pub(super) fn evaluate(
     }))
 }
 
-pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, ResidentFailure> {
+pub(crate) fn export(
+    directory: &Path,
+    policy_id: &str,
+    output: Option<&Path>,
+) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
     let boundary = Boundary::default();
@@ -2517,14 +2639,20 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
     let mut peak = Peak::new(&config, boundary)?;
     peak.sample_host("before-restore-for-export", boundary)?;
     let recovered = recover_run(directory, &config, limits)?;
-    let (run, _) = recovered.value;
+    let (run, _, average_peak) = recovered.value;
     let boundary = Boundary {
         committed: run.next_pass(),
         durable: Some(run.next_pass()),
         attempted_pass: None,
     };
     peak.sample_host("before-export", boundary)?;
-    let default = directory.join("policy.f32.bin");
+    let default = directory.join(match policy_id {
+        "current-v1" => "policy.f32.bin",
+        "pf-sampled-v1" => "policy.pf-sampled-v1.f32.bin",
+        "snapshot-v1" => "policy.snapshot-v1.f32.bin",
+        "combined-v1" => "policy.combined-v1.f32.bin",
+        _ => return Err(invalid("unknown policy export ID", boundary)),
+    });
     let path = output.unwrap_or(&default);
     let parent = path
         .parent()
@@ -2533,7 +2661,14 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
     let output_parent = fs::canonicalize(parent).map_err(|error| io_failure(error, boundary))?;
     let checkpoints = fs::canonicalize(directory.join(CHECKPOINTS))
         .map_err(|error| io_failure(error, boundary))?;
-    if output_parent.starts_with(&checkpoints) {
+    if output_parent.starts_with(&checkpoints)
+        || output_parent.starts_with(
+            directory
+                .join("averaging")
+                .canonicalize()
+                .unwrap_or_else(|_| directory.join("averaging")),
+        )
+    {
         return Err(invalid(
             "policy output cannot modify the checkpoint directory",
             boundary,
@@ -2543,17 +2678,34 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
         path.file_name()
             .ok_or_else(|| invalid("missing policy output filename", boundary))?,
     );
-    let receipt = export_resident_policy(&destination, &run).map_err(|error| match error {
-        PolicyError::Capacity => ResidentFailure::new("CAPACITY", 3, error, boundary),
-        PolicyError::Io(error) => io_failure(error, boundary),
-        _ => ResidentFailure::new("POLICY", 2, error, boundary),
-    })?;
+    use rinnegan_trainer::policy::AveragePolicyMode;
+    let receipt = if policy_id == "current-v1" {
+        export_resident_policy(&destination, &run).map_err(|error| match error {
+            PolicyError::Capacity => ResidentFailure::new("CAPACITY", 3, error, boundary),
+            PolicyError::Io(error) => io_failure(error, boundary),
+            _ => ResidentFailure::new("POLICY", 2, error, boundary),
+        })?
+    } else {
+        let mode = match policy_id {
+            "pf-sampled-v1" => AveragePolicyMode::PreflopOnly,
+            "snapshot-v1" => AveragePolicyMode::PostflopOnly,
+            "combined-v1" => AveragePolicyMode::Combined,
+            _ => unreachable!("validated policy ID"),
+        };
+        let window = WindowState::decode(&recovered.manifest, &config)
+            .map_err(|error| native_failure(error, boundary))?
+            .ok_or_else(|| invalid("requested average is unavailable", boundary))?;
+        window.export(mode, directory, &destination, &run, limits, boundary)?
+    };
     let mut result = serde_json::to_value(receipt)
         .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
     result["path"] = json!(path);
     result["selected_generation"] =
         json!(format!("gen-{:06}", recovered.receipt.identity.generation));
     result["recovery"] = json!(recovered.receipt);
+    if recovered.manifest.trainer.get("averaging_window").is_some() {
+        result["average_restore_peak_bytes"] = json!(average_peak);
+    }
     if config.is_local12() {
         peak.sample_host("after-export", boundary)?;
         result["certified_profile"] = json!(config.certified());

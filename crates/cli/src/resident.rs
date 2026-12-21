@@ -42,6 +42,7 @@ pub struct ResidentOptions {
     pub prefix_slots: Option<usize>,
     pub numeric_trace_bytes: Option<usize>,
     pub choice_trace_bytes: Option<usize>,
+    pub averaging: Option<rinnegan_trainer::averaging_window::AverageSchedule>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -376,6 +377,14 @@ pub fn evaluate(
 pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, ResidentFailure> {
     if options.checkpoint {
         return native::start(config_path, options);
+    }
+    if options.averaging.is_some() {
+        return Err(ResidentFailure::new(
+            "CONFIG",
+            2,
+            "averaging requires native checkpoint mode",
+            Boundary::default(),
+        ));
     }
     let started = Instant::now();
     let mut boundary = Boundary::default();

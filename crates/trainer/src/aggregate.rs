@@ -131,6 +131,10 @@ impl AggregateRow {
     }
 }
 
+pub fn append_scratch_bound(count: usize) -> Result<usize, TrainError> {
+    scratch_bound(3, count)
+}
+
 fn scratch_bound(streams: usize, count: usize) -> Result<usize, TrainError> {
     count
         .checked_mul(SOURCE_SCRATCH)
@@ -261,7 +265,7 @@ pub fn append_snapshot(
     let count = prior_count
         .checked_add(1)
         .ok_or(TrainError::Limit("aggregate source count"))?;
-    snapshots::checked_charge(scratch_bound(3, count)?, scratch_budget)?;
+    snapshots::checked_charge(append_scratch_bound(count)?, scratch_budget)?;
     let (mut boundaries, mut checksums) = if let Some((_, meta)) = prior {
         meta.validate_provenance()?;
         if meta.identity != source.identity

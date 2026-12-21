@@ -399,11 +399,20 @@ impl PreflopAverage {
     }
 
     pub fn read(
-        mut reader: impl Read,
+        reader: impl Read,
         budget: usize,
         max_path: usize,
         completed_sweeps: u64,
     ) -> Result<Self, TrainError> {
+        Self::read_with_peak(reader, budget, max_path, completed_sweeps).map(|(average, _)| average)
+    }
+
+    pub fn read_with_peak(
+        mut reader: impl Read,
+        budget: usize,
+        max_path: usize,
+        completed_sweeps: u64,
+    ) -> Result<(Self, usize), TrainError> {
         let mut magic = [0; 8];
         reader.read_exact(&mut magic)?;
         if &magic != MAGIC
@@ -464,7 +473,7 @@ impl PreflopAverage {
         if reader.read(&mut trailing)? != 0 {
             return Err(TrainError::Invalid("preflop accumulator trailing data"));
         }
-        Ok(result)
+        Ok((result, grant.peak))
     }
 }
 

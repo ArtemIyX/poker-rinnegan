@@ -378,6 +378,8 @@ pub struct ResumeProfile {
     pub aggregate_cache_bytes: Option<usize>,
     pub numeric_trace_bytes: Option<usize>,
     pub choice_trace_bytes: Option<usize>,
+    pub averaging: Option<rinnegan_trainer::averaging_window::AverageSchedule>,
+    pub disable_averaging: bool,
 }
 
 impl ResumeProfile {
@@ -388,6 +390,7 @@ impl ResumeProfile {
             || self.aggregate_cache_bytes.is_some()
             || self.numeric_trace_bytes.is_some()
             || self.choice_trace_bytes.is_some()
+            || self.averaging.is_some()
     }
 }
 
@@ -460,11 +463,16 @@ pub fn export(
     encoding: &str,
     output: Option<&Path>,
 ) -> Result<Value, LifecycleError> {
-    if policy_id != "current-v1" || encoding != "f32" {
-        return Err(ConfigError::invalid("reference export requires current-v1 and f32").into());
+    if encoding != "f32" {
+        return Err(ConfigError::invalid("policy export requires f32 encoding").into());
     }
     if crate::resident::native::is_native(directory)? {
-        return Ok(crate::resident::native::export(directory, output)?);
+        return Ok(crate::resident::native::export(
+            directory, policy_id, output,
+        )?);
+    }
+    if policy_id != "current-v1" {
+        return Err(ConfigError::invalid("reference export requires current-v1").into());
     }
     let _reader =
         WriterLock::acquire_reader(directory).map_err(crate::resident::native::lock_error)?;
@@ -483,11 +491,13 @@ pub fn play(
     deal_index: u64,
 ) -> Result<Value, LifecycleError> {
     let config = crate::config::resident_training_config(config_path)?;
-    let reader = rinnegan_trainer::policy::load_policy_with_profile(
+    let reader = rinnegan_trainer::policy::load_policy_with_average_budget(
         policy_path,
         &config.identity,
         &config.limits,
         config.buckets(),
+        usize::try_from(config.spec.ledger.reservations.average_bytes)
+            .map_err(|_| ConfigError::invalid("averaging inference budget"))?,
     )
     .map_err(policy)?;
     if reader.regret_format() != config.regret_format() {

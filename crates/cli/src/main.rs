@@ -12,6 +12,63 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, clap::Args)]
+struct AverageArguments {
+    /// Start a new immutable averaging window (default disabled).
+    #[arg(long, value_parser = ["disabled", "preflop-only", "postflop-only", "combined"])]
+    average_mode: Option<String>,
+    /// Absolute first sampled committed pass.
+    #[arg(long)]
+    average_first_pass: Option<u64>,
+    /// Sample interval in committed passes.
+    #[arg(long)]
+    average_interval: Option<u64>,
+    /// Total number of planned samples.
+    #[arg(long)]
+    average_count: Option<u64>,
+    /// Absolute warmup end, defaulting to this invocation's warmup end.
+    #[arg(long)]
+    average_warmup_end: Option<u64>,
+}
+
+impl AverageArguments {
+    fn schedule(
+        self,
+    ) -> Result<Option<rinnegan_trainer::averaging_window::AverageSchedule>, &'static str> {
+        use rinnegan_trainer::{averaging_window::AverageSchedule, policy::AveragePolicyMode};
+        let mode = match self.average_mode.as_deref() {
+            None | Some("disabled") => {
+                if self.average_first_pass.is_some()
+                    || self.average_interval.is_some()
+                    || self.average_count.is_some()
+                    || self.average_warmup_end.is_some()
+                {
+                    return Err("averaging schedule requires an enabled average mode");
+                }
+                return Ok(None);
+            }
+            Some("preflop-only") => AveragePolicyMode::PreflopOnly,
+            Some("postflop-only") => AveragePolicyMode::PostflopOnly,
+            Some("combined") => AveragePolicyMode::Combined,
+            _ => unreachable!("validated averaging mode"),
+        };
+        let (Some(first_boundary), Some(interval), Some(sample_count)) = (
+            self.average_first_pass,
+            self.average_interval,
+            self.average_count,
+        ) else {
+            return Err("averaging requires first pass, interval and count");
+        };
+        Ok(Some(AverageSchedule {
+            mode,
+            first_boundary,
+            interval,
+            sample_count,
+            warmup_end: self.average_warmup_end,
+        }))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect build identity or preflight an experiment configuration.
@@ -71,6 +128,8 @@ enum Command {
         /// Maximum per-epoch memory for ordered diagnostic opponent choices.
         #[arg(long, requires = "checkpoint")]
         choice_trace_bytes: Option<usize>,
+        #[command(flatten)]
+        averaging: AverageArguments,
     },
     /// Verify or extend a previously committed run.
     Resume {
@@ -102,6 +161,8 @@ enum Command {
         /// Maximum per-epoch memory for ordered diagnostic opponent choices.
         #[arg(long)]
         choice_trace_bytes: Option<usize>,
+        #[command(flatten)]
+        averaging: AverageArguments,
     },
     /// Fork a verified f64 checkpoint into a new diagnostic compact-regret run.
     RegretConvert {
@@ -278,8 +339,16 @@ fn main() -> ExitCode {
             prefix_slots,
             numeric_trace_bytes,
             choice_trace_bytes,
+            averaging,
         } => {
             use rinnegan_cli::resident::{ResidentOptions, execute};
+            let averaging = match averaging.schedule() {
+                Ok(schedule) => schedule,
+                Err(error) => {
+                    eprintln!("CONFIG: {error}");
+                    return ExitCode::from(2);
+                }
+            };
             let options = ResidentOptions {
                 until_pass,
                 checkpoint,
@@ -291,6 +360,7 @@ fn main() -> ExitCode {
                 prefix_slots,
                 numeric_trace_bytes,
                 choice_trace_bytes,
+                averaging,
             };
             match execute(&config, &options) {
                 Ok(report) => write_report(&report),
@@ -311,8 +381,17 @@ fn main() -> ExitCode {
             aggregate_cache_bytes,
             numeric_trace_bytes,
             choice_trace_bytes,
+            averaging,
         } => {
             use rinnegan_trainer::epoch::WorkerVariant;
+            let disable_averaging = averaging.average_mode.as_deref() == Some("disabled");
+            let averaging = match averaging.schedule() {
+                Ok(schedule) => schedule,
+                Err(error) => {
+                    eprintln!("CONFIG: {error}");
+                    return ExitCode::from(2);
+                }
+            };
             let worker_variant = worker_variant.as_deref().map(|variant| match variant {
                 "w0" => WorkerVariant::W0,
                 "w1" => WorkerVariant::W1,
@@ -332,6 +411,8 @@ fn main() -> ExitCode {
                     aggregate_cache_bytes,
                     numeric_trace_bytes,
                     choice_trace_bytes,
+                    averaging,
+                    disable_averaging,
                 },
             ))
         }

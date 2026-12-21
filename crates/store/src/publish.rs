@@ -442,7 +442,8 @@ pub fn publish_with_boundary_and_average_blobs(
     let sync_nanos = Cell::new(0u64);
     require_writer(lock)?;
     validate_average_blobs(blobs)?;
-    if !blobs.is_empty() && store.regret_format() != crate::RegretFormat::F64 {
+    let averaging = !blobs.is_empty() || trainer.get("averaging_window").is_some();
+    if averaging && store.regret_format() != crate::RegretFormat::F64 {
         return Err(CodecError::Incompatible(
             "averaging requires f64 regret storage",
         ));
@@ -555,7 +556,7 @@ pub fn publish_with_boundary_and_average_blobs(
     let segment_encoding_nanos = segment_write_nanos
         .saturating_sub(segment_sync_nanos)
         .saturating_sub(segment_timings.io_nanos);
-    if !blobs.is_empty() {
+    if averaging {
         manifest.minor = 1;
         manifest.average_blobs = blobs.to_vec();
     }

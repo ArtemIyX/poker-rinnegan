@@ -29,6 +29,43 @@ fn blob(lock: &WriterLock, payload: &[u8]) -> AverageBlob {
 }
 
 #[test]
+fn new_window_is_versioned_before_its_first_blob() {
+    let root = tempfile::tempdir().unwrap();
+    let run = root.path();
+    let store = ResidentStore::new(namespace(), ResidentLimits::default()).unwrap();
+    let lock = WriterLock::acquire(run).unwrap();
+    let receipt = publish_with_average_blobs(
+        &lock,
+        &store,
+        serde_json::json!({"averaging_window": {"completed": 0}}),
+        "0".repeat(64),
+        None,
+        2,
+        0,
+        |_| Ok(u64::MAX),
+        &[],
+    )
+    .unwrap();
+    let directory = run.join("checkpoints");
+    let (manifest, _) = read_manifest(&directory.join("gen-000001")).unwrap();
+    assert_eq!(manifest.minor, 1);
+    assert!(manifest.average_blobs.is_empty());
+    let restored = recover(
+        &directory,
+        namespace(),
+        ResidentLimits::default(),
+        |_| Ok(()),
+        |store, _| Ok(store),
+    )
+    .unwrap();
+    assert_eq!(restored.receipt.identity, receipt.identity);
+    assert_eq!(
+        restored.manifest.trainer["averaging_window"]["completed"],
+        0
+    );
+}
+
+#[test]
 fn averaging_publication_is_atomic_and_retains_fallback_dependencies() {
     let root = tempfile::tempdir().unwrap();
     let run = root.path();
