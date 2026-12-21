@@ -271,6 +271,10 @@ fn cache_lifetime_parity() {
     assert!(!result.hit);
     assert_eq!(result.assignment.bucket, expected);
     assert_eq!(cache.stats().misses, 1);
+    println!(
+        "M11_5_CACHE_LIFETIME_PARITY={}",
+        json!({"retained_bucket": expected, "model_change_miss": true, "reset_miss": true})
+    );
 }
 
 #[test]

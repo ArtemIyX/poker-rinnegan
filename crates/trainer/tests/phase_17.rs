@@ -339,6 +339,10 @@ fn pool_epoch_isolation() {
             compare(&expected[2].1, &run);
         }
     }
+    println!(
+        "M11_5_POOL_EPOCH_ISOLATION={}",
+        json!({"variants": 3, "workers": [1, 8, 16], "epochs": 3, "faults": 3})
+    );
 }
 
 #[test]
@@ -370,6 +374,10 @@ fn cache_budget_parity() {
             assert!(executor.retained_cache_bytes() <= budget);
         }
     }
+    println!(
+        "M11_5_CACHE_BUDGET_PARITY={}",
+        json!({"disabled": true, "evicting": true, "retained": true, "epochs": 3})
+    );
 }
 
 #[test]

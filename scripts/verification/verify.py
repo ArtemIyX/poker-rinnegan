@@ -54,6 +54,7 @@ PHASE10_MARKERS = {
     "no_leak": "PHASE10_NO_LEAK",
     "tie_board": "PHASE10_TIE_BOARD",
     "cache_parity": "PHASE10_CACHE_PARITY",
+    "cache_lifetime_parity": "M11_5_CACHE_LIFETIME_PARITY",
 }
 PHASE11_MARKERS = {
     "tiny_tree": "PHASE11_TINY_TREE",
@@ -89,6 +90,8 @@ PHASE17_MARKERS = {
     "chunk_order": "PHASE17_CHUNK_ORDER",
     "worker_abort": "PHASE17_WORKER_ABORT",
     "epoch_freshness": "PHASE17_EPOCH_FRESHNESS",
+    "pool_epoch_isolation": "M11_5_POOL_EPOCH_ISOLATION",
+    "cache_budget_parity": "M11_5_CACHE_BUDGET_PARITY",
 }
 PHASE18_MARKERS = {
     "pilot_receipt": "PHASE18_PILOT_RECEIPT",
