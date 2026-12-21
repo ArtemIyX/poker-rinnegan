@@ -8,6 +8,9 @@ rust-version.workspace = true
 name = "rinnegan"
 path = "src/main.rs"
 
+[features]
+worker-software-profile = ["rinnegan-trainer/worker-software-profile"]
+
 [dependencies]
 blake3.workspace = true
 clap.workspace = true

@@ -10,6 +10,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(feature = "worker-software-profile")]
+use crate::software_profile::{self, Allocation, Timer};
+
 use crate::{
     DecisionKey, RunIdentity, RunLimits, TrainError, adapter,
     epoch::{CHUNK_BYTES, CHUNK_PASSES, TRAVERSAL_BYTES},
@@ -31,6 +34,13 @@ impl FrozenRows for Reader<'_> {
     ) -> Result<Option<RegretView<'_>>, TrainError> {
         let key = to_key(key);
         let tokens: Vec<_> = actions.iter().copied().map(action_token).collect();
+        #[cfg(feature = "worker-software-profile")]
+        software_profile::growth::<ActionToken>(
+            Allocation::ActionTokens,
+            actions.len(),
+            0,
+            tokens.capacity(),
+        );
         let mut stats = self.stats.get();
         let row = self.view.read_typed(&key, &tokens, &mut stats)?;
         self.stats.set(stats);
@@ -113,9 +123,18 @@ impl Chunk {
                         self.bytes() + size_of::<Prefix>(),
                         CHUNK_BYTES,
                     )?;
+                    #[cfg(feature = "worker-software-profile")]
+                    let previous = self.prefixes.capacity();
                     self.prefixes
                         .try_reserve_exact(1)
                         .map_err(|_| TrainError::Limit("chunk prefixes"))?;
+                    #[cfg(feature = "worker-software-profile")]
+                    software_profile::growth::<Prefix>(
+                        Allocation::ChunkPrefixes,
+                        1,
+                        previous,
+                        self.prefixes.capacity(),
+                    );
                     capacity("chunk output", self.bytes(), CHUNK_BYTES)?;
                 }
                 self.prefixes.push(node);
@@ -132,9 +151,18 @@ impl Chunk {
                 self.bytes() + size_of::<Visit>(),
                 CHUNK_BYTES,
             )?;
+            #[cfg(feature = "worker-software-profile")]
+            let previous = self.visits.capacity();
             self.visits
                 .try_reserve_exact(1)
                 .map_err(|_| TrainError::Limit("chunk visits"))?;
+            #[cfg(feature = "worker-software-profile")]
+            software_profile::growth::<Visit>(
+                Allocation::ChunkVisits,
+                1,
+                previous,
+                self.visits.capacity(),
+            );
             capacity("chunk output", self.bytes(), CHUNK_BYTES)?;
         }
         self.visits.push(visit);
@@ -223,6 +251,8 @@ pub(crate) fn run_chunk(
             .assignment_micros
             .saturating_add(draft.assignment_micros);
         chunk.lookup_micros = chunk.lookup_micros.saturating_add(draft.lookup_micros);
+        #[cfg(feature = "worker-software-profile")]
+        let conversion_started = software_profile::start();
         for (ordinal, update) in draft.updates.into_iter().enumerate() {
             adapter::validate_key_and_actions_with_buckets(
                 &update.key,
@@ -251,6 +281,8 @@ pub(crate) fn run_chunk(
                 deltas,
             })?;
         }
+        #[cfg(feature = "worker-software-profile")]
+        software_profile::finish(conversion_started, Timer::ChunkConversion, 0);
         chunk.passes[offset] = pass;
         chunk.trace_digests[offset] = *blake3::Hash::from_hex(&draft.trace_digest)
             .map_err(|_| TrainError::Invalid("epoch trace digest"))?

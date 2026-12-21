@@ -1,4 +1,6 @@
 //! One frozen, deterministic external-sampling pass per commit.
+#[cfg(feature = "worker-software-profile")]
+use crate::software_profile::{self, Allocation, Timer};
 use crate::{
     DecisionKey, PathEdge, Row, RunLimits, TrainError, adapter,
     map::{self, DeltaRow, MapUsage, street_index},
@@ -623,6 +625,8 @@ pub(crate) fn walk_pass(
     let mut path = Vec::new();
     path.try_reserve_exact(limits.max_path)
         .map_err(|_| TrainError::Limit("path allocation"))?;
+    #[cfg(feature = "worker-software-profile")]
+    software_profile::growth::<PathEdge>(Allocation::Path, limits.max_path, 0, path.capacity());
     let utility = walk.visit(root, &mut path)?;
     Ok(PassDraft {
         utility,
@@ -749,6 +753,8 @@ impl Walk<'_> {
         let street = street_index(state.snapshot().street);
         match &state.snapshot().phase {
             Phase::Terminal { settlement } => {
+                #[cfg(feature = "worker-software-profile")]
+                let terminal_started = software_profile::start();
                 if settlement
                     .utilities
                     .iter()
@@ -769,7 +775,10 @@ impl Walk<'_> {
                     path: path.clone(),
                     utilities: settlement.utilities,
                 })?;
-                Ok(settlement.utilities[self.target.index()] as f64)
+                let utility = settlement.utilities[self.target.index()] as f64;
+                #[cfg(feature = "worker-software-profile")]
+                software_profile::finish(terminal_started, Timer::Terminal, 0);
+                Ok(utility)
             }
             Phase::Chance { next_street } => {
                 add(&mut self.counters.reveals, 1)?;
@@ -782,7 +791,12 @@ impl Walk<'_> {
             }
             Phase::Showdown => {
                 add(&mut self.counters.showdowns, 1)?;
-                self.visit(settle(&state, self.context)?, path)
+                #[cfg(feature = "worker-software-profile")]
+                let settlement_started = software_profile::start();
+                let settled = settle(&state, self.context)?;
+                #[cfg(feature = "worker-software-profile")]
+                software_profile::finish(settlement_started, Timer::Settlement, 0);
+                self.visit(settled, path)
             }
             Phase::Betting { actor } => {
                 let actor = *actor;
@@ -856,6 +870,13 @@ impl Walk<'_> {
                     actions.len() as u64,
                 )?;
                 let mut q = Vec::with_capacity(actions.len());
+                #[cfg(feature = "worker-software-profile")]
+                software_profile::growth::<f64>(
+                    Allocation::ActionValues,
+                    actions.len(),
+                    0,
+                    q.capacity(),
+                );
                 for (index, action) in actions.iter().copied().enumerate() {
                     q.push(self.descend(
                         apply(&state, actor, action)?,
@@ -863,6 +884,8 @@ impl Walk<'_> {
                         PathEdge::ActionOrdinal(index as u8),
                     )?);
                 }
+                #[cfg(feature = "worker-software-profile")]
+                let emission_started = software_profile::start();
                 let (utility, delta) = unit_regrets(&policy, &q)?;
                 if policy
                     .iter()
@@ -874,10 +897,13 @@ impl Walk<'_> {
                 {
                     return Err(TrainError::Numeric("policy weighted delta sum"));
                 }
-                let before = self
-                    .rows
-                    .regrets(&key, actions)?
-                    .map_or_else(|| vec![0.0; actions.len()], |view| view.to_vec());
+                #[cfg(feature = "worker-software-profile")]
+                let delta_lookup_started = software_profile::start();
+                let prior = self.rows.regrets(&key, actions)?;
+                #[cfg(feature = "worker-software-profile")]
+                let delta_lookup_nanos =
+                    software_profile::finish(delta_lookup_started, Timer::DeltaLookup, 0);
+                let before = prior.map_or_else(|| vec![0.0; actions.len()], |view| view.to_vec());
                 let after = before.iter().zip(&delta).map(|(a, b)| a + b).collect();
                 self.event(TraceEvent::Target {
                     key: key.clone(),
@@ -899,14 +925,31 @@ impl Walk<'_> {
                         .checked_mul(2)
                         .ok_or(TrainError::Numeric("update bytes"))?,
                 )?;
+                #[cfg(feature = "worker-software-profile")]
+                let prior_capacity = self.updates.capacity();
                 self.updates
                     .try_reserve(1)
                     .map_err(|_| TrainError::Limit("delta allocation"))?;
+                #[cfg(feature = "worker-software-profile")]
+                if self.updates.len() == prior_capacity {
+                    software_profile::growth::<DeltaRow>(
+                        Allocation::DeltaRows,
+                        1,
+                        prior_capacity,
+                        self.updates.capacity(),
+                    );
+                }
                 self.updates.push(DeltaRow {
                     key,
                     actions: row.actions,
                     deltas: row.regrets,
                 });
+                #[cfg(feature = "worker-software-profile")]
+                software_profile::finish(
+                    emission_started,
+                    Timer::DeltaEmission,
+                    delta_lookup_nanos,
+                );
                 Ok(utility)
             }
         }

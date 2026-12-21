@@ -12,6 +12,8 @@ mod reduce;
 pub mod resident;
 pub mod serial;
 pub mod simulate;
+#[cfg(feature = "worker-software-profile")]
+mod software_profile;
 mod worker;
 
 pub use map::{DecisionKey, PathEdge, Row, RunLimits};

@@ -209,7 +209,64 @@ class Variant(s.Variant):
     kernel: str | None = None
 
 
+COMPONENT_TIMERS = ("settlement_nanos", "terminal_nanos", "delta_emission_nanos",
+                    "delta_lookup_nanos", "chunk_conversion_nanos")
+COMPONENT_SITES = ("path", "action_values", "action_tokens", "delta_rows", "chunk_prefixes", "chunk_visits")
+COMPONENT_FIELDS = (*COMPONENT_TIMERS, *(f"{site}_{suffix}" for site in COMPONENT_SITES
+                    for suffix in ("requests", "requested_bytes", "capacity_growth_bytes")))
+
+
+def component_profile(log, chunk_rows, required=False):
+    """Match each supplementary record to the same worker's exact chunk receipt."""
+    expected = {tuple(row[:3]) for row in chunk_rows}
+    if len(expected) != len(chunk_rows):
+        raise RuntimeError("duplicate base profile chunk")
+    observed = {}
+    for line in log.splitlines():
+        if not line.startswith("WORKER_COMPONENTS "):
+            continue
+        tokens = line.split()
+        identity = tuple(map(int, tokens[1:4]))
+        fields = {}
+        for token in tokens[4:]:
+            name, value = token.split("=", 1)
+            if name in fields or int(value) < 0:
+                raise RuntimeError("invalid supplemental component field")
+            fields[name] = int(value)
+        if set(fields) != set(COMPONENT_FIELDS) or identity in observed:
+            raise RuntimeError("incomplete or duplicate supplemental component record")
+        observed[identity] = fields
+    if not observed and not required:
+        return None
+    if set(observed) != expected:
+        raise RuntimeError("supplemental records do not match every base profile chunk")
+    total = {field: sum(row[field] for row in observed.values()) for field in COMPONENT_FIELDS}
+    workers = {}
+    for (_, _, worker), row in observed.items():
+        worker_total = workers.setdefault(worker, dict.fromkeys(COMPONENT_FIELDS, 0))
+        for field, value in row.items():
+            worker_total[field] += value
+    elapsed = 1000 * sum(row[6] for row in chunk_rows)
+    assignment = 1000 * sum(row[7] for row in chunk_rows)
+    lookup = 1000 * sum(row[8] for row in chunk_rows) + total["delta_lookup_nanos"]
+    evaluation = total["settlement_nanos"] + total["terminal_nanos"]
+    emission = total["delta_emission_nanos"] + total["chunk_conversion_nanos"]
+    return {
+        "chunks": len(observed), "totals": total, "workers": workers,
+        "worker_chunk_elapsed_nanos": elapsed,
+        "assignment_fraction": assignment / elapsed,
+        "lookup_fraction_including_delta_read": lookup / elapsed,
+        "direct_evaluation_fraction": evaluation / elapsed,
+        "delta_emission_and_conversion_fraction": emission / elapsed,
+        "residual_traversal_fraction": max(0, elapsed - assignment - lookup - evaluation - emission) / elapsed,
+        "timing_note": "settlement and terminal accounting measured separately; delta emission excludes second regret lookup; residual includes other traversal and measurement overhead",
+        "allocation_note": "instrumented explicit Vec capacity requests and observed growth only, not global heap calls or serde allocations; no allocator interception",
+    }
+
+
 class Experiment(s.Scalability):
+    require_components = False
+
     def __init__(self, *args):
         super().__init__(*args)
         for row in self.observations:
@@ -339,6 +396,7 @@ class Experiment(s.Scalability):
                 "timings": result["state"]["timings"],
                 "coordinator_samples": [line for line in log.splitlines() if line.startswith("COORDINATOR_")],
                 "boundary": s.exact_boundary(result["state"]),
+                "software_components": component_profile(log, rows, self.require_components),
                 "raw_receipt": receipt,
             })
             return s.exact_boundary(result["state"])
@@ -855,7 +913,10 @@ def main():
     parser.add_argument("--kernel-receipts", type=Path, help="kernel-microbenchmark.json from a completed phase")
     parser.add_argument("--continue-from", type=Path, help="retain receipts and reuse successful cells after an interrupted trial")
     parser.add_argument("--cache-slot-bytes", type=int, help="native slot size measured by phase_10 forced eviction")
+    parser.add_argument("--require-components", action="store_true", help="require the supplemental diagnostic build for profile-only measurements")
     args = parser.parse_args()
+    if args.require_components and args.phase != "profiles":
+        parser.error("--require-components is profile-only")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     hardware = inventory(args.out.parent)
     if args.phase == "inventory":
@@ -887,6 +948,7 @@ def main():
     q.evidence.write_json("ryzen-hardware.json", hardware)
     experiment = Experiment(q, {s.STARTS[0]: args.one_million.resolve(),
                                  s.STARTS[1]: args.ten_million.resolve()}, (), prior)
+    experiment.require_components = args.require_components
     matrix = hardware["placements"]
     if args.phase == "pmu":
         pmu_profile(experiment, variant(args.binary.resolve(), 16, "pmu", [], profile=True))
@@ -920,6 +982,10 @@ def main():
         for count in (1, 8, 16, 32):
             profile = variant(args.binary.resolve(), count, "profile", [], profile=True)
             endpoint = experiment.profile(profile, count, f"profile-{count}")
+            if args.require_components:
+                v.require_matching(endpoint["logical_digest"],
+                    "2cffdc365344fc0229da02488f1672ee14277af1abe46cceb672ad155005c899",
+                    "supplemental archived F1 endpoint")
             if reference is None:
                 reference = endpoint
             v.require_matching(endpoint, reference, "profile exact learning state")

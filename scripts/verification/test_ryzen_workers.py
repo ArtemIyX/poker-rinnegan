@@ -1,6 +1,6 @@
 """Topology and frozen matrix tests independent of host topology."""
 import unittest
-from ryzen_workers import cpu_list, placements, screen_claims, paired_stats, noisy
+from ryzen_workers import cpu_list, placements, screen_claims, paired_stats, noisy, component_profile, COMPONENT_FIELDS
 
 
 class Topology(unittest.TestCase):
@@ -50,3 +50,25 @@ class Gates(unittest.TestCase):
         self.assertAlmostEqual(checked["worker_plus_table_reduction_percent"], 20)
         self.assertFalse(noisy(checked, "same"))
         self.assertTrue(noisy(checked, "restart"))
+
+
+class Components(unittest.TestCase):
+    def test_components_match_chunks_and_exclude_nested_lookup(self):
+        rows = [[384, 0, 3, 0, 0, 0, 100, 30, 5], [384, 1, 4, 0, 0, 0, 100, 30, 5]]
+        fields = dict.fromkeys(COMPONENT_FIELDS, 0)
+        fields.update(settlement_nanos=5_000, terminal_nanos=10_000, delta_emission_nanos=15_000,
+                      delta_lookup_nanos=2_000, chunk_conversion_nanos=5_000, chunk_visits_requests=3)
+        suffix = " ".join(f"{key}={value}" for key, value in fields.items())
+        log = f"WORKER_COMPONENTS 384 0 3 {suffix}\nWORKER_COMPONENTS 384 1 4 {suffix}"
+        report = component_profile(log, rows, required=True)
+        self.assertEqual(report["chunks"], 2)
+        self.assertEqual(report["totals"]["chunk_visits_requests"], 6)
+        self.assertAlmostEqual(report["direct_evaluation_fraction"], .15)
+        self.assertAlmostEqual(report["lookup_fraction_including_delta_read"], .07)
+        self.assertAlmostEqual(report["delta_emission_and_conversion_fraction"], .20)
+        self.assertAlmostEqual(report["residual_traversal_fraction"], .28)
+        self.assertIsNone(component_profile("", rows))
+        with self.assertRaises(RuntimeError):
+            component_profile("", rows, required=True)
+        with self.assertRaises(RuntimeError):
+            component_profile(log + "\n" + log, rows, required=True)

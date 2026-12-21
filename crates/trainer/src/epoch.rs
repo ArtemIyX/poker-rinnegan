@@ -421,6 +421,8 @@ impl DispatchState {
                 let live = self.live_workers.fetch_add(1, Ordering::AcqRel) + 1;
                 self.peak_active_workers.fetch_max(live, Ordering::AcqRel);
                 let before = profile.then(rinnegan_platform::sample);
+                #[cfg(feature = "worker-software-profile")]
+                let components = crate::software_profile::Scope::enter(profile);
                 let result = worker::run_chunk(inputs, id, cache, &self.cancel);
                 self.live_workers.fetch_sub(1, Ordering::AcqRel);
                 let mut chunk = result?;
@@ -466,6 +468,12 @@ impl DispatchState {
                         }
                     }
                 }
+                #[cfg(feature = "worker-software-profile")]
+                components.complete(
+                    inputs.first_pass,
+                    id,
+                    rayon::current_thread_index().unwrap_or(usize::MAX),
+                );
                 if options.fail_chunk == Some(id) {
                     return Err(TrainError::Invalid("injected epoch worker failure"));
                 }
