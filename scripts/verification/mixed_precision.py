@@ -391,7 +391,8 @@ class MixedPrecision(Experiment):
             return
         if not self.build_provenance():
             return
-        controls = [self.golden(start) for start in STARTS]
+        controls = [self.golden(start, baseline=baseline)
+                    for start in STARTS for baseline in (True, False)]
         if any(control["status"] != "ok" for control in controls) or phase == "baseline":
             return
         floating, mixed = [self.native_replay(scale) for scale in (0, F32)]
