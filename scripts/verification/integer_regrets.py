@@ -20,12 +20,13 @@ import sqlite3
 import statistics
 import struct
 import tempfile
+import time
 import tomllib
 
 import verify as v
 from local12_qualification import Qualification, copy_run, fixture, promote, GIB, MIB
 from resident_recovery import checkpoint_inventory
-from scalability import exact_boundary, KNOWN_START_DIGESTS, STARTS, WORKERS, WARMUP, TIMED, SUSTAINED
+from scalability import exact_boundary, initial_host_refusal, KNOWN_START_DIGESTS, STARTS, WORKERS, WARMUP, TIMED, SUSTAINED
 
 SCALES = (1, 4, 16, 64)
 STRESS_SCALE = 256
@@ -38,6 +39,8 @@ EVALUATION_SEEDS = {seed: 19_200_000 + seed for seed in HELD_OUT}
 PROBE_SEEDS = {seed: 19_100_000 + seed for seed in (CALIBRATION, *HELD_OUT)}
 BOOTSTRAP_SEED = 19_300_000
 TRACE_BYTES = 64 * MIB
+ADMISSION_ATTEMPTS = 10
+ADMISSION_BACKOFF_SECONDS = 60
 GOLDEN = {
     STARTS[0]: "4cc58d96d7de6c5db345eddf1e9697484dd1486508b8de177155907e242e9af5",
     STARTS[1]: "f93602bb11d8dc5d08df56bea61ed8d30d7734aa137642a2d50c05f68d9125c9",
@@ -95,8 +98,38 @@ def arm_config(destination, model, geometry, scale, seed, schedule, *, source=No
     return config, destination / "runs" / label
 
 
+def watched_paths(arguments, cwd):
+    """Describe immutable inputs and absent destinations before any dispatch."""
+    args = list(map(str, arguments))
+    def path(flag):
+        return (Path(cwd) / args[args.index(flag) + 1]).resolve() if flag in args else None
+
+    runs = [value for flag in ("--run", "--source", "--reference", "--candidate") if (value := path(flag))]
+    config = path("--config")
+    if args[0] in ("resident", "regret-convert"):
+        content = tomllib.loads(config.read_text(encoding="utf-8"))
+        runs.append((config.parent / content["storage"]["run_root"] / content["run_id"]).resolve())
+    files = [value for flag in ("--config", "--opponent-config", "--focal", "--opponent",
+                                "--probes", "--output", "--probe-output", "--visit-output")
+             if (value := path(flag))]
+    return runs, files
+
+
+def guarded_state(runs, files):
+    def metadata(path):
+        if not path.exists():
+            return None
+        details = path.stat()
+        return details.st_size, details.st_mtime_ns
+
+    return {
+        "runs": {str(run): {"exists": run.exists(), "checkpoint": checkpoint_inventory(run)} for run in runs},
+        "files": {str(path): metadata(path) for path in files},
+    }
+
+
 class IntegerQualification(Qualification):
-    def command(self, label, arguments, cwd):
+    def dispatch(self, label, arguments, cwd):
         try:
             return super().command(label, arguments, cwd)
         except RuntimeError:
@@ -107,6 +140,27 @@ class IntegerQualification(Qualification):
                 if receipt["exit"] == 5 and state.get("code") == "NUMERIC" and "integer_regret" in state:
                     return state, receipt
             raise
+
+    def command(self, label, arguments, cwd, *, start=0):
+        runs, files = watched_paths(arguments, cwd)
+        before = guarded_state(runs, files)
+        for attempt in range(ADMISSION_ATTEMPTS):
+            attempt_label = label if attempt == 0 else f"{label}-admission-{attempt}"
+            value, command = self.dispatch(attempt_label, arguments, cwd)
+            command["receipt_label"] = attempt_label
+            refusal = value
+            if command["exit"] is None and value.get("code") == "HOST_LIMIT":
+                # Launcher refusal guarantees the command never executed.
+                refusal = dict(value, last_committed_pass=0, last_durable_pass=None)
+            if (command["exit"] not in (None, 3)
+                    or not initial_host_refusal({"status": "failed", "start": start, "refusal": refusal})
+                    or attempt == ADMISSION_ATTEMPTS - 1):
+                return value, command
+            v.require_matching(guarded_state(runs, files), before, "unchanged refused integer command")
+            print("Waiting for certified host headroom before retrying the same immutable inputs", flush=True)
+            time.sleep(ADMISSION_BACKOFF_SECONDS)
+            v.require_matching(guarded_state(runs, files), before, "unchanged integer retry inputs")
+        raise AssertionError("bounded admission retry exhausted without receipt")
 
     def resume(self, label, run, start, target, epoch, workers=None, cadence=None,
                *, trace=False, warmup=0):
@@ -124,7 +178,7 @@ class IntegerQualification(Qualification):
             if warmup:
                 arguments.extend(("--warmup-epochs", warmup, "--warmup-digest"))
         before = v.inventory(run) if target == start else None
-        value, receipt = self.command(label, arguments, run)
+        value, receipt = self.command(label, arguments, run, start=start)
         result = self.boundary(value, receipt, target, epoch)
         if before is not None and result["status"] == "ok":
             v.require_matching(before, v.inventory(run), "immutable zero-work inventory")
@@ -147,6 +201,41 @@ def refusal_status(state):
 def check_state(result):
     if result["status"] == "ok":
         return result["state"]
+    return None
+
+
+def completed_conversion(history, identity):
+    """Reuse a completed conversion even when its separate read-only restore refused."""
+    for previous in reversed(history):
+        directory = Path(previous["receipt_directory"])
+        label = previous["label"]
+        labels = [label] + [f"{label}-admission-{index}" for index in range(1, ADMISSION_ATTEMPTS)]
+        for attempt_label in reversed(labels):
+            command_path = directory / f"{attempt_label}.command.json"
+            state_path = directory / f"{attempt_label}.state.json"
+            if not command_path.is_file() or not state_path.is_file():
+                continue
+            command, state = read_json(command_path), read_json(state_path)
+            if command["exit"] != 0 or state.get("status") != "ok":
+                continue
+            v.require_matching(command["argv"][1], "regret-convert", "conversion command")
+            provenance = state["diagnostic_conversion"]
+            v.require_matching(provenance["source_manifest_digest"], identity["source"], "conversion source")
+            v.require_matching(provenance["source_next_pass"], identity["horizon"], "conversion boundary")
+            run = Path(state["run"]).resolve()
+            if not run.is_relative_to(directory.resolve()):
+                raise RuntimeError("retained conversion escaped its evidence directory")
+            snapshot = tomllib.loads((run / "config/micro-r0.toml").read_text(encoding="utf-8"))
+            training = snapshot["training"]
+            v.require_matching(training["regret"], "i32", "retained conversion format")
+            v.require_matching(training["units_per_chip"], identity["scale"], "retained conversion scale")
+            v.require_matching(training["diagnostic_source"], identity["source"], "retained conversion identity")
+            v.require_matching(manifest_digest(run), state["checkpoint"]["identity"]["manifest_digest"],
+                               "retained conversion manifest pointer")
+            if previous.get("checkpoint_inventory"):
+                v.require_matching(checkpoint_inventory(run), previous["checkpoint_inventory"],
+                                   "retained conversion checkpoint inventory")
+            return run, state, dict(command, receipt_label=attempt_label)
     return None
 
 
@@ -246,6 +335,64 @@ def common_delta_replay(trace_files, scale, database, durable_pass=9600):
                     max_increment=max_increment, exact_bound_verified=True)
     finally:
         connection.close()
+
+
+def mature_delta_bounds(trace_files, scale, start):
+    """Exact rounded-increment envelope for one accepted 384-pass common epoch."""
+    expected = (start // 384 + 1, start, start + 384)
+    trace = None
+    trace_digest = None
+    for path in trace_files:
+        if path.stat().st_size > TRACE_BYTES * 8:
+            raise RuntimeError("mature trace exceeded bounded decoder extent")
+        envelope = read_json(path)
+        if envelope["first_pass"] != start:
+            continue
+        actual = (envelope["generation"], envelope["first_pass"], envelope["next_pass"])
+        v.require_matching(actual, expected, "mature common trace boundary")
+        digest = hashlib.sha256(v.canonical_json(envelope).encode()).hexdigest()
+        if trace_digest is not None:
+            v.require_matching(digest, trace_digest, "duplicated mature common epoch")
+            continue
+        trace, trace_digest = envelope["records"], digest
+    if not isinstance(trace, list) or not trace:
+        raise RuntimeError("missing mature common epoch trace")
+    streets = [dict(street=index, minimum_increment=0, maximum_increment=0,
+                    max_multiplicity=0, actions=0) for index in range(4)]
+    for row in trace:
+        v.require_matching((row["generation"], row["next_pass"], row["pass_count"]),
+                           (expected[0], start, 384), "mature aggregate epoch")
+        if not 0 <= row["key"]["street"] <= 3 or len(row["actions"]) != len(row["aggregate_bits"]):
+            raise RuntimeError("invalid mature aggregate key or width")
+        if row["multiplicity"] <= 0:
+            raise RuntimeError("empty mature aggregate contribution list")
+        stats = streets[row["key"]["street"]]
+        stats["max_multiplicity"] = max(stats["max_multiplicity"], row["multiplicity"])
+        for bits in row["aggregate_bits"]:
+            increment = round(dyadic(bits) * scale)
+            stats["minimum_increment"] = min(stats["minimum_increment"], increment)
+            stats["maximum_increment"] = max(stats["maximum_increment"], increment)
+            stats["actions"] += 1
+    return {"streets": streets, "scale": scale, "first_pass": start, "next_pass": start + 384,
+            "trace_payload_sha256": trace_digest}
+
+
+def signed_headroom(bounds, extrema):
+    """Conservative street-wise combination, including zero prior for new rows."""
+    if len(bounds) != 4 or len(extrema) != 4:
+        raise RuntimeError("missing per-street mature range data")
+    result = []
+    for stats, prior in zip(bounds, extrema):
+        minimum = min(0, prior["min_units"] if prior["min_units"] is not None else 0)
+        maximum = max(0, prior["max_units"] if prior["max_units"] is not None else 0)
+        lower = minimum + stats["minimum_increment"]
+        upper = maximum + stats["maximum_increment"]
+        result.append(dict(stats, prior_minimum_units=minimum, prior_maximum_units=maximum,
+                           conservative_minimum_units=lower, conservative_maximum_units=upper,
+                           negative_headroom=lower + (1 << 31),
+                           positive_headroom=(1 << 31) - 1 - upper,
+                           admitted=-(1 << 31) <= lower and upper < (1 << 31)))
+    return result
 
 
 def policy_gate(metrics):
@@ -418,19 +565,71 @@ class Experiment:
         identity = key("prescreen", scale, CALIBRATION, 384, start, digest)
 
         def operation(label):
-            geometry = tomllib.loads((source / "config/micro-r0.toml").read_text(
-                encoding="utf-8"))["resident_geometry"]
-            config, run = arm_config(self.q.path / label, self.model, geometry, scale,
-                                     CALIBRATION, 384, source=digest)
-            state, command = self.q.command(label, ("regret-convert", "--source", source,
-                                                    "--config", config), config.parent.parent)
-            self.verify_sources()
-            if command["exit"] != 0:
-                return dict(status=refusal_status(state), state=state, command=command)
+            retained = completed_conversion(self.observations[identifier(identity)], identity)
+            if retained is None:
+                geometry = tomllib.loads((source / "config/micro-r0.toml").read_text(
+                    encoding="utf-8"))["resident_geometry"]
+                config, run = arm_config(self.q.path / label, self.model, geometry, scale,
+                                         CALIBRATION, 384, source=digest)
+                state, command = self.q.command(label, ("regret-convert", "--source", source,
+                                                        "--config", config), config.parent.parent)
+                self.verify_sources()
+                if command["exit"] != 0:
+                    return dict(status=refusal_status(state), state=state, command=command)
+            else:
+                run, state, command = retained
             zero = self.q.resume(label + "-zero", run, start, start, 384)
             if check_state(zero) is None:
-                return dict(status="refused", state=zero["state"], command=zero["command"])
-            return dict(status="ok", run=str(run), conversion=state, state=zero["state"], command=command)
+                return dict(status="refused", run=str(run), conversion=state,
+                            conversion_command=command, state=zero["state"], command=zero["command"])
+            v.require_matching(state["logical_digest"], zero["state"]["logical_digest"],
+                               "independently restored diagnostic conversion digest")
+            return dict(status="ok", run=str(run), conversion=state, state=zero["state"], command=command,
+                        reused_conversion=retained is not None, verification_command=zero["command"])
+
+        return self.execute(identity, operation)
+
+    def mature_trace(self, start):
+        source = self.sources[start]
+        identity = key("mature-common-trace", 0, CALIBRATION, 384, start + 384, manifest_digest(source))
+
+        def operation(label):
+            destination = self.q.path / label
+            destination.mkdir()
+            run = destination / "run"
+            copy_run(source, run)
+            v.require_matching(checkpoint_inventory(run), checkpoint_inventory(source),
+                               "immutable mature trace source copy")
+            result = self.q.resume(label, run, start, start + 384, 384, workers=16, trace=True)
+            self.verify_sources()
+            if check_state(result) is None:
+                return dict(status=refusal_status(result["state"]), result=result)
+            inventory = v.inventory(run / "numeric-trace")
+            if not inventory:
+                raise RuntimeError("mature common-delta trace files missing")
+            return dict(status="ok", run=str(run), state=result["state"], command=result["command"],
+                        trace_inventory=inventory)
+
+        return self.execute(identity, operation)
+
+    def mature_prescreen(self, scale, start, trace, conversion):
+        directory = Path(trace["run"]) / "numeric-trace"
+        v.require_matching(v.inventory(directory), trace["trace_inventory"], "immutable mature trace inventory")
+        conversion_digest = (manifest_digest(Path(conversion["run"])) if conversion["status"] == "ok" else
+                             conversion["status"])
+        identity = key("mature-aggregate-prescreen", scale, CALIBRATION, 384, start,
+                       manifest_digest(self.sources[start]), conversion=conversion_digest,
+                       trace_sha256=hashlib.sha256(v.canonical_json(trace["trace_inventory"]).encode()).hexdigest())
+
+        def operation(label):
+            bounds = mature_delta_bounds(sorted(directory.glob("pass-*.json")), scale, start)
+            if conversion["status"] != "ok":
+                return dict(status="ok", aggregate_bounds=bounds, admitted=False,
+                            headroom_status="unmeasured", conversion_status=conversion["status"])
+            extrema = conversion["conversion"]["diagnostic_conversion"]["conversion_drift"]["streets"]
+            streets = signed_headroom(bounds["streets"], extrema)
+            admitted = all(row["admitted"] for row in streets)
+            return dict(status="ok", aggregate_bounds=bounds, streets=streets, admitted=admitted)
 
         return self.execute(identity, operation)
 
@@ -677,10 +876,17 @@ class Experiment:
             return
         candidates = []
         forks = {}
+        mature_traces = {start: self.mature_trace(start) for start in STARTS}
         for scale in (*SCALES, STRESS_SCALE):
             replay = self.common_trace(trace, scale)
             conversions = [self.convert(scale, start) for start in STARTS]
-            if scale in SCALES and replay["status"] == "ok" and all(c["status"] == "ok" for c in conversions):
+            prescreens = [self.mature_prescreen(scale, start, mature_traces[start], conversion)
+                          for start, conversion in zip(STARTS, conversions)
+                          if mature_traces[start]["status"] == "ok"]
+            if (scale in SCALES and replay["status"] == "ok"
+                    and all(c["status"] == "ok" for c in conversions)
+                    and len(prescreens) == len(STARTS)
+                    and all(p["status"] == "ok" and p["admitted"] for p in prescreens)):
                 candidates.append(scale)
                 forks[scale] = {start: Path(c["run"]) for start, c in zip(STARTS, conversions)}
         if phase == "calibration":

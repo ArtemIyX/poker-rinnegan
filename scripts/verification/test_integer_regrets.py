@@ -62,6 +62,94 @@ class CommonDeltaTest(unittest.TestCase):
             self.assertEqual(rejected["attempted_units"], 2147483648)
 
 
+class AdmissionRetryTest(unittest.TestCase):
+    def refusal(self):
+        return dict(status="rejected", code="HOST_LIMIT", last_committed_pass=0,
+                    last_durable_pass=None, attempted_epoch=None, checkpoint_published=False)
+
+    def test_refused_command_retries_unchanged_run(self):
+        with tempfile.TemporaryDirectory() as work:
+            run = Path(work) / "run"
+            run.mkdir()
+            q = object.__new__(ir.IntegerQualification)
+            dispatch = [(self.refusal(), {"exit": 3}), ({"status": "ok"}, {"exit": 0})]
+            with patch.object(q, "dispatch", side_effect=dispatch) as mocked, patch.object(ir.time, "sleep") as pause:
+                result, receipt = q.command("check", ("resume", "--run", run, "--additional-epochs", 0), run)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(receipt["receipt_label"], "check-admission-1")
+            self.assertEqual(mocked.call_count, 2)
+            pause.assert_called_once_with(60)
+
+    def test_refusal_with_mutated_run_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as work:
+            run = Path(work) / "run"
+            run.mkdir()
+            q = object.__new__(ir.IntegerQualification)
+            def dispatch(*args):
+                checkpoints = run / "checkpoints"
+                checkpoints.mkdir()
+                (checkpoints / "CURRENT").write_text("unexpected new durable pointer", encoding="utf-8")
+                return self.refusal(), {"exit": 3}
+            with patch.object(q, "dispatch", side_effect=dispatch) as mocked, patch.object(ir.time, "sleep") as pause:
+                with self.assertRaises(RuntimeError):
+                    q.command("check", ("resume", "--run", run, "--additional-epochs", 0), run)
+            mocked.assert_called_once()
+            pause.assert_not_called()
+
+    def test_reuses_legacy_completed_conversion_after_zero_refusal(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            label = "prescreen-legacy-try1"
+            run = directory / label / "run"
+            config = run / "config"
+            config.mkdir(parents=True)
+            source_digest, manifest_digest = "a" * 64, "b" * 64
+            (config / "micro-r0.toml").write_text(
+                '[training]\nregret = "i32"\nunits_per_chip = 4\ndiagnostic_source = "' + source_digest + '"\n',
+                encoding="utf-8")
+            checkpoints = run / "checkpoints"
+            checkpoints.mkdir()
+            (checkpoints / "CURRENT").write_text("pointer-v1\ngen-000001\n" + manifest_digest + "\n",
+                                                 encoding="utf-8")
+            record = {"receipt_directory": str(directory), "label": label, "status": "refused"}
+            state = {"status": "ok", "run": str(run), "diagnostic_conversion": {
+                "source_manifest_digest": source_digest, "source_next_pass": 1000320},
+                "checkpoint": {"identity": {"manifest_digest": manifest_digest}}}
+            ir.write_json(directory / (label + ".state.json"), state)
+            ir.write_json(directory / (label + ".command.json"), {"exit": 0, "argv": ["rinnegan", "regret-convert"]})
+            identity = ir.key("prescreen", 4, 17, 384, 1000320, source_digest)
+            recovered, actual, receipt = ir.completed_conversion([record], identity)
+            self.assertEqual(recovered, run.resolve())
+            self.assertEqual(actual, state)
+            self.assertEqual(receipt["receipt_label"], label)
+            with self.assertRaises(RuntimeError):
+                ir.completed_conversion([record], dict(identity, scale=16))
+
+
+class MaturePrescreenTest(unittest.TestCase):
+    def test_exact_signed_increment_envelope_and_conservative_headroom(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "trace.json"
+            bits = lambda value: struct.unpack("<Q", struct.pack("<d", value))[0]
+            record = dict(key={"street": 0}, actions=[{"tag": 0}, {"tag": 1}],
+                          aggregate_bits=[bits(-2.5), bits(1.5)], multiplicity=12,
+                          generation=2, next_pass=384, pass_count=384)
+            ir.write_json(path, dict(generation=2, first_pass=384, next_pass=768, records=[record]))
+            bounds = ir.mature_delta_bounds([path], 1, 384)["streets"]
+            self.assertEqual(bounds[0]["minimum_increment"], -2)
+            self.assertEqual(bounds[0]["maximum_increment"], 2)
+            self.assertEqual(bounds[0]["max_multiplicity"], 12)
+            extrema = [dict(min_units=-(1 << 31), max_units=(1 << 31) - 2)] + [
+                dict(min_units=None, max_units=None) for _ in range(3)]
+            result = ir.signed_headroom(bounds, extrema)
+            self.assertFalse(result[0]["admitted"])
+            self.assertEqual(result[0]["negative_headroom"], -2)
+            self.assertEqual(result[0]["positive_headroom"], -1)
+            self.assertTrue(all(row["admitted"] for row in result[1:]))
+            with self.assertRaises(RuntimeError):
+                ir.mature_delta_bounds([path], 1, 768)
+
+
 class QualificationLogicTest(unittest.TestCase):
     def test_scoped_keys(self):
         original = ir.key("train", 4, 17, 96, 100032, "empty")
