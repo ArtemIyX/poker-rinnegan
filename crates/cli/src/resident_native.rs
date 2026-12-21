@@ -1620,11 +1620,44 @@ fn execute(
             if !local12 {
                 let mut diagnostic = state_report(&run, &logical);
                 diagnostic["report"] = step_report;
-                training::write_json(
-                    &directory.join(format!("diagnostics/pass-{pass:06}.json")),
-                    &diagnostic,
-                )
-                .map_err(|error| lifecycle_failure(error, boundary))?;
+                let path = directory.join(format!("diagnostics/pass-{pass:06}.json"));
+                let path = match fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        // An interrupted publication may leave an observation
+                        // for an epoch that must be replayed. Learning state and
+                        // ordered traces must agree; execution timings can vary.
+                        let prior = read_bounded(&path, DISPLAY_BASE_ALLOWANCE)
+                            .map_err(|error| ResidentFailure::config(error, boundary))?;
+                        let prior: Value = serde_json::from_slice(&prior).map_err(|error| {
+                            ResidentFailure::new("INVARIANT", 5, error, boundary)
+                        })?;
+                        if prior["logical_digest"] != diagnostic["logical_digest"]
+                            || prior["next_pass"] != diagnostic["next_pass"]
+                            || prior["report"]["trace_digests"]
+                                != diagnostic["report"]["trace_digests"]
+                            || prior["report"]["trace_digest"]
+                                != diagnostic["report"]["trace_digest"]
+                        {
+                            return Err(ResidentFailure::new(
+                                "INVARIANT",
+                                5,
+                                "replayed epoch differs from immutable diagnostic",
+                                boundary,
+                            ));
+                        }
+                        let attempt = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(|_| numeric(boundary))?
+                            .as_nanos();
+                        directory.join(format!(
+                            "diagnostics/pass-{pass:06}-retry-{attempt:032}.json"
+                        ))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => path,
+                    Err(error) => return Err(io_failure(error, boundary)),
+                };
+                training::write_json(&path, &diagnostic)
+                    .map_err(|error| lifecycle_failure(error, boundary))?;
             }
         }
         if scheduled || stop.is_some() {

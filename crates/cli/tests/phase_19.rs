@@ -172,6 +172,41 @@ fn integer_native_lifecycle() {
     assert_eq!(drift["reference_visit_weights_available"], true);
     assert!(drift["coverage"]["intersection"].as_u64().unwrap() > 0);
 
+    let interrupted = Command::new(env!("CARGO_BIN_EXE_rinnegan"))
+        .current_dir(root)
+        .env(
+            "RINNEGAN_CHECKPOINT_ERRORPOINT",
+            "before-generation-rename:denied-rename",
+        )
+        .args([
+            "resume",
+            "--run",
+            "runs/integer",
+            "--additional-epochs",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        interrupted.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    let zero = run(
+        root,
+        &[
+            "resume",
+            "--run",
+            "runs/integer",
+            "--additional-epochs",
+            "0",
+        ],
+    );
+    assert_eq!(zero["logical_digest"], integer["logical_digest"]);
+    let failed_diagnostic = root.join("runs/integer/diagnostics/pass-000096.json");
+    let original_receipt = fs::read(&failed_diagnostic).unwrap();
+
     let continued = run(
         root,
         &[
@@ -191,6 +226,18 @@ fn integer_native_lifecycle() {
         &["resident", "--config", "configs/fresh.toml", "--checkpoint"],
     );
     assert_eq!(continued["logical_digest"], fresh["logical_digest"]);
+    assert_eq!(fs::read(&failed_diagnostic).unwrap(), original_receipt);
+    assert!(
+        fs::read_dir(failed_diagnostic.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("pass-000096-retry-")
+            })
+    );
     let snapshot = root.join("runs/integer/config/micro-r0.toml");
     let original = fs::read_to_string(&snapshot).unwrap();
     fs::write(
