@@ -1,5 +1,5 @@
 //! Bounded candidate selection. Recover one complete immutable generation.
-use std::{ffi::OsStr, io::Read, path::Path};
+use std::{ffi::OsStr, io::Read, path::Path, time::Instant};
 
 use serde::Serialize;
 
@@ -121,6 +121,22 @@ pub struct RejectedCandidate {
     pub reason: String,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct RestoreTimings {
+    pub selection_and_metadata_nanos: u128,
+    pub decode_and_verify_segments_nanos: u128,
+    pub validate_state_nanos: u128,
+}
+
+impl RestoreTimings {
+    fn complete(mut self, started: Instant) -> Self {
+        self.selection_and_metadata_nanos = started.elapsed().as_nanos()
+            - self.decode_and_verify_segments_nanos
+            - self.validate_state_nanos;
+        self
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RecoveryReceipt {
     pub identity: ParentIdentity,
@@ -130,6 +146,7 @@ pub struct RecoveryReceipt {
     pub rejected: Vec<RejectedCandidate>,
     pub rejected_total: usize,
     pub lost_pass_range: Option<[u64; 2]>,
+    pub timings: RestoreTimings,
 }
 
 pub struct Recovery<T> {
@@ -193,6 +210,7 @@ fn candidate<T>(
     validate_metadata: &mut impl FnMut(&Manifest) -> Result<(), CodecError>,
     validate_state: &mut impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
     known_pass: &mut Option<u64>,
+    timings: &mut RestoreTimings,
 ) -> Result<(T, Manifest, ParentIdentity), CodecError> {
     let (directory, manifest, digest) = read_generation_in(checkpoints, generation)?;
     if pointer_digest.is_some_and(|expected| expected != digest) {
@@ -215,8 +233,14 @@ fn candidate<T>(
         }
         return Err(error);
     }
-    let store = restore_segments_in(&directory, &manifest, expected_namespace, limits)?;
-    let value = validate_state(store, &manifest)?;
+    let started = Instant::now();
+    let store = restore_segments_in(&directory, &manifest, expected_namespace, limits);
+    timings.decode_and_verify_segments_nanos += started.elapsed().as_nanos();
+    let store = store?;
+    let started = Instant::now();
+    let value = validate_state(store, &manifest);
+    timings.validate_state_nanos += started.elapsed().as_nanos();
+    let value = value?;
     let identity = ParentIdentity {
         generation,
         manifest_digest: digest,
@@ -235,6 +259,8 @@ pub fn recover<T>(
     mut validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
     mut validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
 ) -> Result<Recovery<T>, CodecError> {
+    let started = Instant::now();
+    let mut timings = RestoreTimings::default();
     let checkpoints = PinnedDirectory::open(checkpoints)?;
     let mut rejected = Vec::new();
     let mut rejected_total = 0;
@@ -254,6 +280,7 @@ pub fn recover<T>(
                 &mut validate_metadata,
                 &mut validate_state,
                 &mut pointer_pass,
+                &mut timings,
             ) {
                 Ok((value, manifest, identity)) => {
                     let receipt = RecoveryReceipt {
@@ -264,6 +291,7 @@ pub fn recover<T>(
                         rejected,
                         rejected_total,
                         lost_pass_range: None,
+                        timings: timings.complete(started),
                     };
                     return Ok(Recovery {
                         value,
@@ -308,6 +336,7 @@ pub fn recover<T>(
                 &mut validate_metadata,
                 &mut validate_state,
                 &mut candidate_pass,
+                &mut timings,
             ) {
                 Ok((value, manifest, identity)) => {
                     let next_pass = manifest.next_pass;
@@ -321,6 +350,7 @@ pub fn recover<T>(
                         lost_pass_range: pointer_pass
                             .filter(|&pass| pass > next_pass)
                             .map(|pass| [next_pass, pass]),
+                        timings: timings.complete(started),
                     };
                     return Ok(Recovery {
                         value,

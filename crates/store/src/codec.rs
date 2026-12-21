@@ -6,6 +6,7 @@ use std::{
     mem::size_of,
     path::Path,
     sync::atomic::Ordering,
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,10 @@ const REGRET_WIDTH: usize = 8;
 const WIDTHS: [usize; 3] = [HISTORY_WIDTH, ROW_WIDTH, REGRET_WIDTH];
 const NAMES: [&str; 3] = ["history-0000.bin", "rows-0000.bin", "regrets-0000.bin"];
 const LABELS: [&str; 3] = ["history", "rows", "regrets"];
+
+pub(crate) fn baseline_persistence() -> bool {
+    std::env::var("RINNEGAN_M11_5_BASELINE_PERSISTENCE").as_deref() == Ok("1")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -286,8 +291,41 @@ impl Manifest {
 
 pub(crate) use crate::checkpoint_path::PinnedDirectory;
 
+/// Time actual buffered-file writes, amortizing clocks over 64 KiB buffers.
+struct TimedFile {
+    file: File,
+    io_nanos: u64,
+}
+
+impl Write for TimedFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        let result = self.file.write(bytes);
+        self.io_nanos = self.io_nanos.saturating_add(elapsed_nanos(started));
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let started = Instant::now();
+        let result = self.file.flush();
+        self.io_nanos = self.io_nanos.saturating_add(elapsed_nanos(started));
+        result
+    }
+}
+
+fn elapsed_nanos(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+#[derive(Default)]
+pub(crate) struct SegmentWriteTimings {
+    pub(crate) io_nanos: u64,
+    pub(crate) offset_order_nanos: u64,
+    pub(crate) offset_windows: u64,
+}
+
 struct SegmentWriter {
-    writer: BufWriter<File>,
+    writer: BufWriter<TimedFile>,
     hash: blake3::Hasher,
     written: u64,
 }
@@ -335,11 +373,11 @@ fn write_segment(
     index: usize,
     boundary: &mut impl FnMut(&str) -> Result<(), CodecError>,
     write: impl FnOnce(&mut SegmentWriter) -> Result<(), CodecError>,
-) -> Result<(), CodecError> {
+) -> Result<u64, CodecError> {
     boundary(&format!("before-{}-write", LABELS[index]))?;
     let file = dir.create_file(OsStr::new(&segment.name))?;
     let mut writer = SegmentWriter {
-        writer: BufWriter::with_capacity(BUFFER_BYTES, file),
+        writer: BufWriter::with_capacity(BUFFER_BYTES, TimedFile { file, io_nanos: 0 }),
         hash: blake3::Hasher::new(),
         written: 0,
     };
@@ -352,15 +390,15 @@ fn write_segment(
     }
     writer.writer.flush()?;
     boundary(&format!("before-{}-sync", LABELS[index]))?;
-    writer.writer.get_ref().sync_all()?;
+    writer.writer.get_ref().file.sync_all()?;
     boundary(&format!("after-{}-sync", LABELS[index]))?;
     boundary(&format!("before-{}-close", LABELS[index]))?;
-    writer
+    let file = writer
         .writer
         .into_inner()
         .map_err(|error| error.into_error())?;
     segment.checksum = writer.hash.finalize().to_hex().to_string();
-    Ok(())
+    Ok(file.io_nanos)
 }
 
 fn read_segment<T>(
@@ -430,8 +468,10 @@ pub fn segment_scratch_bound(store: &ResidentStore) -> Result<usize, CodecError>
 /// Each window records only starting offsets; no row copies or sort-run files.
 fn visit_offset_order(
     store: &ResidentStore,
+    timings: &mut SegmentWriteTimings,
     mut visit: impl FnMut(usize, IndexSlot) -> Result<(), CodecError>,
 ) -> Result<(), CodecError> {
+    let started = Instant::now();
     let capacity = segment_scratch_bound(store)? / size_of::<usize>();
     if store.used == 0 {
         return if store.rows == 0 {
@@ -464,6 +504,7 @@ fn visit_offset_order(
         offsets.sort_unstable_by_key(|&flat| {
             store.index.slots()[flat].descriptor & ((1u64 << 48) - 1)
         });
+        timings.offset_order_nanos += elapsed_nanos(started);
         let mut cursor = 0;
         for &flat in &offsets {
             let entry = store.index.slots()[flat];
@@ -480,10 +521,12 @@ fn visit_offset_order(
         return Ok(());
     }
     offsets.resize(capacity, usize::MAX);
+    timings.offset_order_nanos += elapsed_nanos(started);
     let mut start = 0;
     let mut cursor = 0;
     let mut rows = 0;
     while start < store.used {
+        let started = Instant::now();
         let end = start.saturating_add(capacity).min(store.used);
         offsets[..end - start].fill(usize::MAX);
         for (flat, entry) in store.index.slots().iter().enumerate() {
@@ -499,6 +542,8 @@ fn visit_offset_order(
                 *cell = flat;
             }
         }
+        timings.offset_order_nanos += elapsed_nanos(started);
+        timings.offset_windows += 1;
         for &flat in &offsets[..end - start] {
             if flat == usize::MAX {
                 continue;
@@ -613,6 +658,7 @@ pub fn write_segments(
         logical_digest,
         boundary,
     )
+    .map(|(manifest, _)| manifest)
 }
 
 pub(crate) fn write_segments_in(
@@ -623,10 +669,11 @@ pub(crate) fn write_segments_in(
     trainer: serde_json::Value,
     logical_digest: String,
     mut boundary: impl FnMut(&str) -> Result<(), CodecError>,
-) -> Result<Manifest, CodecError> {
+) -> Result<(Manifest, SegmentWriteTimings), CodecError> {
     admitted_scratch(store)?;
     let mut segments = segments_for(store)?;
-    write_segment(
+    let mut timings = SegmentWriteTimings::default();
+    let history_io = write_segment(
         dir,
         &mut segments[0],
         generation,
@@ -639,14 +686,14 @@ pub(crate) fn write_segments_in(
             Ok(())
         },
     )?;
-    write_segment(
+    let rows_io = write_segment(
         dir,
         &mut segments[1],
         generation,
         1,
         &mut boundary,
         |writer| {
-            visit_offset_order(store, |flat, entry| {
+            visit_offset_order(store, &mut timings, |flat, entry| {
                 writer.bytes(&row_record(
                     entry,
                     &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
@@ -654,18 +701,34 @@ pub(crate) fn write_segments_in(
             })
         },
     )?;
-    write_segment(
+    let regrets_io = write_segment(
         dir,
         &mut segments[2],
         generation,
         2,
         &mut boundary,
         |writer| {
-            for &regret in &store.payload[..store.used] {
-                if !regret.is_finite() {
-                    return Err(StoreError::Numeric("resident regret").into());
+            if baseline_persistence() {
+                for &regret in &store.payload[..store.used] {
+                    if !regret.is_finite() {
+                        return Err(StoreError::Numeric("resident regret").into());
+                    }
+                    writer.bytes(&regret.to_bits().to_le_bytes())?;
                 }
-                writer.bytes(&regret.to_bits().to_le_bytes())?;
+            } else {
+                let mut buffer = [0; BUFFER_BYTES];
+                for values in store.payload[..store.used].chunks(BUFFER_BYTES / REGRET_WIDTH) {
+                    let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                    for (&value, output) in
+                        values.iter().zip(bytes.as_chunks_mut::<REGRET_WIDTH>().0)
+                    {
+                        if !value.is_finite() {
+                            return Err(StoreError::Numeric("resident regret").into());
+                        }
+                        output.copy_from_slice(&value.to_bits().to_le_bytes());
+                    }
+                    writer.bytes(bytes)?;
+                }
             }
             Ok(())
         },
@@ -691,7 +754,10 @@ pub(crate) fn write_segments_in(
         segments,
     };
     manifest.validate()?;
-    Ok(manifest)
+    timings.io_nanos = history_io
+        .saturating_add(rows_io)
+        .saturating_add(regrets_io);
+    Ok((manifest, timings))
 }
 
 struct ManifestBytes(Vec<u8>);
@@ -803,13 +869,32 @@ pub(crate) fn verify_segments_in(
     manifest: &Manifest,
     store: &ResidentStore,
 ) -> Result<(), CodecError> {
+    verify_segments_with_digest_in(dir, manifest, store, None)
+}
+
+/// The supplied digest may only come from writing this very same borrowed
+/// store. Reader verification still checks every segment and its checksum.
+pub(crate) fn verify_segments_with_digest_in(
+    dir: &PinnedDirectory,
+    manifest: &Manifest,
+    store: &ResidentStore,
+    written_digest: Option<&str>,
+) -> Result<(), CodecError> {
     admitted_scratch(store)?;
     manifest.validate()?;
+    let computed_digest;
+    let digest = match written_digest {
+        Some(digest) => digest,
+        None => {
+            computed_digest = store.physical_digest();
+            &computed_digest
+        }
+    };
     if manifest.namespace != store.namespace
         || manifest.limits != store.limits
         || manifest.store_generation != store.generation
         || manifest.next_pass != store.next_pass
-        || manifest.physical_digest != store.physical_digest()
+        || manifest.physical_digest != digest
     {
         return Err(CodecError::Invalid("manifest differs from frozen store"));
     }
@@ -830,22 +915,67 @@ pub(crate) fn verify_segments_in(
         Ok(())
     })?;
     read_segment(dir, &manifest.segments[1], manifest.generation, |reader| {
-        visit_offset_order(store, |flat, entry| {
-            if reader.bytes::<ROW_WIDTH>()?
-                != row_record(
-                    entry,
-                    &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
-                )
+        if written_digest.is_none() {
+            return visit_offset_order(
+                store,
+                &mut SegmentWriteTimings::default(),
+                |flat, entry| {
+                    if reader.bytes::<ROW_WIDTH>()?
+                        != row_record(
+                            entry,
+                            &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
+                        )
+                    {
+                        return Err(CodecError::Invalid("row differs from frozen store"));
+                    }
+                    Ok(())
+                },
+            );
+        }
+        // Read rows independently, in their required contiguous payload order.
+        // Each exact key must resolve to the original descriptor and action
+        // layout. Positive nonoverlapping extents exclude duplicate rows.
+        let mut cursor = 0;
+        for _ in 0..store.rows {
+            let bytes = reader.bytes::<ROW_WIDTH>()?;
+            let (key, desc, _) = read_row(bytes, store.namespace)?;
+            if desc.offset() != cursor {
+                return Err(CodecError::Invalid("noncontiguous resident spans"));
+            }
+            cursor = desc.span(store.used)?.end;
+            let probe = store.index.probe(key, &[]);
+            let ProbeOutcome::Hit { slot, descriptor } = probe.outcome else {
+                return Err(CodecError::Invalid("row differs from frozen store"));
+            };
+            let flat = store.flat_slot(probe.shard, slot);
+            let entry = store.index.slots()[flat];
+            if descriptor != desc.raw() || bytes != row_record(entry, &store.layout_at(flat, desc)?)
             {
                 return Err(CodecError::Invalid("row differs from frozen store"));
             }
-            Ok(())
-        })
+        }
+        if cursor != store.used {
+            return Err(CodecError::Invalid("resident extent or row count"));
+        }
+        Ok(())
     })?;
     read_segment(dir, &manifest.segments[2], manifest.generation, |reader| {
-        for &value in &store.payload[..store.used] {
-            if reader.bytes::<REGRET_WIDTH>()? != value.to_bits().to_le_bytes() {
-                return Err(CodecError::Invalid("regret differs from frozen store"));
+        if written_digest.is_none() {
+            for &value in &store.payload[..store.used] {
+                if reader.bytes::<REGRET_WIDTH>()? != value.to_bits().to_le_bytes() {
+                    return Err(CodecError::Invalid("regret differs from frozen store"));
+                }
+            }
+        } else {
+            let mut buffer = [0; BUFFER_BYTES];
+            for values in store.payload[..store.used].chunks(BUFFER_BYTES / REGRET_WIDTH) {
+                let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                reader.read(bytes)?;
+                for (&value, input) in values.iter().zip(bytes.as_chunks::<REGRET_WIDTH>().0) {
+                    if *input != value.to_bits().to_le_bytes() {
+                        return Err(CodecError::Invalid("regret differs from frozen store"));
+                    }
+                }
             }
         }
         Ok(())
@@ -972,10 +1102,24 @@ pub(crate) fn restore_segments_in(
         Ok(())
     })?;
     read_segment(dir, &manifest.segments[2], manifest.generation, |reader| {
-        for value in &mut store.payload[..extent] {
-            *value = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
-            if !value.is_finite() {
-                return Err(CodecError::Invalid("nonfinite regret"));
+        if baseline_persistence() {
+            for value in &mut store.payload[..extent] {
+                *value = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
+                if !value.is_finite() {
+                    return Err(CodecError::Invalid("nonfinite regret"));
+                }
+            }
+        } else {
+            let mut buffer = [0; BUFFER_BYTES];
+            for values in store.payload[..extent].chunks_mut(BUFFER_BYTES / REGRET_WIDTH) {
+                let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                reader.read(bytes)?;
+                for (value, input) in values.iter_mut().zip(bytes.as_chunks::<REGRET_WIDTH>().0) {
+                    *value = f64::from_bits(u64::from_le_bytes(*input));
+                    if !value.is_finite() {
+                        return Err(CodecError::Invalid("nonfinite regret"));
+                    }
+                }
             }
         }
         Ok(())
@@ -1062,6 +1206,31 @@ mod tests {
         let (manifest, reopened_digest) = read_manifest(dir.path()).unwrap();
         assert_eq!(digest, reopened_digest);
         verify_segments(dir.path(), &manifest, &store).unwrap();
+        let pinned = PinnedDirectory::open(dir.path()).unwrap();
+        let verify_written = |manifest: &Manifest| {
+            verify_segments_with_digest_in(
+                &pinned,
+                manifest,
+                &store,
+                Some(&manifest.physical_digest),
+            )
+        };
+        verify_written(&manifest).unwrap();
+
+        // The independent readback must reject altered rows or regret bits
+        // even if the altered segment checksum itself is internally consistent.
+        for (index, offset) in [(1, HEADER_BYTES + 16), (2, HEADER_BYTES + 7)] {
+            let path = dir.path().join(&manifest.segments[index].name);
+            let original = std::fs::read(&path).unwrap();
+            let mut damaged = original.clone();
+            damaged[offset] ^= 0x01;
+            let mut forged = manifest.clone();
+            forged.segments[index].checksum = blake3::hash(&damaged).to_hex().to_string();
+            std::fs::write(&path, damaged).unwrap();
+            assert!(verify_written(&forged).is_err());
+            std::fs::write(&path, original).unwrap();
+        }
+        verify_written(&manifest).unwrap();
         let restored = restore_segments(dir.path(), &manifest, namespace, limits).unwrap();
         assert_eq!(restored.physical_digest(), store.physical_digest());
         let oracle = store.expand().unwrap();
@@ -1089,7 +1258,7 @@ mod tests {
         let mut windows = restored;
         windows.limits.ledger.merge = 3 * size_of::<usize>();
         let mut seen = 0;
-        visit_offset_order(&windows, |_, entry| {
+        visit_offset_order(&windows, &mut SegmentWriteTimings::default(), |_, entry| {
             let desc = Descriptor::decode(entry.descriptor)?;
             assert_eq!(desc.offset(), seen);
             seen += desc.width();

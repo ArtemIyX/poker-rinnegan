@@ -4,13 +4,14 @@ use rinnegan_abstraction::{
     cache::AssignmentCache,
 };
 use rinnegan_store::{
+    ResidentStore,
     capacity::ResidentLimits,
     codec::CodecError,
     publish::{WriterLock, publish},
     restore::recover,
 };
 use rinnegan_trainer::{
-    RunIdentity, RunLimits, SerialRun,
+    RunIdentity, RunLimits, SerialRun, TrainError,
     adapter::reference_rules,
     digest::logical_digest,
     policy::{export_policy, export_resident_policy, load_policy},
@@ -82,6 +83,40 @@ fn resident_recovery() {
         );
         if [48, 96, 120].contains(&pass) {
             let metadata = resident.checkpoint_metadata().unwrap();
+            if pass == 48 {
+                let rows = resident.store().expand().unwrap();
+                let position = rows
+                    .windows(2)
+                    .position(|pair| pair[0].key.path == pair[1].key.path && pair[1].key.actor < 5)
+                    .expect("consecutive buckets for one public decision")
+                    + 1;
+                for (bad_actor, expected) in [
+                    (true, "path decision identity mismatch"),
+                    (false, "regenerated action ordering mismatch"),
+                ] {
+                    let mut malformed = rows.clone();
+                    if bad_actor {
+                        malformed[position].key.actor += 1;
+                    } else {
+                        malformed[position].actions.swap(0, 1);
+                    }
+                    let store = ResidentStore::import(
+                        namespace(identity),
+                        resident_limits,
+                        &malformed,
+                        pass,
+                        pass,
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        ResidentRun::from_checkpoint(
+                            store, &metadata, identity, limits, resident_limits, &rules,
+                            &reference_digest,
+                        ),
+                        Err(TrainError::Invalid(reason)) if reason == expected
+                    ));
+                }
+            }
             let receipt = publish(
                 &writer,
                 resident.store(),
@@ -109,7 +144,7 @@ fn resident_recovery() {
                         .map_err(|_| CodecError::Invalid("trainer checkpoint metadata"))
                 },
                 |store, manifest| {
-                    ResidentRun::from_checkpoint(
+                    let (run, timings) = ResidentRun::from_checkpoint_with_profile_timed(
                         store,
                         &manifest.trainer,
                         identity,
@@ -117,8 +152,21 @@ fn resident_recovery() {
                         resident_limits,
                         &rules,
                         &manifest.logical_digest,
+                        [4; 3],
                     )
-                    .map_err(|_| CodecError::Invalid("trainer checkpoint state"))
+                    .map_err(|_| CodecError::Invalid("trainer checkpoint state"))?;
+                    let expected_replays =
+                        if std::env::var("RINNEGAN_M11_5_BASELINE_REPLAY").as_deref() == Ok("1") {
+                            run.store().row_count()
+                        } else {
+                            let rows = run.store().expand().unwrap();
+                            1 + rows
+                                .windows(2)
+                                .filter(|pair| pair[0].key.path != pair[1].key.path)
+                                .count()
+                        };
+                    assert_eq!(timings.legality_replays, expected_replays as u64);
+                    Ok(run)
                 },
             )
             .unwrap();

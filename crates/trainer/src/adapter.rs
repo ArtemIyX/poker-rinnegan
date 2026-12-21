@@ -1,7 +1,8 @@
 //! Public-path and acting-card boundary shared by training and inference.
 use crate::{DecisionKey, PathEdge, TrainError};
 use rinnegan_abstraction::{
-    CardInput, MAX_MENU_WIDTH, MenuId, artifact::VerifiedArtifact, cache::AssignmentCache,
+    CardInput, DecisionMenu, MAX_MENU_WIDTH, MenuId, artifact::VerifiedArtifact,
+    cache::AssignmentCache,
 };
 use rinnegan_cards::deal;
 use rinnegan_game::{
@@ -132,6 +133,18 @@ pub(crate) fn validate_key_and_actions_with_buckets(
     buckets: [u16; 3],
 ) -> Result<(), TrainError> {
     validate_key_with_buckets(key, 244, buckets)?;
+    let menu = replay_menu(key, rules)?;
+    if menu.is_forced() || menu.actions() != actions {
+        return Err(TrainError::Invalid("regenerated action ordering mismatch"));
+    }
+    Ok(())
+}
+
+/// The exact replayed decision for a validated public history.
+pub(crate) fn replay_menu(
+    key: &DecisionKey,
+    rules: &ValidatedRules,
+) -> Result<DecisionMenu, TrainError> {
     let context = HandContext::new("reference-key-replay", deal(17, 0))?;
     let mut state = PublicState::with_context(rules, &context)?;
     for edge in &key.path {
@@ -153,9 +166,5 @@ pub(crate) fn validate_key_and_actions_with_buckets(
     if state.snapshot().street != key.street || state.snapshot().phase.actor() != Some(key.actor) {
         return Err(TrainError::Invalid("path decision identity mismatch"));
     }
-    let menu = MenuId::SmallV1.generate(&state, key.actor)?;
-    if menu.is_forced() || menu.actions() != actions {
-        return Err(TrainError::Invalid("regenerated action ordering mismatch"));
-    }
-    Ok(())
+    Ok(MenuId::SmallV1.generate(&state, key.actor)?)
 }

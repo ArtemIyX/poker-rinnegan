@@ -27,6 +27,14 @@ const CHECKPOINT_CONTRACT: &str = "resident-r0-v1/external-sampling/current-v1/f
 /// to the store's merge category independently of this charge.
 pub const RESIDENT_CHECKPOINT_OTHER_SCRATCH: usize = 64 * 1024;
 
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct DigestTimings {
+    /// Canonical traversal, validation and hashing, excluding timed replays.
+    pub canonical_nanos: u128,
+    pub legality_replay_nanos: u128,
+    pub legality_replays: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointState {
@@ -516,6 +524,30 @@ impl ResidentRun {
         logical_digest: &str,
         buckets: [u16; 3],
     ) -> Result<Self, TrainError> {
+        Self::from_checkpoint_with_profile_timed(
+            store,
+            metadata,
+            identity,
+            limits,
+            resident_limits,
+            rules,
+            logical_digest,
+            buckets,
+        )
+        .map(|(run, _)| run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_checkpoint_with_profile_timed(
+        store: ResidentStore,
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        rules: &ValidatedRules,
+        logical_digest: &str,
+        buckets: [u16; 3],
+    ) -> Result<(Self, DigestTimings), TrainError> {
         let state = CheckpointState::decode(metadata, identity, limits)?;
         if store.namespace() != namespace_with_buckets(identity, buckets)?
             || (state.epoch_passes.is_none() && buckets != [4; 3])
@@ -545,10 +577,11 @@ impl ResidentRun {
             card_bytes: 0,
             epoch_passes: state.epoch_passes.unwrap_or(1),
         };
-        if run.digest_with_validation(Some(rules))? != logical_digest {
+        let (actual_digest, timings) = run.digest_with_validation(Some(rules))?;
+        if actual_digest != logical_digest {
             return Err(TrainError::Invalid("resident checkpoint logical digest"));
         }
-        Ok(run)
+        Ok((run, timings))
     }
 
     /// Canonical traversal expands one bounded key and action layout at a
@@ -593,10 +626,22 @@ impl ResidentRun {
     }
 
     pub fn logical_digest(&self) -> Result<String, TrainError> {
+        self.logical_digest_timed().map(|(digest, _)| digest)
+    }
+
+    pub fn logical_digest_timed(&self) -> Result<(String, DigestTimings), TrainError> {
         self.digest_with_validation(None)
     }
 
-    fn digest_with_validation(&self, rules: Option<&ValidatedRules>) -> Result<String, TrainError> {
+    fn digest_with_validation(
+        &self,
+        rules: Option<&ValidatedRules>,
+    ) -> Result<(String, DigestTimings), TrainError> {
+        self.admit_checkpoint_scratch()?;
+        let started = std::time::Instant::now();
+        let detailed = std::env::var("RINNEGAN_M11_5_PROFILE").as_deref() != Ok("0");
+        let baseline = std::env::var("RINNEGAN_M11_5_BASELINE_REPLAY").as_deref() == Ok("1");
+        let mut timings = DigestTimings::default();
         let progress = SerialRun {
             identity: self.identity,
             limits: self.limits,
@@ -627,15 +672,47 @@ impl ResidentRun {
         digest::write_u64(&mut writer, row_count).map_err(digest_error)?;
         let mut rows_by_street = [0u64; 4];
         let mut slots_by_street = [0u64; 4];
+        let mut replay_path = Vec::new();
+        if rules.is_some() && !baseline {
+            replay_path
+                .try_reserve_exact(self.limits.max_path)
+                .map_err(|_| TrainError::Limit("resident replay path"))?;
+        }
+        let mut replayed = None;
         self.visit_rows(|key, actions, regrets| -> Result<(), TrainError> {
             adapter::validate_key_with_buckets(key, self.limits.max_path, self.buckets())?;
             if let Some(rules) = rules {
-                adapter::validate_key_and_actions_with_buckets(
-                    key,
-                    actions,
-                    rules,
-                    self.buckets(),
-                )?;
+                if baseline {
+                    let replay_started = detailed.then(std::time::Instant::now);
+                    adapter::validate_key_and_actions_with_buckets(
+                        key,
+                        actions,
+                        rules,
+                        self.buckets(),
+                    )?;
+                    timings.legality_replays += 1;
+                    timings.legality_replay_nanos +=
+                        replay_started.map_or(0, |start| start.elapsed().as_nanos());
+                } else {
+                    // Canonical rows are grouped by history. Replay using the first
+                    // row, then check every subsequent decision identity and menu.
+                    if replayed.is_none() || replay_path != key.path {
+                        let replay_started = detailed.then(std::time::Instant::now);
+                        let menu = adapter::replay_menu(key, rules)?;
+                        timings.legality_replays += 1;
+                        timings.legality_replay_nanos +=
+                            replay_started.map_or(0, |start| start.elapsed().as_nanos());
+                        replay_path.clone_from(&key.path);
+                        replayed = Some((key.street, key.actor, menu));
+                    }
+                    let (street, actor, menu) = replayed.as_ref().expect("replayed history");
+                    if *street != key.street || *actor != key.actor {
+                        return Err(TrainError::Invalid("path decision identity mismatch"));
+                    }
+                    if menu.is_forced() || menu.actions() != actions {
+                        return Err(TrainError::Invalid("regenerated action ordering mismatch"));
+                    }
+                }
             }
             if actions.len() != regrets.len() || regrets.iter().any(|regret| !regret.is_finite()) {
                 return Err(TrainError::Invalid("resident checkpoint row regrets"));
@@ -664,7 +741,12 @@ impl ResidentRun {
             return Err(TrainError::Limit("resident logical row or slot count"));
         }
         progress.validate_counters(rows_by_street, slots_by_street)?;
-        Ok(writer.digest())
+        let digest = writer.digest();
+        timings.canonical_nanos = started
+            .elapsed()
+            .as_nanos()
+            .saturating_sub(timings.legality_replay_nanos);
+        Ok((digest, timings))
     }
 
     pub fn identity(&self) -> RunIdentity {

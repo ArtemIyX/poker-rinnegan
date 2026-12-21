@@ -14,8 +14,8 @@ use serde::Serialize;
 use crate::{
     ResidentStore,
     codec::{
-        CodecError, ParentIdentity, PinnedDirectory, forecast_bytes, verify_integrity_in,
-        verify_segments_in, write_manifest_in, write_segments_in,
+        CodecError, ParentIdentity, PinnedDirectory, baseline_persistence, forecast_bytes,
+        verify_integrity_in, verify_segments_with_digest_in, write_manifest_in, write_segments_in,
     },
 };
 
@@ -100,6 +100,16 @@ pub struct PublishReceipt {
     pub elapsed_nanos: u64,
     pub sync_nanos: u64,
     pub verify_nanos: u64,
+    pub parent_verify_nanos: u64,
+    pub segment_write_nanos: u64,
+    pub segment_sync_nanos: u64,
+    pub segment_io_nanos: u64,
+    pub segment_encoding_nanos: u64,
+    pub segment_offset_order_nanos: u64,
+    pub segment_offset_windows: u64,
+    pub retention_nanos: u64,
+    pub retention_sync_nanos: u64,
+    pub physical_digest: String,
     pub directory_sync_supported: bool,
     pub cleanup_warning: Option<String>,
 }
@@ -249,6 +259,7 @@ pub fn publish_with_boundary(
         });
     }
 
+    let parent_verify_started = Instant::now();
     if let Some(previous) = &parent {
         let (parent_dir, manifest, digest) = read_generation_in(&directory, previous.generation)?;
         if previous.manifest_digest != digest || manifest.next_pass > store.next_pass() {
@@ -262,6 +273,7 @@ pub fn publish_with_boundary(
             "existing run requires a verified checkpoint parent",
         ));
     }
+    let parent_verify_nanos = elapsed(parent_verify_started);
 
     let generation = highest_generation_in(&directory, u64::MAX)?
         .unwrap_or(0)
@@ -288,7 +300,9 @@ pub fn publish_with_boundary(
         }
         Ok(())
     };
-    let manifest = write_segments_in(
+    let segment_started = Instant::now();
+    let segment_sync_before = sync_nanos.get();
+    let (manifest, segment_timings) = write_segments_in(
         &stage,
         store,
         generation,
@@ -297,6 +311,11 @@ pub fn publish_with_boundary(
         logical_digest,
         &mut boundary,
     )?;
+    let segment_write_nanos = elapsed(segment_started);
+    let segment_sync_nanos = sync_nanos.get().saturating_sub(segment_sync_before);
+    let segment_encoding_nanos = segment_write_nanos
+        .saturating_sub(segment_sync_nanos)
+        .saturating_sub(segment_timings.io_nanos);
     let manifest_digest = write_manifest_in(&stage, &manifest, &mut boundary)?;
     let generation_bytes = generation_bytes(&stage)?;
     check_floor(free_space(&checkpoints)?, min_free_bytes)?;
@@ -350,12 +369,15 @@ pub fn publish_with_boundary(
     }
     // Verify exact freshly published generation against the frozen instance
     // through the reader with bounded streaming buffers.
-    verify_segments_in(&completed, &reopened, store)?;
+    let written_digest = (!baseline_persistence()).then_some(manifest.physical_digest.as_str());
+    verify_segments_with_digest_in(&completed, &reopened, store, written_digest)?;
     let verify_nanos = elapsed(verify_started);
 
     let bytes_written = generation_bytes
         .checked_add(bytes.len() as u64)
         .ok_or(CodecError::Invalid("written byte count overflow"))?;
+    let retention_started = Instant::now();
+    let retention_sync_before = sync_nanos.get();
     let cleanup = (|| {
         boundary("after-verification")?;
         boundary("before-retention")?;
@@ -367,6 +389,8 @@ pub fn publish_with_boundary(
         sync_nanos.set(sync_nanos.get().saturating_add(elapsed(sync_started)));
         result
     })();
+    let retention_nanos = elapsed(retention_started);
+    let retention_sync_nanos = sync_nanos.get().saturating_sub(retention_sync_before);
     let mut cleanup_warning = cleanup.err().map(|error| error.to_string());
     let free_after = match free_space(&checkpoints) {
         Ok(bytes) => Some(bytes),
@@ -391,6 +415,16 @@ pub fn publish_with_boundary(
         elapsed_nanos: elapsed(started),
         sync_nanos: sync_nanos.get(),
         verify_nanos,
+        parent_verify_nanos,
+        segment_write_nanos,
+        segment_sync_nanos,
+        segment_io_nanos: segment_timings.io_nanos,
+        segment_encoding_nanos,
+        segment_offset_order_nanos: segment_timings.offset_order_nanos,
+        segment_offset_windows: segment_timings.offset_windows,
+        retention_nanos,
+        retention_sync_nanos,
+        physical_digest: manifest.physical_digest,
         directory_sync_supported: cfg!(unix),
         cleanup_warning,
     })
