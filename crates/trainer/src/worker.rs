@@ -292,7 +292,7 @@ pub(crate) fn run_chunk(
     let cache_after = cache.stats();
     chunk.cache = rinnegan_abstraction::cache::CacheStats {
         hits: cache_after.hits - cache_before.hits,
-        misses: if cache_after.bytes == 0 {
+        misses: if cache_after.bytes == 0 && !cache.deal_local_only() {
             chunk
                 .counters
                 .streets

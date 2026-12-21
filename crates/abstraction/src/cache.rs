@@ -62,6 +62,7 @@ pub struct AssignmentCache {
     deal: [Option<Entry>; 4],
     stats: CacheStats,
     profile: bool,
+    deal_local_only: bool,
 }
 
 impl AssignmentCache {
@@ -94,6 +95,7 @@ impl AssignmentCache {
             next_evict: 0,
             deal: [None; 4],
             profile: false,
+            deal_local_only: false,
             stats: CacheStats {
                 bytes,
                 ..CacheStats::default()
@@ -114,6 +116,22 @@ impl AssignmentCache {
 
     pub fn profiling(&self) -> bool {
         self.profile
+    }
+
+    /// An execution-only experiment retaining the four inline deal entries
+    /// with the heap assignment table disabled.
+    pub fn set_deal_local_only(&mut self, enabled: bool) -> Result<(), ArtifactError> {
+        if enabled && self.capacity != 0 {
+            return Err(ArtifactError::Invalid(
+                "deal-local-only requires an empty assignment table",
+            ));
+        }
+        self.deal_local_only = enabled;
+        Ok(())
+    }
+
+    pub fn deal_local_only(&self) -> bool {
+        self.deal_local_only
     }
 
     /// Begin an epoch with fresh telemetry and no deal-local entries. The

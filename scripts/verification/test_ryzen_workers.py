@@ -1,6 +1,7 @@
 """Topology and frozen matrix tests independent of host topology."""
 import unittest
-from ryzen_workers import cpu_list, placements, screen_claims, paired_stats, noisy, component_profile, COMPONENT_FIELDS
+from pathlib import Path
+from ryzen_workers import cpu_list, placements, screen_claims, paired_stats, noisy, component_profile, COMPONENT_FIELDS, variant
 
 
 class Topology(unittest.TestCase):
@@ -39,6 +40,15 @@ class Gates(unittest.TestCase):
         self.assertEqual(screen_claims(self.row(active=106, memory=80), base), ("speed", "memory"))
         self.assertEqual(screen_claims(self.row(active=106, peak=104), base), ())
         self.assertEqual(screen_claims(self.row(active=96, memory=70), base), ())
+
+    def test_deal_only_variant_requires_zero_table(self):
+        binary = Path("rinnegan")
+        self.assertFalse(variant(binary, 16, "legacy-zero", [], 0).deal_local_only)
+        corrected = variant(binary, 16, "deal-zero", [], 0, deal_local_only=True)
+        self.assertTrue(corrected.deal_local_only)
+        self.assertEqual(corrected.cache_bytes, 0)
+        with self.assertRaises(ValueError):
+            variant(binary, 16, "invalid", [], 64, deal_local_only=True)
 
     def test_paired_active_and_inclusive_rates_are_independent(self):
         rows = [self.row(repeat=repeat) for repeat in (1, 2, 3)]

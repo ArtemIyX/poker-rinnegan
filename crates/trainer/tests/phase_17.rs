@@ -381,6 +381,54 @@ fn cache_budget_parity() {
 }
 
 #[test]
+fn deal_local_only_zero_table_parity() {
+    let (rules, model, identity, limits) = fixture();
+    let resident_limits = ResidentLimits::micro_r1();
+    let mut legacy = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+    let mut retained = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+
+    let mut uncached = EpochExecutor::new(WorkerVariant::W2, 8, Some(0)).unwrap();
+    let mut deal_only = EpochExecutor::new(WorkerVariant::W2, 8, Some(0)).unwrap();
+    deal_only.enable_deal_local_only().unwrap();
+    assert!(
+        EpochExecutor::new(WorkerVariant::W3, 8, Some(0))
+            .unwrap()
+            .enable_deal_local_only()
+            .is_err()
+    );
+    assert!(
+        EpochExecutor::new(WorkerVariant::W2, 8, Some(1024))
+            .unwrap()
+            .enable_deal_local_only()
+            .is_err()
+    );
+    for _ in 0..2 {
+        let control = legacy
+            .run_epoch_with_executor(rules, model, 8, &mut uncached)
+            .unwrap();
+        let experiment = retained
+            .run_epoch_with_executor(rules, model, 8, &mut deal_only)
+            .unwrap();
+        assert_eq!(experiment.trace_digests, control.trace_digests);
+        assert_eq!(experiment.counters, control.counters);
+        assert_eq!(
+            retained.logical_digest().unwrap(),
+            legacy.logical_digest().unwrap()
+        );
+        assert_eq!(control.cache_hits + control.deal_cache_hits, 0);
+        assert_eq!(experiment.cache_hits + experiment.cache_evictions, 0);
+        assert!(experiment.deal_cache_hits > 0);
+        assert_eq!(
+            experiment.cache_misses + experiment.deal_cache_hits,
+            control.cache_misses
+        );
+        assert_eq!(uncached.retained_cache_bytes(), 0);
+        assert_eq!(deal_only.retained_cache_bytes(), 0);
+    }
+    assert!(deal_only.enable_deal_local_only().is_err());
+}
+
+#[test]
 fn epoch_freshness() {
     use rinnegan_cfr::{
         full::{regret_matching, unit_regrets},

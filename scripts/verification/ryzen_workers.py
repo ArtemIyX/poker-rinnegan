@@ -207,6 +207,7 @@ class Variant(s.Variant):
     cpus: tuple[int, ...] = ()
     profile: bool = False
     kernel: str | None = None
+    deal_local_only: bool = False
 
 
 COMPONENT_TIMERS = ("settlement_nanos", "terminal_nanos", "delta_emission_nanos",
@@ -275,7 +276,7 @@ class Experiment(s.Scalability):
                                "resumed exact learning endpoint")
 
     def command(self, variant, label, arguments, run):
-        for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL"):
+        for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL", "RINNEGAN_WORKER_DEAL_LOCAL_ONLY"):
             self.q.env.pop(name, None)
         self.q.env["RINNEGAN_WORKER_PLACEMENT_RECEIPT"] = "1"
         if variant.cpus:
@@ -284,6 +285,8 @@ class Experiment(s.Scalability):
             self.q.env["RINNEGAN_WORKER_PROFILE"] = "1"
         if variant.kernel:
             self.q.env["RINNEGAN_EQUITY_KERNEL"] = variant.kernel
+        if variant.deal_local_only:
+            self.q.env["RINNEGAN_WORKER_DEAL_LOCAL_ONLY"] = "1"
         result = super().command(variant, label, arguments, run)
         if variant.cpus and result[1]["exit"] == 0 and "--additional-epochs" in arguments:
             epochs = arguments[arguments.index("--additional-epochs") + 1]
@@ -303,6 +306,8 @@ class Experiment(s.Scalability):
             if "placement_cpus" in record:
                 v.require_matching(list(record["placement_cpus"]), list(variant.cpus), "resumed worker placement")
                 v.require_matching(record["equity_kernel"], variant.kernel, "resumed equity kernel")
+                v.require_matching(record.get("deal_local_only", False), variant.deal_local_only,
+                                   "resumed deal-local cache mode")
             raw = json.loads((self.q.path / record["receipt"]).read_text())
             scratch = raw["peak_category_charge"]["workers"]
             table = raw["checkpoint_retained_cache_bytes"]
@@ -319,7 +324,8 @@ class Experiment(s.Scalability):
                           environment_peak_bytes=raw["host_monitor"]["maximum_environment_charge_bytes"],
                           active_rate=raw["timings"]["timed"]["passes"] / record["timing_breakdown"]["active_seconds"],
                           command_rate=raw["timings"]["timed"]["passes"] / record["command_seconds"],
-                          placement_cpus=variant.cpus, equity_kernel=variant.kernel)
+                          placement_cpus=variant.cpus, equity_kernel=variant.kernel,
+                          deal_local_only=variant.deal_local_only)
             self.q.evidence.write_json("observations.json", self.observations)
         return record
 
@@ -392,19 +398,23 @@ class Experiment(s.Scalability):
                 "worker_imbalance_micros": max(data["chunk_elapsed_total_micros"] for data in workers.values())
                     - statistics.median(data["chunk_elapsed_total_micros"] for data in workers.values()),
                 "barrier_note": "worker imbalance proxy and slowest chunk reported; direct barrier tail not instrumented",
-                "cache_miss_note": "recompute_misses is actual miss compute count; legacy misses includes deal hits when table disabled",
+                "cache_miss_note": "recompute_misses is actual miss compute count when cache.assign executes; legacy zero oracle bypasses the table and all four deal entries",
                 "timings": result["state"]["timings"],
                 "coordinator_samples": [line for line in log.splitlines() if line.startswith("COORDINATOR_")],
                 "boundary": s.exact_boundary(result["state"]),
                 "software_components": component_profile(log, rows, self.require_components),
+                "deal_local_only": variant.deal_local_only,
                 "raw_receipt": receipt,
             })
             return s.exact_boundary(result["state"])
 
 
-def variant(binary, count, name, cpus, kib=1024, profile=False, kernel=None):
+def variant(binary, count, name, cpus, kib=1024, profile=False, kernel=None, deal_local_only=False):
+    if deal_local_only and kib:
+        raise ValueError("deal-local-only requires zero heap assignment cache")
     return Variant(name, binary, "w2", cache_bytes=count * kib * 1024,
-                   detailed_profile=profile, cpus=tuple(cpus), profile=profile, kernel=kernel)
+                   detailed_profile=profile, cpus=tuple(cpus), profile=profile, kernel=kernel,
+                   deal_local_only=deal_local_only)
 
 
 def require_ok(row):
@@ -498,7 +508,7 @@ def pmu_profile(experiment, trial):
 def verify_parity(experiment, groups, label):
     """Fixed 384-pass diagnostic checkpoint: cancellation, restart, policy."""
     q = experiment.q
-    for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL"):
+    for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL", "RINNEGAN_WORKER_DEAL_LOCAL_ONLY"):
         q.env.pop(name, None)
     with tempfile.TemporaryDirectory(prefix="ryzen-parity-", dir=q.path) as directory:
         root = Path(directory)
@@ -515,12 +525,14 @@ def verify_parity(experiment, groups, label):
             # Kill at a deterministic mid-epoch signal on the small diagnostic
             # fixture, then prove committed segments are unchanged before retry.
             env = q.env.copy()
-            for key in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL"):
+            for key in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE", "RINNEGAN_EQUITY_KERNEL", "RINNEGAN_WORKER_DEAL_LOCAL_ONLY"):
                 env.pop(key, None)
             if trial.cpus:
                 env["RINNEGAN_WORKER_CPUS"] = ",".join(map(str, trial.cpus))
             if trial.kernel:
                 env["RINNEGAN_EQUITY_KERNEL"] = trial.kernel
+            if trial.deal_local_only:
+                env["RINNEGAN_WORKER_DEAL_LOCAL_ONLY"] = "1"
             env["RINNEGAN_EPOCH_FAILPOINT"] = "after-first-result"
             before = checkpoint_inventory(run)
             command = [str(trial.executable), *map(str, args)]
@@ -659,12 +671,12 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
             best_cpus = best_placement.cpus
             cache_rows = []
             for kib in (0, 64, 256, 512, 1024):
-                trial = variant(binary, count, f"cache-{kib}", best_cpus, kib)
+                trial = variant(binary, count, f"cache-{kib}", best_cpus, kib, deal_local_only=kib == 0)
                 row = require_ok(experiment.observe(trial, s.STARTS[1], count, "same", 1, "cache"))
                 profile_label = f"cache-profile-{count}-{kib}"
                 profile_path = q.path / f"{profile_label}.profile.json"
                 if not prior or not profile_path.is_file():
-                    endpoint = experiment.profile(variant(binary, count, trial.name, best_cpus, kib, profile=True),
+                    endpoint = experiment.profile(variant(binary, count, trial.name, best_cpus, kib, profile=True, deal_local_only=kib == 0),
                                                   count, profile_label)
                 else:
                     endpoint = json.loads(profile_path.read_text())["boundary"]
@@ -704,9 +716,11 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
                     key=lambda cell: (cell[1]["worker_plus_table_bytes"], -cell[1]["active_rate"]))))
             for claim, (cache_trial, _) in configurations:
                 trial = variant(binary, count, f"{claim}-combined", best_cpus,
-                                cache_trial.cache_bytes // (count * 1024), kernel=kernel_winner)
+                                cache_trial.cache_bytes // (count * 1024), kernel=kernel_winner,
+                                deal_local_only=cache_trial.deal_local_only)
                 # Isolated rows already expose unchanged combinations.
-                if any((old.cpus, old.cache_bytes, old.kernel) == (trial.cpus, trial.cache_bytes, trial.kernel)
+                if any((old.cpus, old.cache_bytes, old.kernel, old.deal_local_only)
+                       == (trial.cpus, trial.cache_bytes, trial.kernel, trial.deal_local_only)
                        for old, _ in pool):
                     continue
                 pool.append((trial, require_ok(experiment.observe(
@@ -726,7 +740,7 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
             chosen.append(min(memory, key=lambda cell: (cell[1]["worker_plus_table_bytes"], -cell[1]["active_rate"])))
         selected = set()
         for trial, row in chosen:
-            configuration = (trial.cpus, trial.cache_bytes, trial.kernel)
+            configuration = (trial.cpus, trial.cache_bytes, trial.kernel, trial.deal_local_only)
             if configuration in selected:
                 continue
             selected.add(configuration)
@@ -735,7 +749,8 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
             # Distinct speed and memory picks must have distinct cell labels.
             name = f"finalist-{title}-{len(selected)}"
             chosen_trial = variant(binary, count, name, trial.cpus,
-                                   trial.cache_bytes // (count * 1024), kernel=trial.kernel)
+                                   trial.cache_bytes // (count * 1024), kernel=trial.kernel,
+                                   deal_local_only=trial.deal_local_only)
             finalists.append(Finalist(count, chosen_trial, claims, row["receipt"]))
             for removal in ablations(binary, count, chosen_trial):
                 require_ok(experiment.observe(removal, s.STARTS[1], count, "same", 1, "ablation"))
@@ -756,17 +771,20 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
 def ablations(binary, count, trial):
     kib = trial.cache_bytes // (count * 1024)
     if trial.cpus:
-        yield variant(binary, count, trial.name + "-without-placement", [], kib, kernel=trial.kernel)
+        yield variant(binary, count, trial.name + "-without-placement", [], kib, kernel=trial.kernel,
+                      deal_local_only=trial.deal_local_only)
     if kib != 1024:
         yield variant(binary, count, trial.name + "-without-cache-change", trial.cpus, kernel=trial.kernel)
     if trial.kernel:
-        yield variant(binary, count, trial.name + "-without-kernel", trial.cpus, kib)
+        yield variant(binary, count, trial.name + "-without-kernel", trial.cpus, kib,
+                      deal_local_only=trial.deal_local_only)
 
 
 def save_finalists(q, finalists):
     q.evidence.write_json("screen-finalists.json", [
         {"workers": item.workers, "name": item.trial.name, "cpus": item.trial.cpus,
          "aggregate_cache_bytes": item.trial.cache_bytes, "kernel": item.trial.kernel,
+         "deal_local_only": item.trial.deal_local_only,
          "claims": item.claims, "screened_receipt": item.screened_receipt}
         for item in finalists])
 
@@ -784,9 +802,91 @@ def load_finalists(path, experiment, binary, matrix):
         if row["cpus"] not in matrix[count].values():
             raise RuntimeError("screened CPU placement no longer matches effective topology")
         trial = variant(binary, count, row["name"], row["cpus"],
-                        row["aggregate_cache_bytes"] // (count * 1024), kernel=row["kernel"])
+                        row["aggregate_cache_bytes"] // (count * 1024), kernel=row["kernel"],
+                        deal_local_only=row.get("deal_local_only", False))
         result.append(Finalist(count, trial, tuple(row["claims"]), row["screened_receipt"]))
     return result
+
+
+def correct_zero_cache(experiment, binary, screen_receipts):
+    """Correct F3 zero-table cells while preserving the original oracle measurements."""
+    q = experiment.q
+    screen_path = screen_receipts.parent
+    previous = json.loads((screen_path / "qualification-inputs.json").read_text())
+    v.require_matching(previous["model_components"], v.artifact_component_bytes(q.model),
+                       "original screen artifact identity")
+    v.require_matching(json.loads((screen_path / "source-inventories.json").read_text()),
+                       {str(key): rows for key, rows in experiment.original.items()},
+                       "immutable original F3 archive inputs")
+    previous_rows = json.loads((screen_path / "observations.json").read_text())
+    matrix = json.loads((q.path / "ryzen-hardware.json").read_text())["placements"]
+    original_matrix = json.loads((screen_path / "ryzen-hardware.json").read_text())["placements"]
+    v.require_matching(matrix, original_matrix, "original F3 verified placements")
+    results = []
+    profile_reference = None
+    for count in (16, 32):
+        placed = next(row for row in previous_rows if row["group"] == "cache"
+                      and row["workers"] == count and row["variant"] == "cache-1024")
+        legacy = next(row for row in previous_rows if row["group"] == "cache"
+                      and row["workers"] == count and row["variant"] == "cache-0")
+        cpus = placed["placement_cpus"]
+        if cpus not in matrix[str(count)].values():
+            raise RuntimeError("original F3 best placement is no longer available")
+        baseline = variant(binary, count, "matched-unpinned", [])
+        retained = variant(binary, count, "placed-1mib", cpus)
+        corrected = variant(binary, count, "table-zero-deal-local", cpus, 0, deal_local_only=True)
+        reference, placed_control, trial = [
+            require_ok(experiment.observe(candidate, s.STARTS[1], count, "same", 1, "corrected-zero"))
+            for candidate in (baseline, retained, corrected)
+        ]
+        for row in (reference, placed_control, trial):
+            v.require_matching(row["state"], placed["state"], "corrected F3 exact archive learning endpoint")
+        v.require_matching(trial["assignment_table_bytes"], 0, "deal-local-only heap table bytes")
+        timing = trial["timings"]["timed"]
+        if timing["cache_hits"] or timing["cache_evictions"] or not timing["deal_cache_hits"]:
+            raise RuntimeError("zero-table trial did not retain only the deal-local entries")
+        profile_label = f"corrected-zero-profile-{count}"
+        profile_endpoint = experiment.profile(variant(binary, count, corrected.name, cpus, 0,
+                                                       profile=True, deal_local_only=True), count, profile_label)
+        v.require_matching(profile_endpoint["logical_digest"],
+            "2cffdc365344fc0229da02488f1672ee14277af1abe46cceb672ad155005c899",
+            "corrected F3 archived profile endpoint")
+        if profile_reference is None:
+            profile_reference = profile_endpoint
+        v.require_matching(profile_endpoint, profile_reference, "corrected F3 profile parity")
+        profile = json.loads((q.path / f"{profile_label}.profile.json").read_text())
+        workers = profile["workers"].values()
+        hits = sum(worker["hits"] for worker in workers)
+        deal_hits = sum(worker["deal_hits"] for worker in workers)
+        misses = sum(worker["recompute_misses"] for worker in workers)
+        if hits or not deal_hits or not misses or any(worker["table_bytes"] for worker in workers):
+            raise RuntimeError("zero-table profile lacks actual retained-deal telemetry")
+        results.append({
+            "workers": count, "placement": cpus,
+            "original_fully_uncached_rate": legacy["rate"],
+            "matched_unpinned_control": reference["receipt"],
+            "matched_unpinned_rate": reference["rate"],
+            "placed_table_control": placed_control["receipt"],
+            "placed_table_rate": placed_control["rate"],
+            "corrected_zero_receipt": trial["receipt"],
+            "corrected_zero_rate": trial["rate"],
+            "gain_vs_matched_unpinned_percent": (trial["rate"] / reference["rate"] - 1) * 100,
+            "gain_vs_placed_table_percent": (trial["rate"] / placed_control["rate"] - 1) * 100,
+            "worker_plus_table_reduction_pct": (1 - trial["worker_plus_table_bytes"] / reference["worker_plus_table_bytes"]) * 100,
+            "profile": profile_label + ".profile.json",
+            "heap_table_bytes": 0, "table_hits": hits, "deal_hits": deal_hits, "recomputations": misses,
+            "screen_claims": screen_claims(trial, reference),
+        })
+        q.evidence.write_json("corrected-zero-summary.json", {
+            "previous_screen_binary": previous["executable_sha256"],
+            "current_experiment_binary": v.sha256(binary),
+            "old_zero_label": "fully uncached oracle; bypassed four deal-local entries; not the F3 disabled-table result",
+            "rows": results,
+        })
+    verify_parity(experiment, [(16, variant(binary, 16, "control", [])), *[
+        (item["workers"], variant(binary, item["workers"], "zero-deal", item["placement"], 0, deal_local_only=True))
+        for item in results]], "corrected-zero")
+    experiment.verify_sources()
 
 
 def noisy(decision, mode):
@@ -907,7 +1007,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("out", "binary", "one-million", "ten-million", "model-directory"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--phase", choices=("inventory", "profiles", "pmu", "kernels", "screen", "confirm", "all"), default="all")
+    parser.add_argument("--phase", choices=("inventory", "profiles", "pmu", "kernels", "screen", "zero-deal-only", "confirm", "all"), default="all")
     parser.add_argument("--screen-receipts", type=Path, help="frozen screen-finalists.json from the screen phase")
     parser.add_argument("--kernel-example", type=Path, help="compiled release example for corpus kernel microbenchmark")
     parser.add_argument("--kernel-receipts", type=Path, help="kernel-microbenchmark.json from a completed phase")
@@ -950,6 +1050,11 @@ def main():
                                  s.STARTS[1]: args.ten_million.resolve()}, (), prior)
     experiment.require_components = args.require_components
     matrix = hardware["placements"]
+    if args.phase == "zero-deal-only":
+        if args.screen_receipts is None:
+            parser.error("--phase zero-deal-only requires --screen-receipts")
+        correct_zero_cache(experiment, args.binary.resolve(), args.screen_receipts)
+        return
     if args.phase == "pmu":
         pmu_profile(experiment, variant(args.binary.resolve(), 16, "pmu", [], profile=True))
         experiment.verify_sources()

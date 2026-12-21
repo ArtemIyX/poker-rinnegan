@@ -151,6 +151,7 @@ pub struct EpochExecutor {
     choice_trace_limit: usize,
     placement: Option<Vec<usize>>,
     profile_workers: bool,
+    deal_local_only: bool,
 }
 
 impl EpochExecutor {
@@ -175,7 +176,13 @@ impl EpochExecutor {
                 "worker placement and profiling require W2",
             ));
         }
-        Ok(Self {
+        let deal_local_only = match std::env::var("RINNEGAN_WORKER_DEAL_LOCAL_ONLY") {
+            Ok(raw) if raw == "1" => true,
+            Ok(raw) if raw == "0" => false,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => return Err(TrainError::Invalid("invalid deal-local-only flag")),
+        };
+        let mut executor = Self {
             variant,
             active: active_workers,
             aggregate_cache_bytes,
@@ -188,7 +195,28 @@ impl EpochExecutor {
             choice_trace_limit: 0,
             placement,
             profile_workers,
-        })
+            deal_local_only: false,
+        };
+        if deal_local_only {
+            executor.enable_deal_local_only()?;
+        }
+        Ok(executor)
+    }
+
+    /// Admit the explicit F3 deal-local-only experiment before the W2 pool
+    /// is started. Ordinary zero-budget callers retain the uncached oracle.
+    pub fn enable_deal_local_only(&mut self) -> Result<(), TrainError> {
+        if self.variant != WorkerVariant::W2
+            || self.aggregate_cache_bytes != Some(0)
+            || self.pool.is_some()
+            || self.allocated_budget.is_some()
+        {
+            return Err(TrainError::Invalid(
+                "deal-local-only requires an unstarted W2 executor with zero aggregate cache bytes",
+            ));
+        }
+        self.deal_local_only = true;
+        Ok(())
     }
 
     /// Limit per-epoch retained aggregate traces. Zero disables diagnostics.
@@ -360,6 +388,7 @@ pub(crate) struct DispatchResult {
 #[derive(Default)]
 struct DispatchState {
     profile: bool,
+    deal_local_only: bool,
     cursor: AtomicUsize,
     cancel: AtomicBool,
     panicked: AtomicBool,
@@ -395,6 +424,7 @@ impl DispatchState {
                 }
             };
             cache.set_profile(profile);
+            cache.set_deal_local_only(self.deal_local_only)?;
             let init = micros(started);
             self.worker_init_micros.fetch_add(init, Ordering::Relaxed);
             if profile {
@@ -548,6 +578,7 @@ impl EpochExecutor {
         }
         let state = DispatchState {
             profile: self.profile_workers,
+            deal_local_only: self.deal_local_only,
             ..DispatchState::default()
         };
         let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);

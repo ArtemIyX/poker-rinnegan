@@ -107,9 +107,9 @@ pub(crate) fn bucket(
     cache: &mut AssignmentCache,
     input: &CardInput,
 ) -> Result<u16, TrainError> {
-    // Zero heap capacity selects the uncached oracle, including bypassing the
-    // inline deal-local entries. It is intentionally slower and validates parity.
-    if cache.stats().bytes == 0 {
+    // Zero heap capacity normally selects the uncached oracle. The explicit
+    // deal-local-only experiment retains the four inline entries at zero heap.
+    if cache.stats().bytes == 0 && !cache.deal_local_only() {
         Ok(model.assign(input)?.bucket)
     } else {
         Ok(cache.assign(model, input)?.assignment.bucket)
