@@ -2,40 +2,33 @@
 
 pub const LANES: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Kernel(Backend);
+type Calculate = unsafe fn([u32; 4], &[u32; LANES], &[u32; LANES], &mut Masks);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Portable,
-    Avx2,
-    Avx512,
+#[derive(Clone, Copy)]
+pub struct Kernel {
+    name: &'static str,
+    calculate: Calculate,
 }
 
-impl Backend {
-    fn supported(self) -> bool {
-        match self {
-            Self::Portable => true,
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2 => std::is_x86_feature_detected!("avx2"),
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx512 => std::is_x86_feature_detected!("avx512f"),
-            #[cfg(not(target_arch = "x86_64"))]
-            _ => false,
-        }
+impl std::fmt::Debug for Kernel {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.name)
     }
 }
 
 impl Kernel {
-    /// Parse an experimental kernel with runtime feature checks.
+    /// Select the function pointer once after checking runtime CPU and OS
+    /// features. Private fields prevent constructing an unchecked backend.
     pub fn select(name: &str) -> Option<Self> {
-        let backend = match name {
-            "portable" => Backend::Portable,
-            "avx2" => Backend::Avx2,
-            "avx512" => Backend::Avx512,
+        let (name, calculate): (&'static str, Calculate) = match name {
+            "portable" => ("portable", portable),
+            #[cfg(target_arch = "x86_64")]
+            "avx2" if std::is_x86_feature_detected!("avx2") => ("avx2", x86::avx2),
+            #[cfg(target_arch = "x86_64")]
+            "avx512" if std::is_x86_feature_detected!("avx512f") => ("avx512", x86::avx512),
             _ => return None,
         };
-        backend.supported().then_some(Self(backend))
+        Some(Self { name, calculate })
     }
 }
 
@@ -54,21 +47,10 @@ impl Kernel {
     /// the fixed vector width, including tail lanes.
     pub fn calculate(self, board: [u32; 4], first: &[u32; LANES], second: &[u32; LANES]) -> Masks {
         let mut result = Masks::default();
-        match self.0 {
-            Backend::Portable => portable(board, first, second, &mut result),
-            #[cfg(target_arch = "x86_64")]
-            Backend::Avx2 => {
-                // SAFETY: Kernel construction checked the feature and all memory is bounded.
-                unsafe { x86::avx2(board, first, second, &mut result) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            Backend::Avx512 => {
-                // SAFETY: Kernel construction checked the feature and all memory is bounded.
-                unsafe { x86::avx512(board, first, second, &mut result) };
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            _ => unreachable!("unsupported backend cannot be selected"),
-        }
+        // SAFETY: select() is the sole constructor and checks the target
+        // features. Every buffer has a fixed 16-lane extent, and output is
+        // local, exclusive, and independent across calling threads.
+        unsafe { (self.calculate)(board, first, second, &mut result) };
         result
     }
 }
