@@ -112,6 +112,9 @@ class MixedPrecision(Experiment):
                              "trace_inventory_sha256": TRACE_INVENTORY_SHA256,
                              "trace_inventory": self.trace_inventory,
                          })
+        for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE",
+                     "RINNEGAN_WORKER_PLACEMENT_RECEIPT", "RINNEGAN_EQUITY_KERNEL"):
+            self.q.env.pop(name, None)
 
     def verify_sources(self):
         super().verify_sources()
