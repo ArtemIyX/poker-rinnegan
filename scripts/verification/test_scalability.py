@@ -1,7 +1,10 @@
 """Focused timing and selection acceptance for Milestone 11.5."""
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from scalability import MIB, TIMED, WARMUP, choose_cache, timing_boundaries
+from scalability import MIB, TIMED, WARMUP, Scalability, Variant, choose_cache, timing_boundaries
 
 
 class ScalabilityAcceptance(unittest.TestCase):
@@ -25,6 +28,18 @@ class ScalabilityAcceptance(unittest.TestCase):
         timed["other_nanos"] += 1
         with self.assertRaises(RuntimeError):
             timing_boundaries(report, "same", 200 / 1e9)
+
+    def test_zero_work_uses_read_only_cli(self):
+        experiment = object.__new__(Scalability)
+        variant = Variant("candidate", Path("rinnegan"), "w3", 32)
+        state = {"certified_profile": True, "checkpoint_published": False}
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            with patch.object(experiment, "command", return_value=(state, {"exit": 0})) as command:
+                with patch("scalability.Qualification.boundary", return_value={"status": "ok"}):
+                    experiment.resume(variant, "zero", run, 1_000_320, 0, 16)
+                self.assertEqual(command.call_args.args[2],
+                                 ["resume", "--run", run, "--additional-epochs", 0])
 
     def test_smallest_cache_within_two_percent(self):
         observations = [

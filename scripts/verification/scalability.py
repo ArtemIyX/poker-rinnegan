@@ -209,8 +209,9 @@ class Scalability:
         return self.q.command(label, arguments, run)
 
     def resume(self, variant, label, run, start, epochs, workers, warmup=0, cadence=250):
-        arguments = ["resume", "--run", run, "--additional-epochs", epochs,
-                     "--workers", workers, "--checkpoint-every-epochs", cadence]
+        arguments = ["resume", "--run", run, "--additional-epochs", epochs]
+        if epochs:
+            arguments.extend(("--workers", workers, "--checkpoint-every-epochs", cadence))
         if epochs and not variant.legacy:
             arguments.extend(("--worker-variant", variant.worker))
         budget = variant.cache_bytes
