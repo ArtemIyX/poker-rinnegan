@@ -653,7 +653,8 @@ def finalist_screen(experiment, binary, matrix, kernels, prior, slot_bytes):
                     continue
                 pool.append((trial, require_ok(experiment.observe(
                     trial, s.STARTS[1], count, "same", 1, "combined"))))
-        eligible = [(trial, row) for trial, row in pool if screen_claims(row, control)]
+        eligible = [(trial, row) for trial, row in pool if screen_claims(row, control)
+                    and (trial.cpus or trial.cache_bytes != count * 1024 * 1024 or trial.kernel)]
         speed = [cell for cell in eligible if "speed" in screen_claims(cell[1], control)]
         memory = [cell for cell in eligible if "memory" in screen_claims(cell[1], control)]
         chosen = []
@@ -821,7 +822,10 @@ def confirm_finalists(experiment, binary, finalists, source_receipts):
     q.evidence.write_json("worker-recommendations.json", {
         "sustained_rates": sustained, "previous_best_sustained_rate": prior_sustained,
         "previous_best_restart_rates": prior_restart, "candidate_comparisons": candidate_rates,
-        "qualified_candidates": qualified, "short_restart_recommendations": restart_recommendations,
+        "qualified_candidates": qualified,
+        "speed_candidates": [row for row in qualified if row["speed_gate"]],
+        "memory_candidates": [row for row in qualified if row["memory_gate"]],
+        "short_restart_recommendations": restart_recommendations,
         "smallest_sustained_workers_within_3_percent": sustained_recommendation["workers"],
         "sustained_recommendation": sustained_recommendation,
         "fastest_sustained": max(sustained, key=lambda row: row["rate"])})
@@ -858,6 +862,16 @@ def main():
         print(json.dumps(hardware, indent=2))
         return
     q = Qualification(args.out.resolve(), args.binary.resolve(), args.model_directory.resolve())
+    driver = Path(__file__).resolve()
+    shutil.copy2(driver, q.path / "ryzen_workers.executed.py")
+    q.evidence.write_json("ryzen-inputs.json", {
+        "runtime_revision": os.environ.get("RINNEGAN_BUILD_REVISION"),
+        "binary_sha256": v.sha256(args.binary),
+        "driver_sha256": v.sha256(driver),
+        "driver_snapshot": "ryzen_workers.executed.py",
+        "scalability_sha256": v.sha256(Path(s.__file__)),
+        "phase": args.phase,
+    })
     prior = args.continue_from
     if prior:
         original = json.loads((prior / "qualification-inputs.json").read_text())
