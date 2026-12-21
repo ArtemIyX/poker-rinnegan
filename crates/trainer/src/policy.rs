@@ -16,6 +16,7 @@ use rinnegan_game::{
     Action, ActionError, HandContext, ObservationError, PublicEvent, PublicState, ValidatedRules,
     apply, legal_actions, observe_actor, reveal_next,
 };
+use rinnegan_store::{RegretFormat, RegretView};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -30,6 +31,8 @@ use crate::{
 };
 
 const MAGIC: &[u8; 8] = b"RNGPOL01";
+const INTEGER_MAGIC: &[u8; 8] = b"RNGPOL02";
+const INTEGER_PROVENANCE: &[u8] = b"i32-le/ties-even/epoch-sum-v1/adjacent-pair-v1";
 // Includes immutable policy, layout, fixed seat order, and fallback identities.
 const CONTRACT: &[u8] =
     b"current-v1/f32-le/exact-public-path-v1/BTN-SB-BB-UTG-HJ-CO/uniform-unseen-v1";
@@ -77,6 +80,8 @@ pub struct PolicyReceipt {
     pub policy_digest: String,
     pub file_checksum: String,
     pub rows_by_street: [u64; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regret_format: Option<RegretFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +99,7 @@ pub struct Policy {
     limits: RunLimits,
     buckets: [u16; 3],
     source_boundary: u64,
+    regret_format: RegretFormat,
     rows: Vec<PolicyRow>,
     rows_by_street: [u64; 4],
     policy_digest: String,
@@ -136,12 +142,14 @@ impl<W: Write> Write for HashWriter<W> {
 struct HashReader<R> {
     inner: R,
     hasher: blake3::Hasher,
+    position: usize,
 }
 
 impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(bytes)?;
         self.hasher.update(&bytes[..read]);
+        self.position += read;
         Ok(read)
     }
 }
@@ -243,9 +251,10 @@ pub fn export_policy(path: &Path, run: &SerialRun) -> Result<PolicyReceipt, Poli
         rows,
         counts,
         [4; 3],
+        RegretFormat::F64,
         |writer| {
             for (key, row) in &run.rows {
-                write_policy_row(writer, key, &row.actions, &row.regrets)?;
+                write_policy_row(writer, key, &row.actions, RegretView::F64(&row.regrets))?;
             }
             Ok(())
         },
@@ -271,22 +280,63 @@ pub fn export_resident_policy(
         rows,
         counts,
         run.buckets(),
+        run.regret_format(),
         |writer| {
-            run.visit_rows(|key, actions, regrets| write_policy_row(writer, key, actions, regrets))
+            run.visit_typed_rows(|key, actions, regrets| {
+                write_policy_row(writer, key, actions, regrets)
+            })
         },
     )
 }
 
-fn write_policy_row(
+pub(crate) fn write_policy_row(
     mut writer: &mut dyn Write,
     key: &DecisionKey,
     actions: &[Action],
-    regrets: &[f64],
+    regrets: RegretView<'_>,
 ) -> Result<(), PolicyError> {
     write_key(&mut writer, key)?;
     write_actions(&mut writer, actions)?;
-    for probability in current_probabilities(regrets)? {
+    let probabilities: Vec<_> = crate::serial::regret_policy(regrets)?
+        .into_iter()
+        .map(|p| p as f32)
+        .collect();
+    validate_probability_row(&probabilities)?;
+    for probability in probabilities {
         writer.write_all(&probability.to_bits().to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Canonical digest preimage shared by policy export and verified drift
+/// analysis. The policy digest excludes the trailing checksum bytes.
+pub(crate) fn write_policy_header(
+    mut writer: &mut dyn Write,
+    identity: &RunIdentity,
+    next_pass: u64,
+    rows: u64,
+    counts: [u64; 4],
+    regret_format: RegretFormat,
+) -> Result<(), PolicyError> {
+    check_identity(identity)?;
+    match regret_format {
+        RegretFormat::F64 => {
+            writer.write_all(MAGIC)?;
+            writer.write_all(CONTRACT)?;
+        }
+        RegretFormat::I32 { units_per_chip } => {
+            regret_format.validate()?;
+            writer.write_all(INTEGER_MAGIC)?;
+            writer.write_all(CONTRACT)?;
+            writer.write_all(INTEGER_PROVENANCE)?;
+            writer.write_all(&units_per_chip.to_le_bytes())?;
+        }
+    }
+    write_identity(&mut writer, identity)?;
+    writer.write_all(&next_pass.to_le_bytes())?;
+    writer.write_all(&rows.to_le_bytes())?;
+    for count in counts {
+        writer.write_all(&count.to_le_bytes())?;
     }
     Ok(())
 }
@@ -300,6 +350,7 @@ fn export_ordered(
     rows: u64,
     counts: [u64; 4],
     buckets: [u16; 3],
+    regret_format: RegretFormat,
     write_rows: impl FnOnce(&mut dyn Write) -> Result<(), PolicyError>,
 ) -> Result<PolicyReceipt, PolicyError> {
     check_identity(identity)?;
@@ -313,14 +364,14 @@ fn export_ordered(
             inner: BufWriter::new(file.as_file_mut()),
             hasher: blake3::Hasher::new(),
         };
-        writer.write_all(MAGIC)?;
-        writer.write_all(CONTRACT)?;
-        write_identity(&mut writer, identity)?;
-        writer.write_all(&next_pass.to_le_bytes())?;
-        writer.write_all(&rows.to_le_bytes())?;
-        for count in counts {
-            writer.write_all(&count.to_le_bytes())?;
-        }
+        write_policy_header(
+            &mut writer,
+            identity,
+            next_pass,
+            rows,
+            counts,
+            regret_format,
+        )?;
         write_rows(&mut writer)?;
         let digest = writer.hasher.finalize();
         // Footer is the digest of all preceding bytes. File checksum includes
@@ -332,7 +383,10 @@ fn export_ordered(
     file.as_file().sync_all()?;
     // Verify staged bytes and immutable row invariants before publication.
     let verified = decode_policy(file.path(), identity, limits, false, buckets)?;
-    if verified.source_boundary != next_pass || verified.policy_digest != digest.to_hex().as_str() {
+    if verified.source_boundary != next_pass
+        || verified.policy_digest != digest.to_hex().as_str()
+        || verified.regret_format != regret_format
+    {
         return Err(PolicyError::Invalid("staged export identity"));
     }
     if let Err(error) = file.persist_noclobber(path) {
@@ -352,6 +406,7 @@ fn export_ordered(
         policy_digest: digest.to_hex().to_string(),
         file_checksum: checksum.to_hex().to_string(),
         rows_by_street: counts,
+        regret_format: (regret_format != RegretFormat::F64).then_some(regret_format),
     })
 }
 
@@ -388,13 +443,6 @@ fn decode_policy(
     retain: bool,
     buckets: [u16; 3],
 ) -> Result<Policy, PolicyError> {
-    adapter::supported_buckets(buckets)?;
-    check_identity(expected)?;
-    limits.validate()?;
-    let rules = adapter::reference_rules()?;
-    if expected.rules != *rules.fingerprint().as_bytes() {
-        return Err(PolicyError::Incompatible("rules identity"));
-    }
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Err(PolicyError::Invalid("policy must be a regular file"));
@@ -402,21 +450,7 @@ fn decode_policy(
     // The local12 streaming verification path retains at most two rows.
     // Its serialized file ceiling follows admitted row and slot geometry.
     let streaming = !retain && buckets == [12; 3];
-    let row_bytes = limits
-        .max_path
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(7))
-        .ok_or(PolicyError::Capacity)?;
-    let max_file = if streaming {
-        limits
-            .max_rows
-            .checked_mul(row_bytes)
-            .and_then(|n| n.checked_add(limits.max_slots.checked_mul(13)?))
-    } else {
-        Some(limits.map_bytes)
-    }
-    .and_then(|n| n.checked_add(4096))
-    .ok_or(PolicyError::Capacity)?;
+    let max_file = max_policy_file(limits, streaming)?;
     if metadata.len() > u64::try_from(max_file).map_err(|_| PolicyError::Capacity)? {
         return Err(PolicyError::Capacity);
     }
@@ -425,13 +459,60 @@ fn decode_policy(
     if !opened.file_type().is_file() || opened.len() != metadata.len() {
         return Err(PolicyError::Invalid("policy changed before opening"));
     }
+    decode_policy_stream(
+        BufReader::with_capacity(limits.scratch_bytes.min(8192), file),
+        expected,
+        limits,
+        retain,
+        streaming,
+        buckets,
+        None,
+    )
+}
+
+fn max_policy_file(limits: &RunLimits, streaming: bool) -> Result<usize, PolicyError> {
+    let row_bytes = limits
+        .max_path
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(7))
+        .ok_or(PolicyError::Capacity)?;
+    if streaming {
+        limits
+            .max_rows
+            .checked_mul(row_bytes)
+            .and_then(|n| n.checked_add(limits.max_slots.checked_mul(13)?))
+    } else {
+        Some(limits.map_bytes)
+    }
+    .and_then(|n| n.checked_add(4096))
+    .ok_or(PolicyError::Capacity)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_policy_stream(
+    input: impl Read,
+    expected: &RunIdentity,
+    limits: &RunLimits,
+    retain: bool,
+    streaming: bool,
+    buckets: [u16; 3],
+    mut index: Option<(&mut Vec<usize>, usize)>,
+) -> Result<Policy, PolicyError> {
+    adapter::supported_buckets(buckets)?;
+    check_identity(expected)?;
+    limits.validate()?;
+    let rules = adapter::reference_rules()?;
+    if expected.rules != *rules.fingerprint().as_bytes() {
+        return Err(PolicyError::Incompatible("rules identity"));
+    }
     let mut reader = HashReader {
-        inner: BufReader::with_capacity(limits.scratch_bytes.min(8192), file),
+        inner: input,
         hasher: blake3::Hasher::new(),
+        position: 0,
     };
     let mut magic = [0; 8];
     reader.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    if &magic != MAGIC && &magic != INTEGER_MAGIC {
         return Err(PolicyError::Invalid("policy file kind or version"));
     }
     let mut contract = [0; CONTRACT.len()];
@@ -439,6 +520,20 @@ fn decode_policy(
     if contract != CONTRACT {
         return Err(PolicyError::Incompatible("policy convention"));
     }
+    let regret_format = if &magic == INTEGER_MAGIC {
+        let mut provenance = [0; INTEGER_PROVENANCE.len()];
+        reader.read_exact(&mut provenance)?;
+        if provenance != INTEGER_PROVENANCE {
+            return Err(PolicyError::Incompatible("integer numeric provenance"));
+        }
+        let format = RegretFormat::I32 {
+            units_per_chip: read_u32(&mut reader)?,
+        };
+        format.validate()?;
+        format
+    } else {
+        RegretFormat::F64
+    };
     let identity = read_identity(&mut reader)?;
     if identity != *expected {
         return Err(PolicyError::Incompatible(
@@ -467,6 +562,26 @@ fn decode_policy(
     {
         return Err(PolicyError::Capacity);
     }
+    if let Some((offsets, budget)) = index.as_mut() {
+        if count
+            .checked_mul(size_of::<usize>())
+            .ok_or(PolicyError::Capacity)?
+            > *budget
+        {
+            return Err(PolicyError::Capacity);
+        }
+        offsets
+            .try_reserve_exact(count)
+            .map_err(|_| PolicyError::Capacity)?;
+        if offsets
+            .capacity()
+            .checked_mul(size_of::<usize>())
+            .ok_or(PolicyError::Capacity)?
+            > *budget
+        {
+            return Err(PolicyError::Capacity);
+        }
+    }
     let mut rows: Vec<PolicyRow> = Vec::new();
     if retain {
         rows.try_reserve_exact(count)
@@ -480,6 +595,9 @@ fn decode_policy(
     let mut actual_counts = [0_u64; 4];
     let mut slots = 0_usize;
     for _ in 0..count {
+        if let Some((offsets, _)) = index.as_mut() {
+            offsets.push(reader.position);
+        }
         let key = read_key_with_buckets(&mut reader, limits, buckets)?;
         if previous
             .as_ref()
@@ -586,6 +704,7 @@ fn decode_policy(
         limits: *limits,
         buckets,
         source_boundary,
+        regret_format,
         rows,
         rows_by_street: counts,
         policy_digest: digest.to_hex().to_string(),
@@ -604,6 +723,10 @@ impl Policy {
     }
     pub fn source_boundary(&self) -> u64 {
         self.source_boundary
+    }
+
+    pub fn regret_format(&self) -> RegretFormat {
+        self.regret_format
     }
     pub fn policy_digest(&self) -> &str {
         &self.policy_digest
@@ -694,6 +817,204 @@ impl Policy {
         if menu.is_forced() {
             observe_actor(state, context.deal(), actor)?;
             return forced_lookup(menu.actions(), &self.policy_digest);
+        }
+        let key = adapter::decision_key(state, context, actor, &path, model, cache)?;
+        self.classify(key, menu.actions())
+    }
+}
+
+/// Immutable, independently verified current-policy bytes and a compact row
+/// offset index. No decoded rows or path/action vectors are retained.
+#[derive(Debug)]
+pub struct IndexedPolicy {
+    header: Policy,
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
+}
+
+pub fn load_indexed_policy(
+    path: &Path,
+    expected: &RunIdentity,
+    limits: &RunLimits,
+    buckets: [u16; 3],
+    analysis_budget: usize,
+) -> Result<IndexedPolicy, PolicyError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(PolicyError::Invalid("policy must be a regular file"));
+    }
+    let len = usize::try_from(metadata.len()).map_err(|_| PolicyError::Capacity)?;
+    // Include bounded validation/lookup scratch, metadata and digest capacity.
+    let fixed = limits
+        .scratch_bytes
+        .checked_add(size_of::<IndexedPolicy>())
+        .and_then(|n| n.checked_add(64))
+        .ok_or(PolicyError::Capacity)?;
+    let budget = analysis_budget
+        .checked_sub(fixed)
+        .ok_or(PolicyError::Capacity)?;
+    if len > budget || len > max_policy_file(limits, true)? {
+        return Err(PolicyError::Capacity);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| PolicyError::Capacity)?;
+    let index_budget = budget
+        .checked_sub(bytes.capacity())
+        .ok_or(PolicyError::Capacity)?;
+    bytes.resize(len, 0);
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != metadata.len() {
+        return Err(PolicyError::Invalid("policy changed before opening"));
+    }
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(PolicyError::Invalid("policy changed while reading"));
+    }
+    let mut offsets = Vec::new();
+    let header = decode_policy_stream(
+        bytes.as_slice(),
+        expected,
+        limits,
+        false,
+        true,
+        buckets,
+        Some((&mut offsets, index_budget)),
+    )?;
+    Ok(IndexedPolicy {
+        header,
+        bytes,
+        offsets,
+    })
+}
+
+impl IndexedPolicy {
+    pub fn policy_digest(&self) -> &str {
+        self.header.policy_digest()
+    }
+
+    pub fn source_boundary(&self) -> u64 {
+        self.header.source_boundary()
+    }
+
+    pub fn regret_format(&self) -> RegretFormat {
+        self.header.regret_format()
+    }
+
+    pub fn limits(&self) -> &RunLimits {
+        self.header.limits()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.bytes.capacity()
+            + self.offsets.capacity() * size_of::<usize>()
+            + self.header.policy_digest.capacity()
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn check_environment(
+        &self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+    ) -> Result<(), PolicyError> {
+        self.header.check_environment(rules, model)
+    }
+
+    pub fn row(&self, index: usize) -> Result<PolicyRow, PolicyError> {
+        let offset = *self
+            .offsets
+            .get(index)
+            .ok_or(PolicyError::Invalid("policy row index"))?;
+        let mut reader = &self.bytes[offset..];
+        let key = read_key_with_buckets(&mut reader, self.limits(), self.header.buckets)?;
+        let actions = read_actions(&mut reader)?;
+        let probabilities = (0..actions.len())
+            .map(|_| read_u32(&mut reader).map(f32::from_bits))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PolicyRow {
+            key,
+            actions,
+            probabilities,
+        })
+    }
+
+    fn classify(&self, key: DecisionKey, actions: &[Action]) -> Result<Lookup, PolicyError> {
+        let mut lo = 0;
+        let mut hi = self.offsets.len();
+        let same_decision = |row: &PolicyRow| {
+            row.key.path == key.path && row.key.street == key.street && row.key.actor == key.actor
+        };
+        let mut exact = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row = self.row(mid)?;
+            match row.key.cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    exact = Some(row);
+                    break;
+                }
+            }
+        }
+        let (category, probabilities) = if let Some(row) = exact {
+            if row.actions != actions {
+                return Err(PolicyError::Incompatible("regenerated action ordering"));
+            }
+            (LookupCategory::Exact, row.probabilities)
+        } else {
+            let mut category = LookupCategory::UnseenHistory;
+            for index in [Some(lo), lo.checked_sub(1)].into_iter().flatten() {
+                if index >= self.offsets.len() {
+                    continue;
+                }
+                let row = self.row(index)?;
+                if same_decision(&row) {
+                    if row.actions != actions {
+                        return Err(PolicyError::Incompatible("regenerated action ordering"));
+                    }
+                    category = LookupCategory::UnseenBucket;
+                    break;
+                }
+            }
+            (
+                category,
+                vec![1.0_f32 / actions.len() as f32; actions.len()],
+            )
+        };
+        Ok(Lookup {
+            category,
+            key: Some(key),
+            actions: actions.to_vec(),
+            probabilities,
+            policy_digest: self.header.policy_digest.clone(),
+        })
+    }
+
+    pub fn lookup(
+        &self,
+        state: &PublicState,
+        context: &HandContext,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        cache: &mut AssignmentCache,
+    ) -> Result<Lookup, PolicyError> {
+        self.check_environment(rules, model)?;
+        let actor = state
+            .snapshot()
+            .phase
+            .actor()
+            .ok_or(PolicyError::Invalid("lookup requires a betting decision"))?;
+        let path = reconstruct_path(state, context, rules, self.limits().max_path)?;
+        let menu = MenuId::SmallV1.generate(state, actor)?;
+        if menu.is_forced() {
+            observe_actor(state, context.deal(), actor)?;
+            return forced_lookup(menu.actions(), self.policy_digest());
         }
         let key = adapter::decision_key(state, context, actor, &path, model, cache)?;
         self.classify(key, menu.actions())

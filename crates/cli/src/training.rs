@@ -376,6 +376,7 @@ pub struct ResumeProfile {
     pub warmup_digest: bool,
     pub worker_variant: Option<rinnegan_trainer::epoch::WorkerVariant>,
     pub aggregate_cache_bytes: Option<usize>,
+    pub numeric_trace_bytes: Option<usize>,
 }
 
 impl ResumeProfile {
@@ -384,6 +385,7 @@ impl ResumeProfile {
             || self.warmup_digest
             || self.worker_variant.is_some()
             || self.aggregate_cache_bytes.is_some()
+            || self.numeric_trace_bytes.is_some()
     }
 }
 
@@ -486,6 +488,9 @@ pub fn play(
         config.buckets(),
     )
     .map_err(policy)?;
+    if reader.regret_format() != config.regret_format() {
+        return Err(ConfigError::invalid("policy and configured regret format differ").into());
+    }
     let report =
         simulate_play(&reader, &config.rules, &config.model, seed, deal_index).map_err(policy)?;
     Ok(serde_json::to_value(report)?)

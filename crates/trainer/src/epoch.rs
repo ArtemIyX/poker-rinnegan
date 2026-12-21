@@ -31,6 +31,24 @@ pub fn contract(epoch_passes: u64) -> Result<&'static str, TrainError> {
     }
 }
 
+pub fn contract_for_format(
+    epoch_passes: u64,
+    format: rinnegan_store::RegretFormat,
+) -> Result<&'static str, TrainError> {
+    match format {
+        rinnegan_store::RegretFormat::F64 => contract(epoch_passes),
+        rinnegan_store::RegretFormat::I32 { .. } => match epoch_passes {
+            EPOCH_PASSES => Ok(
+                "resident-r1-v2/external-sampling/current-v1/i32-le/ties-even/epoch-sum-v1/no-pruning/6-pass-chunk/96-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
+            ),
+            BENCHMARK_EPOCH_PASSES => Ok(
+                "resident-r1-v2/external-sampling/current-v1/i32-le/ties-even/epoch-sum-v1/no-pruning/6-pass-chunk/384-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
+            ),
+            _ => Err(TrainError::Invalid("unsupported R1 epoch width")),
+        },
+    }
+}
+
 pub fn logical_chunks(epoch_passes: u64) -> Result<usize, TrainError> {
     contract(epoch_passes)?;
     Ok(epoch_passes as usize / CHUNK_PASSES)
@@ -89,6 +107,8 @@ pub struct EpochReport {
     pub assignment_micros: u64,
     pub lookup_micros: u64,
     pub trace_digests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_trace: Vec<rinnegan_store::AggregateTrace>,
     pub merge_bytes: usize,
     pub peak_active_workers: usize,
     pub completion_order: Vec<usize>,
@@ -116,6 +136,7 @@ pub struct EpochExecutor {
     caches: Vec<Option<AssignmentCache>>,
     allocated_budget: Option<usize>,
     cached_artifact: Option<[u8; 32]>,
+    numeric_trace_limit: usize,
 }
 
 impl EpochExecutor {
@@ -136,7 +157,17 @@ impl EpochExecutor {
             caches: Vec::new(),
             allocated_budget: None,
             cached_artifact: None,
+            numeric_trace_limit: 0,
         })
+    }
+
+    /// Limit per-epoch retained aggregate traces. Zero disables diagnostics.
+    pub fn set_numeric_trace_limit(&mut self, bytes: usize) {
+        self.numeric_trace_limit = bytes;
+    }
+
+    pub(crate) fn numeric_trace_limit(&self) -> usize {
+        self.numeric_trace_limit
     }
 
     pub fn cache_bytes(&self, default_per_worker: usize) -> usize {

@@ -139,17 +139,16 @@ impl RawTraining {
                 ));
             }
         };
-        if let Some(source) = &self.diagnostic_source {
-            if !matches!(format, RegretFormat::I32 { .. })
+        if let Some(source) = &self.diagnostic_source
+            && (!matches!(format, RegretFormat::I32 { .. })
                 || source.len() != 64
                 || !source
                     .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                return Err(ConfigError::invalid(
-                    "diagnostic_source requires i32 and a lowercase 64-digit hexadecimal source manifest digest",
-                ));
-            }
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        {
+            return Err(ConfigError::invalid(
+                "diagnostic_source requires i32 and a lowercase 64-digit hexadecimal source manifest digest",
+            ));
         }
         format
             .validate()

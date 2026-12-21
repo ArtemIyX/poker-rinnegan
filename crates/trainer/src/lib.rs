@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod digest;
+pub mod drift;
 pub mod epoch;
 pub mod map;
 pub mod micro_io;

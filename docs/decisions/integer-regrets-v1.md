@@ -131,7 +131,7 @@ semantic keys and ordered action lists. Report equal-row and
 reference-visit-weighted scores, signed bias, absolute tails, support,
 uniform fallback, TV, action-probability error, sampled action divergence,
 coverage and utility. Report count, mean, p50, p95, p99 and maximum by
-street, action width and visit-frequency group. Use full-precision
+street, action width and visit-frequency group (1, 2–7, 8–31 and at least 32 reference focal visits per key). Use full-precision
 probabilities. The independently generated probe corpus includes legal
 unseen-row fallback, with separate unseen-history and unseen-bucket
 counts. Forced decisions are excluded. Freeze weights from the f64

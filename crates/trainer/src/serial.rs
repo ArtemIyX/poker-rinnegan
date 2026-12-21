@@ -14,6 +14,7 @@ use rinnegan_cfr::{
 use rinnegan_game::{
     Action, HandContext, Phase, PublicState, Seat, ValidatedRules, apply, reveal_next, settle,
 };
+use rinnegan_store::RegretView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -441,16 +442,31 @@ impl SerialRun {
     }
 }
 
+pub(crate) fn regret_policy(regrets: RegretView<'_>) -> Result<Vec<f64>, rinnegan_cfr::CfrError> {
+    match regrets {
+        RegretView::F64(values) => rinnegan_cfr::full::regret_matching(values),
+        RegretView::I32 { units, .. } => rinnegan_cfr::full::integer_regret_matching(units),
+    }
+}
+
 /// Narrow frozen policy boundary: return a borrowed exact regret row after
 /// checking the regenerated ordered actions. A miss does not allocate storage.
 pub(crate) trait FrozenRows {
-    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError>;
+    fn regrets(
+        &self,
+        key: &DecisionKey,
+        actions: &[Action],
+    ) -> Result<Option<RegretView<'_>>, TrainError>;
 }
 
 impl FrozenRows for BTreeMap<DecisionKey, Row> {
-    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError> {
+    fn regrets(
+        &self,
+        key: &DecisionKey,
+        actions: &[Action],
+    ) -> Result<Option<RegretView<'_>>, TrainError> {
         match self.get(key) {
-            Some(row) if row.actions == actions => Ok(Some(&row.regrets)),
+            Some(row) if row.actions == actions => Ok(Some(RegretView::F64(&row.regrets))),
             Some(_) => Err(TrainError::Invalid("action ordering mismatch")),
             None => Ok(None),
         }
@@ -693,7 +709,7 @@ impl Walk<'_> {
                 );
                 let miss = frozen.is_none();
                 let policy = if let Some(regrets) = frozen {
-                    rinnegan_cfr::full::regret_matching(regrets)?
+                    regret_policy(regrets)?
                 } else {
                     vec![1.0 / actions.len() as f64; actions.len()]
                 };
@@ -746,7 +762,7 @@ impl Walk<'_> {
                 let before = self
                     .rows
                     .regrets(&key, actions)?
-                    .map_or_else(|| vec![0.0; actions.len()], <[f64]>::to_vec);
+                    .map_or_else(|| vec![0.0; actions.len()], |view| view.to_vec());
                 let after = before.iter().zip(&delta).map(|(a, b)| a + b).collect();
                 self.event(TraceEvent::Target {
                     key: key.clone(),

@@ -1,7 +1,9 @@
 //! One logical chunk, retaining raw visits under a compact local prefix dictionary.
 use rinnegan_abstraction::{artifact::VerifiedArtifact, cache::AssignmentCache};
 use rinnegan_game::{Action, ValidatedRules};
-use rinnegan_store::{ActionToken, Edge, FrozenStoreView, ProbeStats, arena::MAX_WIDTH};
+use rinnegan_store::{
+    ActionToken, Edge, FrozenStoreView, ProbeStats, RegretView, arena::MAX_WIDTH,
+};
 use std::{
     cell::Cell,
     mem::size_of,
@@ -22,11 +24,15 @@ struct Reader<'a> {
 }
 
 impl FrozenRows for Reader<'_> {
-    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError> {
+    fn regrets(
+        &self,
+        key: &DecisionKey,
+        actions: &[Action],
+    ) -> Result<Option<RegretView<'_>>, TrainError> {
         let key = to_key(key);
         let tokens: Vec<_> = actions.iter().copied().map(action_token).collect();
         let mut stats = self.stats.get();
-        let row = self.view.read(&key, &tokens, &mut stats)?;
+        let row = self.view.read_typed(&key, &tokens, &mut stats)?;
         self.stats.set(stats);
         Ok(row)
     }

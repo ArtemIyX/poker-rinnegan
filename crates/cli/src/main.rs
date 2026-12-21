@@ -65,6 +65,9 @@ enum Command {
         /// Override the fixed prefix lookup table slots.
         #[arg(long)]
         prefix_slots: Option<usize>,
+        /// Maximum per-epoch memory for diagnostic aggregate traces.
+        #[arg(long, requires = "checkpoint")]
+        numeric_trace_bytes: Option<usize>,
     },
     /// Verify or extend a previously committed run.
     Resume {
@@ -90,6 +93,16 @@ enum Command {
         /// Override aggregate assignment-cache bytes (zero bypasses the cache).
         #[arg(long)]
         aggregate_cache_bytes: Option<usize>,
+        /// Maximum per-epoch memory for diagnostic aggregate traces.
+        #[arg(long)]
+        numeric_trace_bytes: Option<usize>,
+    },
+    /// Fork a verified floating checkpoint into a new diagnostic integer run.
+    RegretConvert {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
     },
     /// Export the current policy from a committed checkpoint.
     Export {
@@ -101,6 +114,40 @@ enum Command {
         encoding: String,
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Compare verified checkpoints by exact semantic decision keys.
+    RegretDrift {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        probes: Option<PathBuf>,
+    },
+    /// Evaluate one focal policy against five immutable opponents.
+    PolicyEvaluate {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        opponent_config: PathBuf,
+        #[arg(long)]
+        focal: PathBuf,
+        #[arg(long)]
+        opponent: PathBuf,
+        #[arg(long)]
+        seed: u64,
+        #[arg(long, default_value_t = 20_000)]
+        blocks: u64,
+        #[arg(long)]
+        output: PathBuf,
+        /// Collect independent reference-policy visits into a verified probe sidecar.
+        #[arg(long)]
+        probe_output: Option<PathBuf>,
+        /// Stream action visits for paired first-divergence analysis.
+        #[arg(long)]
+        visit_output: Option<PathBuf>,
     },
     /// Play a hand using only the verified model and exported policy.
     Play {
@@ -212,6 +259,7 @@ fn main() -> ExitCode {
             slots_per_shard,
             prefix_nodes,
             prefix_slots,
+            numeric_trace_bytes,
         } => {
             use rinnegan_cli::resident::{ResidentOptions, execute};
             let options = ResidentOptions {
@@ -223,6 +271,7 @@ fn main() -> ExitCode {
                 slots_per_shard,
                 prefix_nodes,
                 prefix_slots,
+                numeric_trace_bytes,
             };
             match execute(&config, &options) {
                 Ok(report) => write_report(&report),
@@ -241,6 +290,7 @@ fn main() -> ExitCode {
             warmup_digest,
             worker_variant,
             aggregate_cache_bytes,
+            numeric_trace_bytes,
         } => {
             use rinnegan_trainer::epoch::WorkerVariant;
             let worker_variant = worker_variant.as_deref().map(|variant| match variant {
@@ -260,8 +310,18 @@ fn main() -> ExitCode {
                     warmup_digest,
                     worker_variant,
                     aggregate_cache_bytes,
+                    numeric_trace_bytes,
                 },
             ))
+        }
+        Command::RegretConvert { source, config } => {
+            match rinnegan_cli::resident::convert(&source, &config) {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("{}: {}", error.code(), error.receipt());
+                    ExitCode::from(error.exit_code())
+                }
+            }
         }
         Command::Export {
             run,
@@ -274,6 +334,50 @@ fn main() -> ExitCode {
             &encoding,
             output.as_deref(),
         )),
+        Command::RegretDrift {
+            reference,
+            candidate,
+            output,
+            probes,
+        } => {
+            match rinnegan_cli::resident::drift(&reference, &candidate, &output, probes.as_deref())
+            {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("{}: {}", error.code(), error.receipt());
+                    ExitCode::from(error.exit_code())
+                }
+            }
+        }
+        Command::PolicyEvaluate {
+            config,
+            opponent_config,
+            focal,
+            opponent,
+            seed,
+            blocks,
+            output,
+            probe_output,
+            visit_output,
+        } => {
+            match rinnegan_cli::resident::evaluate(
+                &config,
+                &opponent_config,
+                &focal,
+                &opponent,
+                seed,
+                blocks,
+                &output,
+                probe_output.as_deref(),
+                visit_output.as_deref(),
+            ) {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("{}: {}", error.code(), error.receipt());
+                    ExitCode::from(error.exit_code())
+                }
+            }
+        }
         Command::Play {
             config,
             policy,

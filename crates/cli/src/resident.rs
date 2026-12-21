@@ -40,6 +40,7 @@ pub struct ResidentOptions {
     pub slots_per_shard: Option<usize>,
     pub prefix_nodes: Option<usize>,
     pub prefix_slots: Option<usize>,
+    pub numeric_trace_bytes: Option<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -118,6 +119,11 @@ impl ResidentFailure {
             } => Self::capacity(component, shard, required, available, boundary),
             StoreError::Allocation => Self::new("CAPACITY", 3, error, boundary),
             StoreError::Numeric(_) => Self::new("NUMERIC", 5, error, boundary),
+            StoreError::Integer(ref context) => {
+                let mut failure = Self::new("NUMERIC", 5, &error, boundary);
+                failure.receipt["integer_regret"] = json!(context);
+                failure
+            }
             _ => Self::new("INVARIANT", 5, error, boundary),
         }
     }
@@ -260,7 +266,7 @@ fn make_limits(
     };
     if config.is_local12() {
         let required = resident
-            .required_allocations()
+            .required_allocations_for(config.regret_format())
             .map_err(|error| ResidentFailure::store(error, boundary))?;
         ledger
             .check(required)
@@ -312,6 +318,44 @@ fn bounded_checkpoint_copy(
         boundary,
     )?;
     Ok(temporary)
+}
+
+pub fn convert(source: &Path, config: &Path) -> Result<Value, ResidentFailure> {
+    native::convert(source, config)
+}
+
+pub fn drift(
+    reference: &Path,
+    candidate: &Path,
+    output: &Path,
+    probes: Option<&Path>,
+) -> Result<Value, ResidentFailure> {
+    native::drift(reference, candidate, output, probes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate(
+    config: &Path,
+    opponent_config: &Path,
+    focal: &Path,
+    opponent: &Path,
+    seed: u64,
+    blocks: u64,
+    output: &Path,
+    probe_output: Option<&Path>,
+    visit_output: Option<&Path>,
+) -> Result<Value, ResidentFailure> {
+    native::evaluate(
+        config,
+        opponent_config,
+        focal,
+        opponent,
+        seed,
+        blocks,
+        output,
+        probe_output,
+        visit_output,
+    )
 }
 
 pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, ResidentFailure> {

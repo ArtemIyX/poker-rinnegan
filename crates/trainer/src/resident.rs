@@ -7,7 +7,7 @@ use rinnegan_abstraction::{artifact::VerifiedArtifact, cache::AssignmentCache};
 use rinnegan_cards::{Deal, deal};
 use rinnegan_game::{Action, Chips, Seat, Street, ValidatedRules};
 use rinnegan_store::{
-    Edge, PackedKey, StoreError,
+    Edge, PackedKey, RegretFormat, RegretView, StoreError,
     arena::{ActionToken, LogicalKey, LogicalRow, Namespace, ResidentStore, StoreReport, Update},
     capacity::ResidentLimits,
 };
@@ -54,6 +54,8 @@ struct CheckpointState {
     logical_chunk: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reduction_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regret_format: Option<RegretFormat>,
 }
 
 impl CheckpointState {
@@ -61,6 +63,7 @@ impl CheckpointState {
         metadata: &Value,
         identity: RunIdentity,
         limits: RunLimits,
+        format: RegretFormat,
     ) -> Result<Self, TrainError> {
         // The store bounds the complete manifest before parsing. Deserialize
         // directly from the borrowed JSON value without copying its tree.
@@ -68,9 +71,18 @@ impl CheckpointState {
         if state.identity != identity || state.limits != limits {
             return Err(TrainError::Invalid("checkpoint trainer identity or limits"));
         }
+        if state.regret_format
+            != match format {
+                RegretFormat::F64 => None,
+                integer => Some(integer),
+            }
+        {
+            return Err(TrainError::Invalid("checkpoint regret format"));
+        }
         let epoch_passes = match state.contract.as_str() {
             CHECKPOINT_CONTRACT
-                if state.epoch_passes.is_none()
+                if format == RegretFormat::F64
+                    && state.epoch_passes.is_none()
                     && state.logical_chunk.is_none()
                     && state.reduction_version.is_none() =>
             {
@@ -78,7 +90,8 @@ impl CheckpointState {
             }
             contract
                 if state.epoch_passes.is_some_and(|passes| {
-                    epoch::contract(passes).is_ok_and(|expected| expected == contract)
+                    epoch::contract_for_format(passes, format)
+                        .is_ok_and(|expected| expected == contract)
                         && identity.stop_after_passes.is_multiple_of(passes)
                 }) && state.logical_chunk == Some(epoch::CHUNK_PASSES)
                     && state.reduction_version == Some(1) =>
@@ -239,10 +252,14 @@ fn logical_row(key: &DecisionKey, row: &Row) -> LogicalRow {
 
 struct ResidentReader<'a>(&'a ResidentStore);
 impl FrozenRows for ResidentReader<'_> {
-    fn regrets(&self, key: &DecisionKey, actions: &[Action]) -> Result<Option<&[f64]>, TrainError> {
+    fn regrets(
+        &self,
+        key: &DecisionKey,
+        actions: &[Action],
+    ) -> Result<Option<RegretView<'_>>, TrainError> {
         let key = to_key(key);
         let tokens: Vec<_> = actions.iter().copied().map(action_token).collect();
-        Ok(self.0.read(&key, &tokens)?)
+        Ok(self.0.read_typed(&key, &tokens)?)
     }
 }
 
@@ -257,6 +274,17 @@ pub struct ResidentPassReport {
     pub peak_scratch_bytes: usize,
     pub trace_digest: String,
     pub trace: Vec<TraceEvent>,
+}
+
+/// Canonical sidecar row. Integer raw bits occupy the low 32 bits and decode
+/// as signed little-endian i32 units. Probabilities retain their exact f64 bits.
+#[derive(Debug, Serialize)]
+pub struct NumericPolicyRow<'a> {
+    pub key: &'a DecisionKey,
+    pub actions: &'a [Action],
+    pub regret_format: RegretFormat,
+    pub raw_regret_bits: Vec<u64>,
+    pub probability_bits: Vec<u64>,
 }
 
 pub struct ResidentRun {
@@ -283,7 +311,13 @@ impl ResidentRun {
         limits: RunLimits,
         resident_limits: ResidentLimits,
     ) -> Result<Self, TrainError> {
-        Self::new_with_namespace(identity, limits, resident_limits, namespace(identity))
+        Self::new_with_namespace(
+            identity,
+            limits,
+            resident_limits,
+            namespace(identity),
+            RegretFormat::F64,
+        )
     }
 
     fn new_with_namespace(
@@ -291,6 +325,7 @@ impl ResidentRun {
         limits: RunLimits,
         resident_limits: ResidentLimits,
         namespace: Namespace,
+        format: RegretFormat,
     ) -> Result<Self, TrainError> {
         // Validate identical logical metadata once using the empty oracle state.
         SerialRun::new(identity, limits)?;
@@ -306,7 +341,7 @@ impl ResidentRun {
             RESIDENT_OTHER_METADATA,
             resident_limits.ledger.other,
         )?;
-        let store = ResidentStore::new(namespace, resident_limits)?;
+        let store = ResidentStore::new_with_format(namespace, resident_limits, format)?;
         Ok(Self {
             identity,
             limits,
@@ -345,16 +380,39 @@ impl ResidentRun {
         epoch_passes: u64,
         buckets: [u16; 3],
     ) -> Result<Self, TrainError> {
-        epoch::contract(epoch_passes)?;
+        Self::new_r1_with_profile_and_format(
+            identity,
+            limits,
+            resident_limits,
+            epoch_passes,
+            buckets,
+            RegretFormat::F64,
+        )
+    }
+
+    pub fn new_r1_with_profile_and_format(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        epoch_passes: u64,
+        buckets: [u16; 3],
+        format: RegretFormat,
+    ) -> Result<Self, TrainError> {
+        epoch::contract_for_format(epoch_passes, format)?;
         if !identity.stop_after_passes.is_multiple_of(epoch_passes)
             || limits.scratch_bytes > epoch::TRAVERSAL_BYTES
         {
             return Err(TrainError::Invalid("R1 stop boundary or scratch limit"));
         }
         let namespace = namespace_with_buckets(identity, buckets)?;
-        let mut run = Self::new_with_namespace(identity, limits, resident_limits, namespace)?;
+        let mut run =
+            Self::new_with_namespace(identity, limits, resident_limits, namespace, format)?;
         run.epoch_passes = epoch_passes;
         Ok(run)
+    }
+
+    pub fn regret_format(&self) -> RegretFormat {
+        self.store.regret_format()
     }
 
     pub fn is_r1(&self) -> bool {
@@ -459,7 +517,7 @@ impl ResidentRun {
         self.admit_checkpoint_scratch()?;
         let state = CheckpointState {
             contract: if self.is_r1() {
-                epoch::contract(self.epoch_passes)?
+                epoch::contract_for_format(self.epoch_passes, self.regret_format())?
             } else {
                 CHECKPOINT_CONTRACT
             }
@@ -476,6 +534,10 @@ impl ResidentRun {
             epoch_passes: self.is_r1().then_some(self.epoch_passes),
             logical_chunk: self.is_r1().then_some(epoch::CHUNK_PASSES),
             reduction_version: self.is_r1().then_some(1),
+            regret_format: match self.regret_format() {
+                RegretFormat::F64 => None,
+                integer => Some(integer),
+            },
         };
         state.progress().validate_boundary()?;
         Ok(serde_json::to_value(state)?)
@@ -486,7 +548,21 @@ impl ResidentRun {
         identity: RunIdentity,
         limits: RunLimits,
     ) -> Result<(), TrainError> {
-        CheckpointState::decode(metadata, identity, limits)?;
+        Self::validate_checkpoint_metadata_with_format(
+            metadata,
+            identity,
+            limits,
+            RegretFormat::F64,
+        )
+    }
+
+    pub fn validate_checkpoint_metadata_with_format(
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        format: RegretFormat,
+    ) -> Result<(), TrainError> {
+        CheckpointState::decode(metadata, identity, limits, format)?;
         Ok(())
     }
 
@@ -548,7 +624,7 @@ impl ResidentRun {
         logical_digest: &str,
         buckets: [u16; 3],
     ) -> Result<(Self, DigestTimings), TrainError> {
-        let state = CheckpointState::decode(metadata, identity, limits)?;
+        let state = CheckpointState::decode(metadata, identity, limits, store.regret_format())?;
         if store.namespace() != namespace_with_buckets(identity, buckets)?
             || (state.epoch_passes.is_none() && buckets != [4; 3])
             || store.limits() != resident_limits
@@ -584,11 +660,65 @@ impl ResidentRun {
         Ok((run, timings))
     }
 
+    /// Re-root a checked offline conversion at the source's committed boundary.
+    /// The caller must independently verify the immutable f64 source digest and
+    /// derive a distinct diagnostic experiment identity from that source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_diagnostic_conversion(
+        store: ResidentStore,
+        source_metadata: &Value,
+        source_identity: RunIdentity,
+        diagnostic_identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        rules: &ValidatedRules,
+        buckets: [u16; 3],
+    ) -> Result<Self, TrainError> {
+        let state =
+            CheckpointState::decode(source_metadata, source_identity, limits, RegretFormat::F64)?;
+        if state.epoch_passes.is_none()
+            || source_identity.experiment == diagnostic_identity.experiment
+            || (RunIdentity {
+                experiment: diagnostic_identity.experiment,
+                ..source_identity
+            }) != diagnostic_identity
+            || !matches!(store.regret_format(), RegretFormat::I32 { .. })
+            || store.namespace() != namespace_with_buckets(diagnostic_identity, buckets)?
+            || store.limits() != resident_limits
+            || diagnostic_identity.rules != *rules.fingerprint().as_bytes()
+            || store.generation() != state.trainer_generation
+            || store.next_pass() != state.next_pass
+        {
+            return Err(TrainError::Invalid("diagnostic conversion state binding"));
+        }
+        capacity(
+            "workers",
+            limits.scratch_bytes,
+            resident_limits.ledger.workers,
+        )?;
+        capacity("cards", limits.cache_bytes, resident_limits.ledger.cards)?;
+        capacity("history depth", limits.max_path, resident_limits.max_depth)?;
+        let run = Self {
+            identity: diagnostic_identity,
+            limits,
+            resident_limits,
+            store,
+            seat_passes: state.seat_passes,
+            counters: state.counters,
+            import_scratch_bytes: RESIDENT_CHECKPOINT_OTHER_SCRATCH,
+            peak_worker_bytes: 0,
+            card_bytes: 0,
+            epoch_passes: state.epoch_passes.expect("validated R1 schedule"),
+        };
+        run.digest_with_validation(Some(rules))?;
+        Ok(run)
+    }
+
     /// Canonical traversal expands one bounded key and action layout at a
     /// time. Regrets remain borrowed from their final slab.
-    pub(crate) fn visit_rows<E: From<TrainError> + From<StoreError>>(
+    pub fn visit_typed_rows<E: From<TrainError> + From<StoreError>>(
         &self,
-        mut visit: impl FnMut(&DecisionKey, &[Action], &[f64]) -> Result<(), E>,
+        mut visit: impl FnMut(&DecisionKey, &[Action], RegretView<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.admit_checkpoint_scratch()?;
         let mut key = DecisionKey {
@@ -602,7 +732,7 @@ impl ResidentRun {
             .map_err(|_| TrainError::Limit("resident canonical key"))?;
         let mut layout = [Action::Fold; rinnegan_abstraction::MAX_MENU_WIDTH];
         self.store
-            .visit_canonical(|path: &[Edge], packed: PackedKey, actions, regrets| {
+            .visit_canonical_typed(|path: &[Edge], packed: PackedKey, actions, regrets| {
                 if path.len() > self.limits.max_path || actions.len() > layout.len() {
                     return Err(TrainError::Invalid("resident canonical row bounds").into());
                 }
@@ -623,6 +753,31 @@ impl ResidentRun {
                 }
                 visit(&key, &layout[..actions.len()], regrets)
             })
+    }
+
+    /// Stream one canonical record at a time for exact regret and full-precision
+    /// policy comparisons. The caller owns sidecar publication and output quota.
+    pub fn stream_numeric_rows(
+        &self,
+        mut emit: impl FnMut(&NumericPolicyRow<'_>) -> Result<(), TrainError>,
+    ) -> Result<(), TrainError> {
+        self.visit_typed_rows(|key, actions, regrets| {
+            let probabilities = serial::regret_policy(regrets)?;
+            let raw_regret_bits = match regrets {
+                RegretView::F64(values) => values.iter().map(|value| value.to_bits()).collect(),
+                RegretView::I32 { units, .. } => units
+                    .iter()
+                    .map(|unit| u64::from(u32::from_le_bytes(unit.to_le_bytes())))
+                    .collect(),
+            };
+            emit(&NumericPolicyRow {
+                key,
+                actions,
+                regret_format: self.regret_format(),
+                raw_regret_bits,
+                probability_bits: probabilities.iter().map(|p| p.to_bits()).collect(),
+            })
+        })
     }
 
     pub fn logical_digest(&self) -> Result<String, TrainError> {
@@ -651,10 +806,12 @@ impl ResidentRun {
             counters: self.counters,
         };
         progress.validate_boundary()?;
-        let mut writer = if self.is_r1() {
-            LogicalHasher::new_r1()
-        } else {
-            LogicalHasher::new()
+        let mut writer = match self.regret_format() {
+            RegretFormat::I32 { units_per_chip } => {
+                LogicalHasher::new_r1_integer(units_per_chip, self.epoch_passes)
+            }
+            RegretFormat::F64 if self.is_r1() => LogicalHasher::new_r1(),
+            RegretFormat::F64 => LogicalHasher::new(),
         };
         digest::write_identity(&mut writer, &self.identity).map_err(digest_error)?;
         if self.is_r1() {
@@ -679,7 +836,7 @@ impl ResidentRun {
                 .map_err(|_| TrainError::Limit("resident replay path"))?;
         }
         let mut replayed = None;
-        self.visit_rows(|key, actions, regrets| -> Result<(), TrainError> {
+        self.visit_typed_rows(|key, actions, regrets| -> Result<(), TrainError> {
             adapter::validate_key_with_buckets(key, self.limits.max_path, self.buckets())?;
             if let Some(rules) = rules {
                 if baseline {
@@ -714,7 +871,7 @@ impl ResidentRun {
                     }
                 }
             }
-            if actions.len() != regrets.len() || regrets.iter().any(|regret| !regret.is_finite()) {
+            if actions.len() != regrets.len() || matches!(regrets, RegretView::F64(values) if values.iter().any(|r| !r.is_finite())) {
                 return Err(TrainError::Invalid("resident checkpoint row regrets"));
             }
             let street = map::street_index(key.street);
@@ -726,8 +883,18 @@ impl ResidentRun {
                 .ok_or(TrainError::Numeric("resident slot count"))?;
             digest::write_key(&mut writer, key).map_err(digest_error)?;
             digest::write_actions(&mut writer, actions).map_err(digest_error)?;
-            for regret in regrets {
-                digest::write_u64(&mut writer, regret.to_bits()).map_err(digest_error)?;
+            match regrets {
+                RegretView::F64(values) => {
+                    for regret in values {
+                        digest::write_u64(&mut writer, regret.to_bits()).map_err(digest_error)?;
+                    }
+                }
+                RegretView::I32 { units, .. } => {
+                    use std::io::Write;
+                    for regret in units {
+                        writer.write_all(&regret.to_le_bytes())?;
+                    }
+                }
             }
             Ok(())
         })?;
@@ -1015,13 +1182,14 @@ impl ResidentRun {
         let reduction_only_micros =
             u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let prepare_started = std::time::Instant::now();
-        let prepared = self.store.prepare_epoch(
+        let prepared = self.store.prepare_epoch_traced(
             &reduced.updates,
             self.generation(),
             first_pass,
             self.epoch_passes,
             reduced.probes,
             reduced.input_bytes,
+            executor.numeric_trace_limit(),
         )?;
         capacity("logical rows", prepared.rows_after(), self.limits.max_rows)?;
         capacity(
@@ -1051,7 +1219,7 @@ impl ResidentRun {
             u64::try_from(prepare_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let merge_bytes = prepared.scratch_bytes();
         let commit_started = std::time::Instant::now();
-        self.store.commit(prepared)?;
+        let numeric_trace = self.store.commit_traced(prepared)?;
         let commit_micros = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.counters = counters;
         self.seat_passes = seat_passes;
@@ -1086,6 +1254,7 @@ impl ResidentRun {
             assignment_micros: reduced.assignment_micros,
             lookup_micros: reduced.lookup_micros,
             trace_digests: reduced.trace_digests,
+            numeric_trace,
             merge_bytes,
             peak_active_workers: dispatched.peak_active_workers,
             completion_order: dispatched.completion_order,

@@ -29,6 +29,25 @@ pub fn regret_matching(regrets: &[f64]) -> Result<Vec<f64>, CfrError> {
         .collect())
 }
 
+/// Normalize positive fixed-point regret units using an exact widened sum.
+/// The common scale cancels from every probability.
+pub fn integer_regret_matching(regrets: &[i32]) -> Result<Vec<f64>, CfrError> {
+    if regrets.is_empty() {
+        return Err(CfrError::Invalid("invalid regret row"));
+    }
+    let positive = regrets.iter().try_fold(0_u64, |sum, regret| {
+        sum.checked_add(regret.max(&0).unsigned_abs().into())
+            .ok_or(CfrError::Invalid("integer positive regret sum overflow"))
+    })?;
+    if positive == 0 {
+        return Ok(vec![1.0 / regrets.len() as f64; regrets.len()]);
+    }
+    Ok(regrets
+        .iter()
+        .map(|&regret| f64::from(regret.max(0)) / positive as f64)
+        .collect())
+}
+
 /// Freeze one policy for the whole traversal.
 pub fn profile_from_regrets(game: &Game, regrets: &[Vec<f64>]) -> Result<Profile, CfrError> {
     if regrets.len() != game.rows().len()

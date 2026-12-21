@@ -292,6 +292,14 @@ impl LogicalHasher {
         Self(hasher)
     }
 
+    pub(crate) fn new_r1_integer(units_per_chip: u32, epoch_passes: u64) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rinnegan-resident-r1-logical-i32-v1\0");
+        hasher.update(&units_per_chip.to_le_bytes());
+        hasher.update(&epoch_passes.to_le_bytes());
+        Self(hasher)
+    }
+
     pub(crate) fn digest(&self) -> String {
         self.0.finalize().to_hex().to_string()
     }
