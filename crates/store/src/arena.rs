@@ -326,6 +326,13 @@ impl<'a> FrozenStoreView<'a> {
     }
 }
 
+const CANONICAL_STACK_BYTES: usize = 8192;
+
+struct CanonicalDirectory {
+    offsets: Vec<usize>,
+    slots: Vec<u32>,
+}
+
 pub struct ResidentStore {
     pub(crate) namespace: Namespace,
     pub(crate) limits: ResidentLimits,
@@ -574,25 +581,114 @@ impl ResidentStore {
         self.allocated
     }
 
-    /// Fixed traversal stack, path, and one row's bookkeeping.
+    /// Conservative upper bound for the selected canonical traversal.
     pub fn canonical_scratch_bound(&self) -> Result<usize, StoreError> {
-        const SCRATCH: usize = 8192;
-        check("merge", SCRATCH, self.limits.ledger.merge)?;
-        Ok(SCRATCH)
+        check("merge", CANONICAL_STACK_BYTES, self.limits.ledger.merge)?;
+        if std::env::var("RINNEGAN_CANONICAL_ORACLE").as_deref() == Ok("1")
+            || u32::try_from(self.index.slots().len().saturating_sub(1)).is_err()
+        {
+            return Ok(CANONICAL_STACK_BYTES);
+        }
+        let directory = add(
+            product(add(self.prefixes.count(), 1)?, size_of::<usize>())?,
+            product(self.rows, size_of::<u32>())?,
+        )?;
+        let total = add(CANONICAL_STACK_BYTES, directory)?;
+        Ok(if total <= self.limits.ledger.merge {
+            total
+        } else {
+            CANONICAL_STACK_BYTES
+        })
     }
 
     /// Visit rows by typed full-path order, then street, actor and bucket.
-    /// The prefix index gives constant-space ordered child lookup and the row
-    /// index gives bounded lookup within each path. No sort runs or expanded
-    /// rows are retained, even when the resident table fills its reservation.
+    /// Enumerate occupied index slots into a temporary prefix directory. Use
+    /// exhaustive probing if the directory exceeds the merge scratch budget.
     pub fn visit_canonical<E: From<StoreError>>(
         &self,
-        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+        visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.canonical_scratch_bound()?;
+        let scratch = self.canonical_scratch_bound()?;
         if self.preparation.load(Ordering::Acquire) {
             return Err(StoreError::Stale.into());
         }
+        let directory = if scratch > CANONICAL_STACK_BYTES {
+            match self.canonical_directory() {
+                Ok(directory) => Some(directory),
+                Err(StoreError::Allocation | StoreError::Capacity { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        self.visit_canonical_impl(directory.as_ref(), visit)
+    }
+
+    /// Comparison oracle using exhaustive actor/bucket probes at each prefix.
+    pub fn visit_canonical_oracle<E: From<StoreError>>(
+        &self,
+        visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        check("merge", CANONICAL_STACK_BYTES, self.limits.ledger.merge)?;
+        if self.preparation.load(Ordering::Acquire) {
+            return Err(StoreError::Stale.into());
+        }
+        self.visit_canonical_impl(None, visit)
+    }
+
+    fn canonical_directory(&self) -> Result<CanonicalDirectory, StoreError> {
+        let count = self.prefixes.count();
+        let mut offsets = filled(add(count, 1)?, 0usize)?;
+        let mut slots = filled(self.rows, 0u32)?;
+        let allocated = add(
+            CANONICAL_STACK_BYTES,
+            add(
+                product(offsets.capacity(), size_of::<usize>())?,
+                product(slots.capacity(), size_of::<u32>())?,
+            )?,
+        )?;
+        check("merge", allocated, self.limits.ledger.merge)?;
+
+        let index = self.index.slots();
+        for entry in index.iter().filter(|entry| entry.key != 0) {
+            let key = PackedKey::decode(entry.key, self.namespace.buckets)?;
+            let id = usize::try_from(key.history())
+                .map_err(|_| StoreError::Invalid("canonical prefix id"))?;
+            let group = offsets
+                .get_mut(id)
+                .ok_or(StoreError::Invalid("canonical prefix id"))?;
+            *group = add(*group, 1)?;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] = add(offsets[i - 1], offsets[i])?;
+        }
+        if offsets[count] != self.rows {
+            return Err(StoreError::Invalid("canonical traversal row count"));
+        }
+
+        // Reuse each group's start offset as its write cursor. After the scan,
+        // shifting the resulting end offsets restores the original starts.
+        // Every key in this immutable index was decoded and checked above.
+        for (flat, entry) in index.iter().enumerate().filter(|(_, entry)| entry.key != 0) {
+            let history = (entry.key & crate::MAX_HISTORY_ID) as usize;
+            let cursor = &mut offsets[history - 1];
+            slots[*cursor] =
+                u32::try_from(flat).map_err(|_| StoreError::Invalid("canonical physical slot"))?;
+            *cursor += 1;
+        }
+        offsets.copy_within(..count, 1);
+        offsets[0] = 0;
+        for group in offsets.windows(2) {
+            slots[group[0]..group[1]].sort_unstable_by_key(|slot| index[*slot as usize].key);
+        }
+        Ok(CanonicalDirectory { offsets, slots })
+    }
+
+    fn visit_canonical_impl<E: From<StoreError>>(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut path = [Edge::Action(0); 244];
         let mut ids = [1u64; 245];
         let mut streets = [0u8; 245];
@@ -601,32 +697,72 @@ impl ResidentStore {
         let mut cursors = [0u8; 245];
         let mut depth = 0;
         let mut rows = 0usize;
+        let mut visited_prefixes = 0usize;
         loop {
             let street = streets[depth];
             let cursor = cursors[depth];
             if cursor == 0 {
-                for actor in 0..6 {
-                    for bucket in 0..self.namespace.buckets[street as usize] {
-                        let key = PackedKey::pack(
-                            ids[depth],
-                            bucket,
-                            actor,
-                            street,
-                            self.namespace.buckets,
-                        )?;
+                visited_prefixes += 1;
+                if let Some(directory) = directory {
+                    let id = usize::try_from(ids[depth])
+                        .map_err(|_| StoreError::Invalid("canonical prefix id"))?;
+                    let group = directory
+                        .offsets
+                        .get(id - 1..=id)
+                        .ok_or(StoreError::Invalid("canonical prefix id"))?;
+                    let mut previous = 0;
+                    for &slot in &directory.slots[group[0]..group[1]] {
+                        let flat = slot as usize;
+                        let entry = self.index.slots()[flat];
+                        let key = PackedKey::decode(entry.key, self.namespace.buckets)?;
+                        if key.history() != ids[depth]
+                            || key.street() != street
+                            || key.raw() <= previous
+                        {
+                            return Err(StoreError::Invalid("canonical row key or order").into());
+                        }
+                        previous = key.raw();
                         let probe = self.index.probe(key, &[]);
-                        if let ProbeOutcome::Hit { slot, descriptor } = probe.outcome {
-                            let desc = Descriptor::decode(descriptor)?;
-                            let span = desc.span(self.used)?;
-                            let layout = self.layout_at(self.flat_slot(probe.shard, slot), desc)?;
-                            let actions = &layout[..desc.width()];
-                            ActionToken::validate(actions)?;
-                            let regrets = &self.payload[span];
-                            if regrets.iter().any(|value| !value.is_finite()) {
-                                return Err(StoreError::Numeric("resident regret").into());
+                        match probe.outcome {
+                            ProbeOutcome::Hit { slot, descriptor }
+                                if self.flat_slot(probe.shard, slot) == flat
+                                    && descriptor == entry.descriptor => {}
+                            _ => {
+                                return Err(
+                                    StoreError::Invalid("canonical row not reachable").into()
+                                );
                             }
-                            visit(&path[..depth], key, actions, regrets)?;
-                            rows += 1;
+                        }
+                        self.visit_canonical_row(
+                            &path[..depth],
+                            key,
+                            flat,
+                            entry.descriptor,
+                            &mut visit,
+                        )?;
+                        rows += 1;
+                    }
+                } else {
+                    for actor in 0..6 {
+                        for bucket in 0..self.namespace.buckets[street as usize] {
+                            let key = PackedKey::pack(
+                                ids[depth],
+                                bucket,
+                                actor,
+                                street,
+                                self.namespace.buckets,
+                            )?;
+                            let probe = self.index.probe(key, &[]);
+                            if let ProbeOutcome::Hit { slot, descriptor } = probe.outcome {
+                                self.visit_canonical_row(
+                                    &path[..depth],
+                                    key,
+                                    self.flat_slot(probe.shard, slot),
+                                    descriptor,
+                                    &mut visit,
+                                )?;
+                                rows += 1;
+                            }
                         }
                     }
                 }
@@ -659,7 +795,30 @@ impl ResidentStore {
         if rows != self.rows {
             return Err(StoreError::Invalid("canonical traversal row count").into());
         }
+        if visited_prefixes != self.prefixes.count() {
+            return Err(StoreError::Invalid("canonical traversal prefix count").into());
+        }
         Ok(())
+    }
+
+    fn visit_canonical_row<E: From<StoreError>>(
+        &self,
+        path: &[Edge],
+        key: PackedKey,
+        flat: usize,
+        descriptor: u64,
+        visit: &mut impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let desc = Descriptor::decode(descriptor)?;
+        let span = desc.span(self.used)?;
+        let layout = self.layout_at(flat, desc)?;
+        let actions = &layout[..desc.width()];
+        ActionToken::validate(actions)?;
+        let regrets = &self.payload[span];
+        if regrets.iter().any(|value| !value.is_finite()) {
+            return Err(StoreError::Numeric("resident regret").into());
+        }
+        visit(path, key, actions, regrets)
     }
 
     /// Comparison-only expansion. No expanded map is held by the training store.
@@ -1024,6 +1183,170 @@ mod tests {
             hash.update(&regret.to_bits().to_le_bytes());
         }
         hash.finalize().to_hex().to_string()
+    }
+
+    type CanonicalRow = (Vec<Edge>, u64, Vec<ActionToken>, Vec<u64>);
+
+    fn canonical_rows(
+        store: &ResidentStore,
+        directory: Option<&CanonicalDirectory>,
+    ) -> Result<Vec<CanonicalRow>, StoreError> {
+        let mut rows = Vec::new();
+        store.visit_canonical_impl(directory, |path, key, actions, regrets| {
+            rows.push((
+                path.to_vec(),
+                key.raw(),
+                actions.to_vec(),
+                regrets.iter().map(|value| value.to_bits()).collect(),
+            ));
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    #[test]
+    fn canonical_scan_parity() {
+        for kind in [
+            crate::ActionLayoutKind::Wide,
+            crate::ActionLayoutKind::Compact,
+            crate::ActionLayoutKind::Occupied,
+        ] {
+            for mixer in [crate::Mixer::Stable, crate::Mixer::Constant] {
+                let limits = ResidentLimits {
+                    action_layout: kind,
+                    mixer,
+                    slots_per_shard: 512,
+                    ..ResidentLimits::default()
+                };
+                let mut store = ResidentStore::new(namespace(), limits).unwrap();
+                let empty = store.canonical_directory().unwrap();
+                assert_eq!(
+                    canonical_rows(&store, Some(&empty)).unwrap(),
+                    canonical_rows(&store, None).unwrap()
+                );
+                let mut changes = Vec::new();
+                for actor in (0..6).rev() {
+                    for bucket in (0..25).rev() {
+                        let mut change = update(bucket, f64::from(bucket) * -0.5);
+                        change.key.actor = actor;
+                        changes.push(change);
+                    }
+                }
+                for actor in 0..6 {
+                    for bucket in 0..4 {
+                        let mut change = update(bucket, f64::from(bucket));
+                        change.key.path = vec![Edge::Action(3), Edge::Street(1), Edge::Action(0)];
+                        change.key.actor = actor;
+                        change.key.street = 1;
+                        changes.push(change);
+                    }
+                }
+                let mut deep = update(5, 1.0);
+                deep.key.path = vec![Edge::Action(4); limits.max_depth];
+                changes.push(deep);
+                for batch in changes.chunks(32) {
+                    apply(&mut store, batch);
+                }
+                store.payload[0] = -0.0;
+                let directory = store.canonical_directory().unwrap();
+                let reference = canonical_rows(&store, None).unwrap();
+                assert_eq!(canonical_rows(&store, Some(&directory)).unwrap(), reference);
+                assert_eq!(reference.len(), changes.len());
+
+                // Restrict scratch after construction to exercise the public fallback.
+                drop(directory);
+                store.limits.ledger.merge = CANONICAL_STACK_BYTES;
+                assert_eq!(
+                    store.canonical_scratch_bound().unwrap(),
+                    CANONICAL_STACK_BYTES
+                );
+                let mut fallback = Vec::new();
+                store
+                    .visit_canonical::<StoreError>(|path, key, actions, regrets| {
+                        fallback.push((
+                            path.to_vec(),
+                            key.raw(),
+                            actions.to_vec(),
+                            regrets
+                                .iter()
+                                .map(|regret| regret.to_bits())
+                                .collect::<Vec<_>>(),
+                        ));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(fallback, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_scan_rejects_malformed_rows() {
+        let mut store = new();
+        apply(&mut store, &[update(1, 1.0)]);
+        let flat = store
+            .index
+            .slots()
+            .iter()
+            .position(|row| row.key != 0)
+            .unwrap();
+        let original = store.index.slots()[flat];
+        let position = |flat: usize, entry| crate::shard::Placement {
+            shard: flat / 256,
+            slot: flat % 256,
+            entry,
+        };
+
+        // Invalid actor, bucket, history, street and reserved bits.
+        for key in [
+            original.key | (4 << 56),
+            original.key | (255 << 48),
+            (original.key & !crate::MAX_HISTORY_ID) | 2,
+            original.key | (1 << 59),
+            original.key | (1 << 63),
+        ] {
+            store
+                .index
+                .publish(position(flat, IndexSlot { key, ..original }));
+            let result = store
+                .canonical_directory()
+                .and_then(|directory| canonical_rows(&store, Some(&directory)).map(|_| ()));
+            assert!(result.is_err());
+            assert!(canonical_rows(&store, None).is_err());
+        }
+        store.index.publish(position(flat, original));
+
+        // Descriptor and payload checks must remain common to both paths.
+        store.index.publish(position(
+            flat,
+            IndexSlot {
+                descriptor: original.descriptor | (1 << 63),
+                ..original
+            },
+        ));
+        let directory = store.canonical_directory().unwrap();
+        assert!(canonical_rows(&store, Some(&directory)).is_err());
+        assert!(canonical_rows(&store, None).is_err());
+        store.index.publish(position(flat, original));
+        store.payload[0] = f64::NAN;
+        assert!(canonical_rows(&store, Some(&directory)).is_err());
+        assert!(canonical_rows(&store, None).is_err());
+        store.payload[0] = 1.0;
+
+        // A physically misplaced or duplicate slot is never accepted just
+        // because its packed key and descriptor look valid.
+        let vacant = store
+            .index
+            .slots()
+            .iter()
+            .position(|row| row.key == 0)
+            .unwrap();
+        store.index.publish(position(vacant, original));
+        assert!(store.canonical_directory().is_err());
+        store.rows += 1;
+        let duplicated = store.canonical_directory().unwrap();
+        assert!(canonical_rows(&store, Some(&duplicated)).is_err());
+        assert!(canonical_rows(&store, None).is_err());
     }
 
     #[test]
