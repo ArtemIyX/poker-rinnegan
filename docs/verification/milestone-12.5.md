@@ -6,7 +6,7 @@
 
 Binary32 delivered the exact 50% allocated regret-payload saving and passed checked arithmetic, deterministic recovery and the frozen seed-17 and three-seed 100,032-pass tests on adequately sampled streets. The first failing qualification stage was the independent 1,000,032-pass held-out workload. All three seeds exceeded the frozen weighted TV limits on preflop, flop and turn, and the paired utility lower confidence bound also failed. All resource admissions passed and there were zero numeric refusals. The raw qualification summary classifies the mature target as rejected. The opt-in implementation remains available for explicitly bounded numerical experiments. Turn and river sampling remained open at the earlier horizon, so the early result does not support default promotion.
 
-The frozen stage gates closed the 10,000,032-pass held-out run, the optional E performance matrix and the conditional f32 Ryzen finalist repeats. The mature conversions and separate diagnostic continuation quantify local precision and recovery independently. The Ryzen placement and kernel experiment continues with the existing qualified f64 format.
+The frozen stage gates closed the 10,000,032-pass held-out run, the optional E performance matrix and the conditional f32 Ryzen finalist repeats. The mature conversions and separate diagnostic continuation quantify local precision and recovery independently. The independent Ryzen placement and kernel experiment completed with the existing qualified f64 format.
 
 ## Runtime and qualification inputs
 
@@ -355,4 +355,44 @@ The preliminary 16-worker combined portable kernel, one thread per physical core
 
 All provisional finalists use the original 1 MiB grant per worker. The 32-worker placement interaction selected AVX-512 after the portable result at 14,866 passes/s missed the frozen 3% portable preference narrowly. Its ablations measured 15,092 without placement and 13,681 without the prepared kernel. The equal-aggregate-table comparison charged 122.546 MiB at 16 × 1 MiB and 229.090 MiB at 32 × 512 KiB for worker scratch plus table. No standalone memory-gate finalist emerged.
 
-The screen completed all 32 clean observations, ten separate cache profiles and the final control/placement interruption, retry, independent restore and policy-byte comparisons. Raw timing receipts, capacity/reset/hit/eviction and recomputation measurements, ablations, final affinity receipts, original source inventories and launch-time driver snapshot are in `m125-ryzen-screen`. These provisional speed finalists require paired confirmation at both archived boundaries and the sustained workload.
+The screen completed all 32 clean observations, ten separate cache profiles and the final control/placement interruption, retry, independent restore and policy-byte comparisons. Raw timing receipts, capacity/reset/hit/eviction and recomputation measurements, ablations, final affinity receipts, original source inventories and launch-time driver snapshot are in `m125-ryzen-screen`. These provisional speed finalists advanced to paired confirmation at both archived boundaries and the sustained workload.
+
+## Ryzen paired confirmation
+
+All fifteen cells completed with exact learning-state and resource parity. Each began with three interleaved pairs. The 8- and 32-worker 10M restart cells expanded to seven pairs under the original noisy-comparison rule. The frozen driver records both active and whole-command rates, the raw pairs, maximum process-peak ratios, actual worker scratch and assignment-table charges.
+
+| Workers | Start | Mode | Pairs | Median active gain (pair range) | Median command gain | Control → finalist passes/s | Max process peak growth |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 8 | 1M | Same process | 3 | 22.84% (17.04–23.00%) | 4.79% | 8,685 → 10,669 | 0.024% |
+| 8 | 10M | Same process | 3 | 25.46% (19.67–26.92%) | 2.97% | 4,866 → 6,013 | 0.099% |
+| 8 | 1M | Restart | 3 | 23.05% (18.65–23.54%) | 4.15% | 2,270 → 2,374 | 0.026% |
+| 8 | 10M | Restart | 7 | 25.06% (23.85–25.49%) | 2.91% | 1,073 → 1,103 | 0.059% |
+| 8 | 1M | Sustained | 3 | 22.86% (21.98–23.13%) | 10.53% | 4,379 → 4,843 | 0.013% |
+| 16 | 1M | Same process | 3 | 28.72% (28.48–29.64%) | 6.01% | 14,418 → 18,567 | 0.056% |
+| 16 | 10M | Same process | 3 | 31.15% (30.26–39.01%) | 4.09% | 8,529 → 11,167 | 0.219% |
+| 16 | 1M | Restart | 3 | 27.62% (25.22–27.77%) | 5.79% | 2,496 → 2,641 | 0.065% |
+| 16 | 10M | Restart | 3 | 30.86% (30.22–32.04%) | 4.12% | 1,180 → 1,212 | 0.140% |
+| 16 | 1M | Sustained | 3 | 29.94% (27.79–30.00%) | 10.61% | 5,533 → 6,101 | 0.136% |
+| 32 | 1M | Same process | 3 | 15.23% (14.61–16.81%) | 1.43% | 21,118 → 24,366 | 0.076% |
+| 32 | 10M | Same process | 3 | 11.85% (11.25–12.32%) | 1.84% | 13,504 → 15,167 | 0.054% |
+| 32 | 1M | Restart | 3 | 18.17% (11.87–20.19%) | 2.99% | 2,658 → 2,747 | 0.058% |
+| 32 | 10M | Restart | 7 | 10.68% (−13.64–14.27%) | 0.03% | 1,243 → 1,241 | 0.258% |
+| 32 | 1M | Sustained | 3 | 7.64% (5.50–10.03%) | 1.91% | 6,497 → 6,531 | 0.146% |
+
+Same-process rates in the table are active rates. Restart and sustained rates include the command wall-time and corresponding persistence work. Paired ratio medians can differ from ratios of the two absolute medians. The 8-worker 10M restart inclusive pair range was −0.51% to +7.15%. The 32-worker range was −2.98% to +5.47%. An inclusive speed-gain claim for either expanded 10M restart cell remains inconclusive. The consistent same-process 32-worker active gains support its separate active-speed gate. No median throughput regression exceeded 3%, and every process-peak pair remained within 0.259%. Worker/table allocation was unchanged because each confirmed finalist retained the original cache grant.
+
+All three finalists passed the frozen active-speed gate, throughput tolerance, exactness and process-peak gates. None met the separate 20% aggregate worker/table memory gate. The one-worker sustained baseline completed at 1,304.8 passes/s. The independent receipt audit confirmed 107 successful observations, 53 matched pairs and three exact shared learning endpoints.
+
+### Worker decision
+
+| Workload | Qualified experimental recommendation | Measured wall passes/s |
+|---|---|---:|
+| Short restart from the 1M archive | 32 pinned SMT workers, prepared AVX-512, 1 MiB table per worker | 2,747 |
+| Short restart from the 10M archive | 16 pinned physical-core workers, prepared portable kernel, 1 MiB table per worker | 1,212 |
+| Sustained from the 1M archive | 32 pinned SMT workers, prepared AVX-512, 1 MiB table per worker | 6,531 |
+
+The 1M short finalist was about 10.03% faster than the preceding 16-worker control. The 10M 16-worker finalist was within 3% of the fastest measured restart-inclusive rate and about 2.74% faster than the previous 16-worker control by median absolute rate. The 32-worker sustained finalist was the smallest qualified count within 3% of the best observed sustained rate. Its absolute median gain over the previous 32-worker control was approximately 0.53%, and the matched paired median gain was 1.91%. The much larger active gains are diluted by persistence and restoration.
+
+For an eight-worker constrained workload, the verified one-thread-per-core placement on the 32 MiB L3 domain also meets the speed gate. These are explicit Ryzen-specific experiment recommendations. The portable scheduling and equity defaults remain unchanged.
+
+Raw observations, every pair including the seven-pair expansions, the confirmation, decisions, worker recommendations, derived audit JSON and immutable source/driver receipts are in `target/verification/m125-ryzen-confirm`.
