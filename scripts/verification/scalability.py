@@ -241,7 +241,7 @@ class Scalability:
                 v.require_matching(previous.get("cache_override_bytes"), variant.cache_bytes,
                                    "resumed exact cache grant")
                 v.require_matching(previous["worker_variant"], variant.worker, "resumed worker variant")
-                v.require_matching(previous["baseline_stages"], list(variant.baseline_stages),
+                v.require_matching(tuple(previous["baseline_stages"]), variant.baseline_stages,
                                    "resumed persistence configuration")
                 return previous
         retry = 0
@@ -353,6 +353,19 @@ def compare_worker_profiles(records, reference_name, candidate_name):
             return None
         ratios.append(candidate["median"] / reference["median"])
     return {"ratios": ratios, "geometric_mean": math.sqrt(math.prod(ratios))}
+
+
+def close_worker_profiles(records, variants, workers):
+    measured = [(variant, rates([row for row in records if row["variant"] == variant.name
+                                 and row["workers"] == workers])) for variant in variants]
+    measured = [(variant, result) for variant, result in measured if result is not None]
+    if not measured:
+        return ()
+    _, best = max(measured, key=lambda pair: pair[1]["median"])
+    close = tuple(variant for variant, result in measured
+                  if result["median"] >= 0.97 * best["median"]
+                  and result["range"][1] >= best["range"][0])
+    return close if len(close) > 1 else ()
 
 
 def choose_worker(records, variants):
@@ -527,6 +540,12 @@ def main():
                                  baseline_stages=stages)
                          for name in ("w0", "w1", "w2", "w3"))
         worker_results = experiment.run_group(variants, (STARTS[1],), (16, 32), ("same",), 3, "workers")
+        for workers in (16, 32):
+            close = close_worker_profiles(worker_results, variants, workers)
+            if close:
+                repeated = tuple(dict.fromkeys((variants[0], *close)))
+                experiment.run_group(repeated, (STARTS[1],), (workers,), ("same",), 5, "workers")
+        worker_results = [row for row in experiment.observations if row["group"] == "workers"]
         chosen_worker = choose_worker(worker_results, variants).worker
         cache_variants = tuple(Variant(f"cache-{budget}", optimized.executable, "w3", budget)
                                for budget in CACHE_BUDGETS)

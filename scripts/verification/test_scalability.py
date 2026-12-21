@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scalability import MIB, TIMED, WARMUP, Scalability, Variant, choose_cache, choose_worker, timing_boundaries
+from scalability import (MIB, TIMED, WARMUP, Scalability, Variant, choose_cache,
+                         choose_worker, close_worker_profiles, timing_boundaries)
 
 
 class ScalabilityAcceptance(unittest.TestCase):
@@ -51,6 +52,15 @@ class ScalabilityAcceptance(unittest.TestCase):
             for _ in range(3)
         ]
         self.assertEqual(choose_worker(observations, variants).name, "w1")
+
+    def test_close_worker_profiles_use_observed_ranges(self):
+        variants = tuple(Variant(name, Path("rinnegan"), name) for name in ("w0", "w1", "w2"))
+        observations = [
+            dict(status="ok", variant=name, workers=16, rate=rate)
+            for name, rates in (("w0", (90, 100, 105)), ("w1", (99, 102, 106)), ("w2", (91, 94, 96)))
+            for rate in rates
+        ]
+        self.assertEqual(close_worker_profiles(observations, variants, 16), variants[:2])
 
     def test_smallest_cache_within_two_percent(self):
         observations = [
