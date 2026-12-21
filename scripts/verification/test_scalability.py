@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scalability import (MIB, TIMED, WARMUP, Scalability, Variant, choose_cache,
                          choose_worker, close_worker_profiles, initial_host_refusal, timing_boundaries)
@@ -53,6 +53,27 @@ class ScalabilityAcceptance(unittest.TestCase):
         record["refusal"]["last_committed_pass"] = 0
         record["refusal"]["code"] = "CAPACITY"
         self.assertFalse(initial_host_refusal(record))
+
+    def test_admission_retry_retains_the_same_durable_copy(self):
+        experiment = object.__new__(Scalability)
+        experiment.q = Mock()
+        experiment.admission_refusals = []
+        variant = Variant("candidate", Path("rinnegan"), "w3", 32)
+        refusal = dict(code="HOST_LIMIT", last_committed_pass=0, last_durable_pass=None,
+                       attempted_epoch=None, checkpoint_published=False)
+        success = {"certified_profile": True}
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            with patch.object(experiment, "command", side_effect=[(refusal, {"exit": 3}),
+                                                                  (success, {"exit": 0})]) as command:
+                with patch("scalability.Qualification.boundary", side_effect=[{"status": "rejected"},
+                                                                             {"status": "ok"}]):
+                    with patch("scalability.time.sleep") as pause:
+                        result = experiment.resume(variant, "timed", run, 1_000_320, 100, 16)
+                pause.assert_called_once_with(60)
+                self.assertEqual(result["receipt_label"], "timed-admission-1")
+                self.assertEqual([call.args[-1] for call in command.call_args_list], [run, run])
+        self.assertEqual(len(experiment.admission_refusals), 1)
 
     def test_worker_selection_considers_both_worker_counts(self):
         variants = tuple(Variant(name, Path("rinnegan"), name) for name in ("w0", "w1", "w2", "w3"))

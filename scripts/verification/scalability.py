@@ -16,7 +16,7 @@ import time
 
 import verify as v
 from local12_qualification import Qualification, WORKERS, MIB, copy_run
-from resident_recovery import semantic_boundary
+from resident_recovery import checkpoint_inventory, semantic_boundary
 
 EPOCH = 384
 WARMUP = 10
@@ -160,6 +160,7 @@ class Scalability:
             self.references[(start, "warmup")] = record["warmup"]
         self.observations = []
         self.previous_attempts = []
+        self.admission_refusals = []
         if prior is not None:
             previous_inventory = json.loads((prior / "source-inventories.json").read_text())
             v.require_matching(previous_inventory, {str(k): value for k, value in self.original.items()},
@@ -172,6 +173,9 @@ class Scalability:
             older = prior / "failed-attempts.json"
             if older.is_file():
                 self.previous_attempts.extend(json.loads(older.read_text()))
+            admissions = prior / "admission-refusals.json"
+            if admissions.is_file():
+                self.admission_refusals = json.loads(admissions.read_text())
             for row in self.observations:
                 if row["mode"] == "sustained":
                     key = (row["start"], "sustained")
@@ -235,13 +239,29 @@ class Scalability:
         if warmup:
             arguments.extend(("--warmup-epochs", warmup, "--warmup-digest"))
         before = v.inventory(run) if epochs == 0 else None
-        value, command = self.command(variant, label, arguments, run)
-        result = Qualification.boundary(value, command, start + epochs * EPOCH, EPOCH)
-        if result["status"] == "ok":
-            v.require_matching(value["certified_profile"], True, "certified benchmark")
-            if before is not None:
-                v.require_matching(v.inventory(run), before, "zero-work restore inventory")
-                v.require_matching(value["checkpoint_published"], False, "zero-work publication flag")
+        durable = checkpoint_inventory(run)
+        for attempt in range(10):
+            attempt_label = label if attempt == 0 else f"{label}-admission-{attempt}"
+            value, command = self.command(variant, attempt_label, arguments, run)
+            result = Qualification.boundary(value, command, start + epochs * EPOCH, EPOCH)
+            result["receipt_label"] = attempt_label
+            if result["status"] == "ok":
+                v.require_matching(value["certified_profile"], True, "certified benchmark")
+                if before is not None:
+                    v.require_matching(v.inventory(run), before, "zero-work restore inventory")
+                    v.require_matching(value["checkpoint_published"], False, "zero-work publication flag")
+                return result
+            record = {"status": "failed", "start": start, "refusal": value}
+            if not initial_host_refusal(record) or attempt == 9:
+                return result
+            # The failed command never dispatched or advanced the checkpoint.
+            # Retain this copy while the host settles instead of repeatedly
+            # recopying gigabytes of checkpoint segments into the file cache.
+            v.require_matching(checkpoint_inventory(run), durable, "unchanged refused checkpoint")
+            self.admission_refusals.append({"receipt": attempt_label + ".state.json", **record})
+            self.q.evidence.write_json("admission-refusals.json", self.admission_refusals)
+            print("Waiting for certified host headroom before retrying the same durable copy", flush=True)
+            time.sleep(60)
         return result
 
     def observe(self, variant, start, workers, mode, repeat, group):
@@ -315,7 +335,7 @@ class Scalability:
                               cache_granted_bytes=state.get("aggregate_cache_bytes"),
                               peak_category_charge=state["peak_category_charge"],
                               os_process_peak_bytes=state["os_process_peak_bytes"],
-                              receipt=label + "-timed.state.json")
+                              receipt=outcome["receipt_label"] + ".state.json")
                 # Durable parity gets an independent zero-work reader and policy export.
                 # Time neither operation as part of the observed command.
                 if group == "parity":
@@ -343,16 +363,7 @@ class Scalability:
                 for count in workers:
                     for mode in modes:
                         for variant in order:
-                            for attempt in range(5):
-                                record = self.observe(variant, start, count, mode, repeat, group)
-                                if not initial_host_refusal(record) or attempt == 4:
-                                    break
-                                self.previous_attempts.append(record)
-                                self.observations.remove(record)
-                                self.q.evidence.write_json("failed-attempts.json", self.previous_attempts)
-                                self.q.evidence.write_json("observations.json", self.observations)
-                                print("Waiting for certified host headroom before retry", flush=True)
-                                time.sleep(60)
+                            record = self.observe(variant, start, count, mode, repeat, group)
                             records.append(record)
                             if record["status"] != "ok":
                                 # Cache admission may legitimately reject a candidate. All parity and
