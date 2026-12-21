@@ -105,6 +105,17 @@ PHASE19_MARKERS = {
         "indexed_integer_policy_and_frozen_lineup",
     )
 }
+MIXED_PRECISION_MARKERS = {
+    name: "MIXED_PRECISION_" + name.upper() for name in (
+        "round_balance_once", "absorbed_update", "atomic_refusal", "format_isolation",
+        "drift_replay", "restart_parity", "scheduler_parity_384", "f32_sampler_parity",
+    )
+}
+MIXED_PRECISION_CLI_MARKERS = {
+    name: "MIXED_PRECISION_" + name.upper() for name in (
+        "f32_native_lifecycle", "f32_diagnostic_conversion", "f32_replay_fixture",
+    )
+}
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
     "--max-memo-bytes", "16777216",
@@ -253,6 +264,8 @@ def write_source_receipt(evidence):
         "qualification_script_sha256": sha256(Path(__file__).with_name("local12_qualification.py")),
         "job_launcher_sha256": sha256(Path(__file__).with_name("job_launcher.py")),
         "integer_script_sha256": sha256(Path(__file__).with_name("integer_regrets.py")),
+        "mixed_precision_script_sha256": sha256(Path(__file__).with_name("mixed_precision.py")),
+        "mixed_precision_oracle_sha256": sha256(Path(__file__).with_name("mixed_precision_oracle.py")),
     })
 
 
@@ -1452,6 +1465,13 @@ def native(evidence, local12=False, restricted_reference=None):
         floating = object_receipt((evidence.path / "r1-control.log").read_text(encoding="utf-8"), "f64 control")
         require_matching(integer["allocated_payload_bytes"] * 2, floating["store"]["allocated"]["payload"],
                          "native equal-slot integer payload charge")
+        verify_milestone_phase(evidence, source, env, "mixed_precision", "rinnegan-trainer", MIXED_PRECISION_MARKERS)
+        verify_milestone_phase(evidence, source, env, "mixed_precision", "rinnegan-cli", MIXED_PRECISION_CLI_MARKERS,
+                               receipt_name="mixed_precision-cli")
+        mixed = run_frozen(Evidence(evidence.path / "mixed-precision-acceptance"), source, executable,
+                           evidence.path / "card-artifacts" / "micro" / "build-1", scale="f32")
+        require_matching(mixed["allocated_payload_bytes"] * 2, floating["store"]["allocated"]["payload"],
+                         "native equal-slot binary32 payload charge")
         verify_milestone_phase(
             evidence, source, env, "phase_18", "rinnegan-cli", PHASE18_MARKERS,
         )
@@ -1560,6 +1580,15 @@ def docker(evidence):
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 --workers 32 > r1-save-192.json; '
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-192.json; '
         'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 > r1-save-288.json; '
+        'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json; '
+        'cd /output; mkdir mixed32; cp -R /app/configs mixed32/configs; '
+        'cp -R phase16/data mixed32/data; cd mixed32; '
+        'sed \'s/^regret = "f64"$/regret = "f32"/\' configs/micro-r1-96.toml > configs/micro-f32-96.toml; '
+        'rinnegan resident --config configs/micro-f32-96.toml --checkpoint --until-pass 96 > r1-save-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 --workers 32 > r1-save-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 > r1-save-288.json; '
         'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json'
     )
     evidence.run("docker-run", (
@@ -1607,6 +1636,18 @@ def docker(evidence):
     evidence.write_json("integer-docker.json", {
         "boundaries": integer, "policy_sha256": sha256(phase / "r1-policy.f32.bin"),
     })
+    mixed = {}
+    for expected in (96, 192, 288):
+        phase = mounted / "mixed32"
+        saved = frozen_boundary((phase / f"r1-save-{expected}.json").read_text(encoding="utf-8"), expected)
+        require_matching(saved["regret_format"]["storage"], "f32", "Docker binary32 regret storage")
+        if expected != 288:
+            restored = frozen_boundary((phase / f"r1-zero-{expected}.json").read_text(encoding="utf-8"), expected)
+            require_matching(semantic_boundary(saved), semantic_boundary(restored), "Docker binary32 zero-work restore")
+        mixed[str(expected)] = semantic_boundary(saved)
+    evidence.write_json("mixed-precision-docker.json", {
+        "boundaries": mixed, "policy_sha256": sha256(phase / "r1-policy.f32.bin"),
+    })
     if source_digest(ROOT) != original_source:
         raise RuntimeError("workspace changed during Docker verification")
 
@@ -1621,7 +1662,8 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer, share
             raise RuntimeError(f"incomplete {mode} verification: {directory}")
 
     sources = [read(directory, "source.json") for directory in receipts]
-    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256", "qualification_script_sha256", "job_launcher_sha256", "integer_script_sha256"):
+    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256", "qualification_script_sha256", "job_launcher_sha256", "integer_script_sha256",
+                "mixed_precision_script_sha256", "mixed_precision_oracle_sha256"):
         if any(source[key] != sources[0][key] for source in sources):
             raise RuntimeError(f"platform receipt mismatch in {key}")
 
@@ -1680,6 +1722,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer, share
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
         ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS), ("phase_16", PHASE16_MARKERS),
         ("phase_17", PHASE17_MARKERS), ("phase_18", PHASE18_MARKERS), ("phase_19", PHASE19_MARKERS),
+        ("mixed_precision", MIXED_PRECISION_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1777,6 +1820,49 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer, share
         expected = {"boundary": integer_left["boundaries"]["288"], "policy_sha256": integer_left["policy_sha256"]}
         require_matching(result, {"96": expected, "192": expected}, f"{label} integer peer continuation")
         integer_peer[label] = result
+    mixed_cli = read(windows, "mixed_precision-cli-vectors.json")
+    mixed_linux_cli = read(linux, "mixed_precision-cli-vectors.json")
+    for test in MIXED_PRECISION_CLI_MARKERS:
+        left, right = mixed_cli[test], mixed_linux_cli[test]
+        if test == "f32_diagnostic_conversion":
+            # Local source manifest identities include build provenance.
+            excluded = {"source_digest", "converted", "continued"}
+            require_matching({key: value for key, value in left.items() if key not in excluded},
+                             {key: value for key, value in right.items() if key not in excluded},
+                             "binary32 local initial conversion fixtures")
+        else:
+            require_matching(left, right, f"binary32 native {test}")
+    mixed_conversions = {}
+    for platform_name in ("windows", "linux"):
+        conversion = read(shared_conversion, f"{platform_name}-f32.json")
+        restored = read(shared_conversion, f"{platform_name}-f32-zero.json")
+        require_matching(conversion["status"], "ok", "shared binary32 conversion status")
+        require_matching(restored["status"], "ok", "shared binary32 restore status")
+        require_matching(conversion["diagnostic_conversion"]["source_manifest_digest"],
+                         source_manifest_digest, "shared binary32 immutable source manifest")
+        require_matching(restored["regret_format"]["storage"], "f32", "shared binary32 restore format")
+        require_matching(conversion["last_durable_pass"], 96, "shared binary32 conversion boundary")
+        require_matching(restored["last_durable_pass"], 96, "shared binary32 restore boundary")
+        require_matching(conversion["logical_digest"], restored["logical_digest"], "shared binary32 digest")
+        mixed_conversions[platform_name] = {
+            "logical_digest": restored["logical_digest"], "native_state_digest": restored["native_state_digest"],
+            "source": source_manifest_digest, "initial_drift": conversion["diagnostic_conversion"]["conversion_drift"],
+        }
+    require_matching(mixed_conversions["windows"], mixed_conversions["linux"], "shared-source binary32 parity")
+    mixed_left, mixed_right = [read(directory / "mixed-precision-acceptance", "frozen-workers.json")
+                               for directory in (windows, linux)]
+    for field in ("boundaries", "epochs", "policy_sha256", "independent_play", "regret_storage",
+                  "raw_regret_segment_sha256"):
+        require_matching(mixed_left[field], mixed_right[field], f"binary32 native {field}")
+    mixed_docker = read(container, "mixed-precision-docker.json")
+    for field in ("boundaries", "policy_sha256"):
+        require_matching(mixed_left[field], mixed_docker[field], f"binary32 Docker {field}")
+    mixed_peer = {}
+    for label, path in (("windows", windows_peer), ("linux", linux_peer)):
+        result = read(path / "mixed-precision-acceptance", "frozen-interchange.json")
+        expected = {"boundary": mixed_left["boundaries"]["288"], "policy_sha256": mixed_left["policy_sha256"]}
+        require_matching(result, {"96": expected, "192": expected}, f"{label} binary32 peer continuation")
+        mixed_peer[label] = result
     interchange_receipts = {}
     for label, host, peer, interchange_path in (
         ("windows", windows, linux, windows_peer), ("linux", linux, windows, linux_peer),
@@ -1819,6 +1905,12 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer, share
         "integer_workers": integer_left,
         "integer_docker": integer_docker,
         "integer_interchange": integer_peer,
+        "mixed_precision_vectors": milestone_vectors["mixed_precision"],
+        "mixed_precision_cli_vectors": {"windows": mixed_cli, "linux": mixed_linux_cli,
+                                        "shared_conversion": mixed_conversions},
+        "mixed_precision_workers": mixed_left,
+        "mixed_precision_docker": mixed_docker,
+        "mixed_precision_interchange": mixed_peer,
         "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,

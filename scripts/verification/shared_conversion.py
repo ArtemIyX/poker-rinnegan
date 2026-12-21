@@ -24,18 +24,20 @@ def prepare(source, destination):
     for name in ("config", "cards"):
         shutil.copytree(source / name, destination / name)
     for platform in ("windows", "linux"):
-        resolved = snapshot
-        for pattern, replacement in (
-            (r'(?m)^run_id = "[^"]+"$', f'run_id = "diagnostic-{platform}"'),
-            (r'(?m)^run_root = "[^"]+"$', 'run_root = "../runs"'),
-            (r'(?m)^regret = "f64"$',
-             'regret = "i32"\nunits_per_chip = 16\nrounding = "ties-even"\n'
-             f'quantizer = "epoch-sum-v1"\ndiagnostic_source = "{digest}"'),
-        ):
-            resolved, count = re.subn(pattern, replacement, resolved)
-            if count != 1:
-                raise RuntimeError("unexpected source snapshot serialization")
-        (destination / "config" / f"{platform}.toml").write_text(resolved, encoding="utf-8")
+        for format_name in ("i32", "f32"):
+            label = platform if format_name == "i32" else f"{platform}-f32"
+            numeric = ('regret = "i32"\nunits_per_chip = 16\nrounding = "ties-even"\n'
+                       'quantizer = "epoch-sum-v1"' if format_name == "i32" else 'regret = "f32"')
+            resolved = snapshot
+            for pattern, replacement in (
+                (r'(?m)^run_id = "[^"]+"$', f'run_id = "diagnostic-{label}"'),
+                (r'(?m)^run_root = "[^"]+"$', 'run_root = "../runs"'),
+                (r'(?m)^regret = "f64"$', numeric + f'\ndiagnostic_source = "{digest}"'),
+            ):
+                resolved, count = re.subn(pattern, replacement, resolved)
+                if count != 1:
+                    raise RuntimeError("unexpected source snapshot serialization")
+            (destination / "config" / f"{label}.toml").write_text(resolved, encoding="utf-8")
     v.require_matching(v.inventory(source), before, "immutable shared conversion source")
     print(f"Shared source manifest {digest}")
 

@@ -435,6 +435,9 @@ if __name__ == "__main__":
         integer_peer = args.peer.resolve() / "integer-acceptance"
         if integer_peer.is_dir():
             frozen_interchange(v.Evidence(evidence.path / "integer-acceptance"), args.executable.resolve(), integer_peer)
+        mixed_peer = args.peer.resolve() / "mixed-precision-acceptance"
+        if mixed_peer.is_dir():
+            frozen_interchange(v.Evidence(evidence.path / "mixed-precision-acceptance"), args.executable.resolve(), mixed_peer)
     else:
         run_recovery(evidence, v.ROOT, args.executable.resolve(), args.model_directory.resolve())
     evidence.write_json("completed.json", {"mode": "resident-recovery", "passed": True})

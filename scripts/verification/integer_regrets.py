@@ -39,6 +39,7 @@ EVALUATION_SEEDS = {seed: 19_200_000 + seed for seed in HELD_OUT}
 PROBE_SEEDS = {seed: 19_100_000 + seed for seed in (CALIBRATION, *HELD_OUT)}
 BOOTSTRAP_SEED = 19_300_000
 TRACE_BYTES = 64 * MIB
+CHOICE_TRACE_BYTES = 64 * MIB
 ADMISSION_ATTEMPTS = 10
 ADMISSION_BACKOFF_SECONDS = 60
 GOLDEN = {
@@ -47,8 +48,16 @@ GOLDEN = {
 }
 
 
+F32 = "f32"
+
+
+def format_token(identity):
+    return F32 if identity["format"] == F32 else identity["scale"]
+
+
 def key(stage, scale, seed, schedule, horizon, source, **dimensions):
-    return dict(stage=stage, format="i32" if scale else "f64", scale=scale,
+    return dict(stage=stage, format=F32 if scale == F32 else "i32" if scale else "f64",
+                scale=None if scale == F32 else scale,
                 seed=seed, schedule=schedule, horizon=horizon, source=source, **dimensions)
 
 
@@ -83,17 +92,19 @@ def arm_config(destination, model, geometry, scale, seed, schedule, *, source=No
     geometry.pop("certified", None)
     config, _ = fixture(destination, model, epoch=schedule, layout=layout,
                         geometry=geometry, certified=True)
-    label = f"{'i32-s' + str(scale) if scale else 'f64'}-seed{seed}-epoch{schedule}"
+    storage = F32 if scale == F32 else 'i32-s' + str(scale) if scale else 'f64'
+    label = f"{storage}-seed{seed}-epoch{schedule}"
     content = config.read_text(encoding="utf-8")
     content = re.sub(r'(?m)^run_id = "[^"]+"$', f'run_id = "{label}"', content)
     content = re.sub(r"(?m)^seed = \d+$", f"seed = {seed}", content)
     if scale:
-        numeric = f'regret = "i32"\nunits_per_chip = {scale}\nrounding = "ties-even"\nquantizer = "epoch-sum-v1"'
+        numeric = ('regret = "f32"' if scale == F32 else
+                   f'regret = "i32"\nunits_per_chip = {scale}\nrounding = "ties-even"\nquantizer = "epoch-sum-v1"')
         if source:
             numeric += f'\ndiagnostic_source = "{source}"'
         content = content.replace('regret = "f64"', numeric)
     elif source:
-        raise ValueError("diagnostic fork must have integer format")
+        raise ValueError("diagnostic fork must have narrowed storage format")
     config.write_text(content, encoding="utf-8")
     return config, destination / "runs" / label
 
@@ -137,7 +148,7 @@ class IntegerQualification(Qualification):
             state_path = self.path / f"{label}.state.json"
             if command_path.is_file() and state_path.is_file():
                 receipt, state = read_json(command_path), read_json(state_path)
-                if receipt["exit"] == 5 and state.get("code") == "NUMERIC" and "integer_regret" in state:
+                if receipt["exit"] == 5 and refusal_status(state) == "numeric_refusal":
                     return state, receipt
             raise
 
@@ -163,7 +174,7 @@ class IntegerQualification(Qualification):
         raise AssertionError("bounded admission retry exhausted without receipt")
 
     def resume(self, label, run, start, target, epoch, workers=None, cadence=None,
-               *, trace=False, warmup=0):
+               *, trace=False, choice_trace=False, warmup=0):
         if target < start or (target - start) % epoch:
             raise RuntimeError("unaligned integer continuation")
         arguments = ["resume", "--run", run, "--additional-epochs", (target - start) // epoch]
@@ -175,6 +186,8 @@ class IntegerQualification(Qualification):
             arguments.extend(("--worker-variant", "w2"))
             if trace:
                 arguments.extend(("--numeric-trace-bytes", TRACE_BYTES))
+            if choice_trace:
+                arguments.extend(("--choice-trace-bytes", CHOICE_TRACE_BYTES))
             if warmup:
                 arguments.extend(("--warmup-epochs", warmup, "--warmup-digest"))
         before = v.inventory(run) if target == start else None
@@ -185,15 +198,17 @@ class IntegerQualification(Qualification):
             v.require_matching(value["checkpoint_published"], False, "zero-work publication flag")
         return result
 
-    def start(self, label, config, trace=False):
+    def start(self, label, config, trace=False, choice_trace=False):
         arguments = ["resident", "--config", config, "--checkpoint", "--until-pass", 96]
         if trace:
             arguments.extend(("--numeric-trace-bytes", TRACE_BYTES))
+        if choice_trace:
+            arguments.extend(("--choice-trace-bytes", CHOICE_TRACE_BYTES))
         return self.boundary(*self.command(label, arguments, config.parent.parent), 96, 96)
 
 
 def refusal_status(state):
-    if state.get("code") == "NUMERIC" and "integer_regret" in state:
+    if state.get("code") == "NUMERIC" and ("integer_regret" in state or "f32_regret" in state):
         return "numeric_refusal"
     return "refused"
 
@@ -227,8 +242,9 @@ def completed_conversion(history, identity):
                 raise RuntimeError("retained conversion escaped its evidence directory")
             snapshot = tomllib.loads((run / "config/micro-r0.toml").read_text(encoding="utf-8"))
             training = snapshot["training"]
-            v.require_matching(training["regret"], "i32", "retained conversion format")
-            v.require_matching(training["units_per_chip"], identity["scale"], "retained conversion scale")
+            v.require_matching(training["regret"], identity["format"], "retained conversion format")
+            if identity["format"] == "i32":
+                v.require_matching(training["units_per_chip"], identity["scale"], "retained conversion scale")
             v.require_matching(training["diagnostic_source"], identity["source"], "retained conversion identity")
             v.require_matching(manifest_digest(run), state["checkpoint"]["identity"]["manifest_digest"],
                                "retained conversion manifest pointer")
@@ -450,7 +466,7 @@ def paired_interval(differences, *, replicates=BOOTSTRAP_REPLICATES, seed=BOOTST
 
 
 class Experiment:
-    def __init__(self, path, executable, baseline, model, sources):
+    def __init__(self, path, executable, baseline, model, sources, *, qualification_format="i32", extra_inputs=None):
         self.path = path
         self.executable = executable
         self.baseline = baseline
@@ -472,7 +488,11 @@ class Experiment:
             "gates": {"mean_tv": 0.005, "p99_tv": 0.05, "matched_rows": 1000,
                       "reference_visits": 10000, "lower_95_mbb": -5},
         }
-        inputs_path = path / "integer-inputs.json"
+        if qualification_format == F32:
+            self.inputs.pop("scales")
+            self.inputs.pop("stress_scale")
+            self.inputs.update(format=F32, **(extra_inputs or {}))
+        inputs_path = path / ("mixed-precision-inputs.json" if qualification_format == F32 else "integer-inputs.json")
         if inputs_path.exists():
             v.require_matching(read_json(inputs_path), self.inputs, "frozen qualification inputs")
         else:
@@ -502,7 +522,7 @@ class Experiment:
                 if previous.get("run"):
                     v.require_matching(checkpoint_inventory(Path(previous["run"])), previous["checkpoint_inventory"],
                                        "retained checkpoint")
-                for artifact in ("policy", "blocks", "probes", "visits"):
+                for artifact in ("policy", "blocks", "probes", "visits", "replay", "oracle"):
                     if previous.get(artifact):
                         v.require_matching(v.sha256(Path(previous[artifact])), previous[f"{artifact}_sha256"],
                                            f"retained {artifact}")
@@ -667,7 +687,8 @@ class Experiment:
         return self.execute(identity, operation)
 
     def drift(self, reference, candidate, probe):
-        scale, seed, horizon = (candidate["identity"][name] for name in ("scale", "seed", "horizon"))
+        scale = format_token(candidate["identity"])
+        seed, horizon = (candidate["identity"][name] for name in ("seed", "horizon"))
         stage = "drift" if scale else "seed-variation"
         identity = key(stage, scale, seed, 96, horizon, manifest_digest(Path(reference["run"])),
                        candidate=manifest_digest(Path(candidate["run"])), probes=probe["probes_sha256"])
@@ -741,7 +762,8 @@ class Experiment:
         return self.execute(identity, operation)
 
     def evaluate(self, arm, frozen, policy, *, calibration=False):
-        scale, seed, horizon = (arm["identity"][name] for name in ("scale", "seed", "horizon"))
+        scale = format_token(arm["identity"])
+        seed, horizon = (arm["identity"][name] for name in ("seed", "horizon"))
         if calibration and seed != CALIBRATION:
             raise RuntimeError("calibration sampling requires training seed 17")
         evaluation_seed = PROBE_SEEDS[seed] if calibration else EVALUATION_SEEDS[seed]
@@ -784,7 +806,8 @@ class Experiment:
             return paired
 
         observation = self.execute(identity, operation)
-        write_json(self.path / f"calibration-s{scale}-sampling.json", observation)
+        label = "f32" if scale == F32 else f"s{scale}"
+        write_json(self.path / f"calibration-{label}-sampling.json", observation)
         return observation
 
     def recompute_calibration_sampling(self):
@@ -795,7 +818,7 @@ class Experiment:
                 identity = record["identity"]
                 if (record["status"] == "ok" and identity["stage"] == "calibration-arm"
                         and identity["seed"] == CALIBRATION and identity["horizon"] == HORIZONS[0]):
-                    scale = identity["scale"]
+                    scale = format_token(identity)
                     if scale in arms:
                         v.require_matching(arms[scale]["identity"], identity, "unique retained calibration policy")
                         v.require_matching(arms[scale]["visits_sha256"], record["visits_sha256"],
@@ -806,7 +829,7 @@ class Experiment:
         reference = arms[0]
         if len(arms) == 1:
             raise RuntimeError("retained integer calibration arms missing")
-        for scale, arm in sorted(arms.items()):
+        for scale, arm in sorted(arms.items(), key=lambda item: str(item[0])):
             if scale == 0:
                 continue
             for field in ("seed", "schedule", "horizon", "opponent", "evaluation_seed", "blocks"):
@@ -820,23 +843,26 @@ class Experiment:
         geometry = dict(self.geometry)
         geometry["payload_slots"] *= 2
         expanded = self.train(scale, CALIBRATION, HORIZONS[0], geometry=geometry, stage="equal-byte-memory")
-        report = dict(expanded, resource_only=True,
-                      f64_geometry=self.geometry, expanded_i32_geometry=geometry)
+        format_name = F32 if scale == F32 else "i32"
+        report = dict(expanded, resource_only=True, f64_geometry=self.geometry,
+                      **{f"expanded_{format_name}_geometry": geometry})
         if expanded["status"] == "ok":
             expected = reference["state"]["store"]["allocated"]["payload"]
             actual = expanded["state"]["store"]["allocated"]["payload"]
             report.update(equal_byte_payload_verified=actual == expected,
-                          f64_payload_bytes=expected, expanded_i32_payload_bytes=actual,
+                          f64_payload_bytes=expected,
                           f64_allocated=reference["state"]["store"]["allocated"],
                           f64_peak_category_charge=reference["state"]["peak_category_charge"],
-                          expanded_i32_allocated=expanded["state"]["store"]["allocated"],
-                          expanded_i32_peak_category_charge=expanded["state"]["peak_category_charge"],
-                          forecast=expanded["state"].get("forecast"))
+                          forecast=expanded["state"].get("forecast"),
+                          **{f"expanded_{format_name}_payload_bytes": actual,
+                             f"expanded_{format_name}_allocated": expanded["state"]["store"]["allocated"],
+                             f"expanded_{format_name}_peak_category_charge": expanded["state"]["peak_category_charge"]})
             if equal_slot and equal_slot["status"] == "ok":
                 v.require_matching(exact_boundary(expanded["state"]), exact_boundary(equal_slot["state"]),
                                    "same-format learning state at equal byte geometry")
                 report["same_format_equal_slot_parity"] = True
-        write_json(self.path / f"memory-s{scale}-equal-byte.json", report)
+        label = F32 if scale == F32 else f"s{scale}"
+        write_json(self.path / f"memory-{label}-equal-byte.json", report)
         return report
 
     def performance(self, scale, start, source, workers, mode, repetition):
