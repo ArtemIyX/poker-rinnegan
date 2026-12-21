@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
+import subprocess
 import tempfile
 
 import verify as v
@@ -42,6 +44,7 @@ class Variant:
     baseline_stages: tuple[str, ...] = ()
     legacy: bool = False
     detailed_profile: bool = True
+    cache_bytes: int | None = None
 
 
 def rates(observations):
@@ -83,6 +86,29 @@ def timing_boundaries(timings, mode, wall):
                                     + int(timings["timed"]["checkpoint_nanos"])) / 1e9}
 
 
+def host_snapshot(path):
+    snapshot = {
+        "platform": platform.platform(), "processor": platform.processor(),
+        "logical_cpus": os.cpu_count(), "disk_free_bytes": shutil.disk_usage(path).free,
+        "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        "load_average": os.getloadavg() if hasattr(os, "getloadavg") else None,
+        "hardware_counters": "unavailable in this harness",
+    }
+    if os.name == "nt":
+        command = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,"
+            "NumberOfLogicalProcessors,MaxClockSpeed,CurrentClockSpeed,LoadPercentage "
+            "| ConvertTo-Json -Compress",
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
+            snapshot["cpu_topology"] = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            snapshot["cpu_topology_unavailable"] = str(error)
+    return snapshot
+
+
 def exact_boundary(state):
     return dict(semantic_boundary(state), next_opponent_words=state["next_opponent_words"],
                 learning_fingerprint=state["learning_fingerprint"],
@@ -121,7 +147,7 @@ def historical_receipts(archive):
 
 
 class Scalability:
-    def __init__(self, q, sources, historical):
+    def __init__(self, q, sources, historical, prior=None):
         self.q = q
         self.sources = sources
         self.original = {start: v.inventory(source) for start, source in sources.items()}
@@ -131,6 +157,25 @@ class Scalability:
             self.references[(start, "short")] = record["timed"]
             self.references[(start, "warmup")] = record["warmup"]
         self.observations = []
+        self.previous_attempts = []
+        if prior is not None:
+            previous_inventory = json.loads((prior / "source-inventories.json").read_text())
+            v.require_matching(previous_inventory, {str(k): value for k, value in self.original.items()},
+                               "resumed benchmark input inventories")
+            prior_observations = prior / "observations.json"
+            if prior_observations.is_file():
+                records = json.loads(prior_observations.read_text())
+                self.observations = [row for row in records if row["status"] == "ok"]
+                self.previous_attempts = [row for row in records if row["status"] != "ok"]
+            older = prior / "failed-attempts.json"
+            if older.is_file():
+                self.previous_attempts.extend(json.loads(older.read_text()))
+            for row in self.observations:
+                if row["mode"] == "sustained":
+                    key = (row["start"], "sustained")
+                    v.require_matching(row["state"], self.references.setdefault(key, row["state"]),
+                                       "resumed sustained parity")
+            self.q.evidence.write_json("failed-attempts.json", self.previous_attempts)
         self.q.evidence.write_json("source-inventories.json", self.original)
 
     def verify_starting_boundaries(self, baseline):
@@ -138,7 +183,7 @@ class Scalability:
             with tempfile.TemporaryDirectory(prefix="preflight-", dir=self.q.path) as directory:
                 run = Path(directory) / "run"
                 copy_run(source, run)
-                checked = self.resume(baseline, f"source-{start}", run, start, 0, 16)
+                checked = self.resume(baseline, f"source-{baseline.name}-{start}", run, start, 0, 16)
                 if checked["status"] != "ok":
                     raise RuntimeError(f"source checkpoint {start} refused")
                 state = checked["state"]
@@ -168,8 +213,11 @@ class Scalability:
                      "--workers", workers, "--checkpoint-every-epochs", cadence]
         if epochs and not variant.legacy:
             arguments.extend(("--worker-variant", variant.worker))
-        if epochs and variant.cache_mib is not None:
-            arguments.extend(("--aggregate-cache-bytes", variant.cache_mib * MIB))
+        budget = variant.cache_bytes
+        if budget is None and variant.cache_mib is not None:
+            budget = variant.cache_mib * MIB
+        if epochs and budget is not None:
+            arguments.extend(("--aggregate-cache-bytes", budget))
         if warmup:
             arguments.extend(("--warmup-epochs", warmup, "--warmup-digest"))
         before = v.inventory(run) if epochs == 0 else None
@@ -184,9 +232,25 @@ class Scalability:
 
     def observe(self, variant, start, workers, mode, repeat, group):
         label = f"{group}-{variant.name}-{start}-{workers}-{mode}-{repeat}"
+        for previous in self.observations:
+            if (previous["variant"], previous["group"], previous["start"], previous["workers"],
+                previous["mode"], previous["repeat"]) == (variant.name, group, start, workers, mode, repeat):
+                v.require_matching(previous["cache_mib"], variant.cache_mib, "resumed cache budget")
+                v.require_matching(previous.get("cache_override_bytes"), variant.cache_bytes,
+                                   "resumed exact cache grant")
+                v.require_matching(previous["worker_variant"], variant.worker, "resumed worker variant")
+                v.require_matching(previous["baseline_stages"], list(variant.baseline_stages),
+                                   "resumed persistence configuration")
+                return previous
+        retry = 0
+        while (self.q.path / f"{label}-timed.command.json").exists() or (self.q.path / f"{label}-warmup.command.json").exists():
+            retry += 1
+            label = f"{group}-{variant.name}-{start}-{workers}-{mode}-{repeat}-retry{retry}"
         record = {"variant": variant.name, "group": group, "start": start,
                   "workers": workers, "mode": mode, "repeat": repeat,
-                  "cache_mib": variant.cache_mib, "worker_variant": variant.worker}
+                  "cache_mib": variant.cache_mib, "worker_variant": variant.worker,
+            "cache_override_bytes": variant.cache_bytes,
+            "baseline_stages": variant.baseline_stages, "detailed_profile": variant.detailed_profile}
         try:
             with tempfile.TemporaryDirectory(prefix="scalability-", dir=self.q.path) as directory:
                 run = Path(directory) / "run"
@@ -207,6 +271,7 @@ class Scalability:
                 else:
                     raise ValueError(mode)
                 if outcome["status"] != "ok":
+                    record["refusal"] = outcome["state"]
                     raise RuntimeError("training refused; see command/state receipts")
                 state, command = outcome["state"], outcome["command"]
                 endpoint = exact_boundary(state)
@@ -250,6 +315,7 @@ class Scalability:
         self.observations.append(record)
         self.q.evidence.write_json("observations.json", self.observations)
         self.q.evidence.write_json("summary.json", summarize(self.observations))
+        self.q.evidence.write_json("targets.json", evaluate_targets(self.observations))
         print(label, record["status"], record.get("rate", record.get("error")), flush=True)
         return record
 
@@ -262,7 +328,15 @@ class Scalability:
                 for count in workers:
                     for mode in modes:
                         for variant in order:
-                            records.append(self.observe(variant, start, count, mode, repeat, group))
+                            record = self.observe(variant, start, count, mode, repeat, group)
+                            records.append(record)
+                            if record["status"] != "ok":
+                                # Cache admission may legitimately reject a candidate. All parity and
+                                # benchmark errors must stop before more expensive observations.
+                                refusal = record.get("refusal", {})
+                                if group not in ("cache", "cache-recheck") or refusal.get("status") != "rejected":
+                                    self.verify_sources()
+                                    raise RuntimeError(f"qualification failed: {record['error']}; see {group} receipts")
         self.verify_sources()
         return records
 
@@ -350,6 +424,8 @@ def evaluate_targets(records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--continue-from", type=Path,
+                        help="copy receipts from a prior attempt and reuse successful same-configuration observations")
     parser.add_argument("--baseline", type=Path, required=True,
                         help="telemetry-enabled baseline executable (oracle switches enabled)")
     parser.add_argument("--optimized", type=Path, required=True)
@@ -359,7 +435,7 @@ def main():
     parser.add_argument("--ten-million", type=Path, required=True)
     parser.add_argument("--model-directory", type=Path, required=True)
     parser.add_argument("--historical-receipts", type=Path, required=True)
-    parser.add_argument("--phase", choices=("all", "preflight", "matrix", "sustained", "parity", "overhead"),
+    parser.add_argument("--phase", choices=("all", "preflight", "smoke", "matrix", "sustained", "parity", "overhead"),
                         default="all")
     parser.add_argument("--worker-variant", choices=("w0", "w1", "w2", "w3"), default="w3")
     parser.add_argument("--cache-mib", type=int)
@@ -373,22 +449,34 @@ def main():
     if args.phase == "overhead" and qualified is None:
         parser.error("--phase overhead requires --qualified-baseline")
     q = Qualification(args.out.resolve(), optimized.executable, args.model_directory.resolve())
-    q.evidence.write_json("scalability-inputs.json", {
+    inputs = {
         "baseline_sha256": v.sha256(baseline.executable),
         "optimized_sha256": v.sha256(optimized.executable),
         "qualified_baseline_sha256": v.sha256(qualified.executable) if qualified else None,
         "baseline_switches": BASELINE_ENV,
-        "host": platform.platform(), "processor": platform.processor(),
-        "logical_cpus": os.cpu_count(), "epoch_passes": EPOCH,
+        "host": host_snapshot(q.path), "epoch_passes": EPOCH,
         "script_sha256": v.sha256(Path(__file__)),
-    })
+    }
+    prior = args.continue_from.resolve() if args.continue_from else None
+    if prior is not None:
+        previous_inputs = json.loads((prior / "scalability-inputs.json").read_text())
+        for field in ("baseline_sha256", "optimized_sha256", "qualified_baseline_sha256",
+                      "baseline_switches", "epoch_passes"):
+            v.require_matching(inputs[field], previous_inputs[field], f"resumed {field}")
+        for path in prior.iterdir():
+            if path.is_file() and path.suffix in (".json", ".log", ".bin") and not (q.path / path.name).exists():
+                shutil.copy2(path, q.path / path.name)
+    q.evidence.write_json("scalability-inputs.json", inputs)
     historical = historical_receipts(args.historical_receipts.resolve())
     q.evidence.write_json("historical-rates.json", historical)
     experiment = Scalability(q, {STARTS[0]: args.one_million.resolve(),
-                                 STARTS[1]: args.ten_million.resolve()}, historical)
+                                 STARTS[1]: args.ten_million.resolve()}, historical, prior)
     experiment.verify_starting_boundaries(qualified or baseline)
+    experiment.verify_starting_boundaries(optimized)
     if args.phase == "preflight":
         return
+    if args.phase == "smoke":
+        experiment.run_group((baseline, optimized), (STARTS[0],), (16,), ("same",), 1, "smoke")
     if qualified is not None and args.phase in ("all", "overhead"):
         no_detail = Variant("profile-off", baseline.executable, baseline_stages=tuple(BASELINE_ENV),
                             detailed_profile=False)
@@ -432,6 +520,17 @@ def main():
         best_two = tuple(variant for stat, variant in feasible[:2] if stat)
         selected_variant = next(variant for variant in cache_variants if variant.cache_mib == selected_budget)
         recheck_variants = tuple(dict.fromkeys((*best_two, selected_variant)))
+        # The existing default is priced at 16 workers in the initial sweep.
+        # Hold its observed aggregate grant fixed when rechecking other counts.
+        default_grants = {row["cache_granted_bytes"] for row in cache
+                          if row["cache_mib"] is None and row["status"] == "ok"}
+        if any(variant.cache_mib is None for variant in recheck_variants):
+            if len(default_grants) != 1 or None in default_grants:
+                raise RuntimeError("default cache budget has no stable measured aggregate grant")
+            default_grant = next(iter(default_grants))
+            recheck_variants = tuple(Variant(variant.name, variant.executable, variant.worker,
+                                             cache_bytes=default_grant) if variant.cache_mib is None
+                                     else variant for variant in recheck_variants)
         checked = experiment.run_group(recheck_variants, STARTS, WORKERS, ("same",), 3, "cache-recheck")
         feasible_rechecks = [variant for variant in recheck_variants
                              if all(row["status"] == "ok" for row in checked if row["variant"] == variant.name)]
@@ -440,10 +539,12 @@ def main():
         qualified_rows = [row for row in checked if row["start"] == STARTS[1] and row["workers"] == 16
                           and row["variant"] in {variant.name for variant in feasible_rechecks}]
         selected_budget, _ = choose_cache(qualified_rows)
+        selected = next(variant for variant in feasible_rechecks if variant.cache_mib == selected_budget)
         optimized = Variant("optimized", optimized.executable, chosen_worker, selected_budget,
-                            baseline_stages=tuple(retained_stages))
+                            baseline_stages=tuple(retained_stages), cache_bytes=selected.cache_bytes)
         q.evidence.write_json("selected-candidate.json", {
             "worker_variant": optimized.worker, "aggregate_cache_mib": selected_budget,
+            "aggregate_cache_bytes": optimized.cache_bytes if optimized.cache_bytes is not None else selected_budget * MIB,
             "retained_baseline_stages": retained_stages,
             "selection": "smallest feasible cache within 2% of the best rechecked 10M median",
         })
@@ -453,7 +554,7 @@ def main():
         experiment.run_group((baseline, optimized), (STARTS[0],), WORKERS, ("sustained",), 3, "sustained")
     if args.phase in ("all", "parity"):
         parity_variants = (baseline, optimized, *(Variant(name, optimized.executable, name, optimized.cache_mib,
-                                                          optimized.baseline_stages)
+                                                          optimized.baseline_stages, cache_bytes=optimized.cache_bytes)
                                                 for name in ("w0", "w1", "w2", "w3")))
         parity = experiment.run_group(parity_variants, STARTS, (16,), ("restart", "same"), 1, "parity")
         for start in STARTS:
