@@ -9,7 +9,7 @@ import argparse
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
-from itertools import combinations, zip_longest
+from itertools import combinations, groupby, zip_longest
 import json
 import math
 from pathlib import Path
@@ -771,12 +771,14 @@ class Experiment:
         identity = key("calibration-sampling", scale, CALIBRATION, 96, horizon, reference["visits_sha256"],
                        candidate_visits=candidate["visits_sha256"], reference_blocks=reference["blocks_sha256"],
                        candidate_blocks=candidate["blocks_sha256"], evaluation_seed=PROBE_SEEDS[CALIBRATION],
-                       blocks=BLOCKS)
+                       blocks=BLOCKS, analysis_version="matched-prefix-v1")
 
         def operation(label):
             differences = paired_differences(reference, candidate)
+            sensitivity = matched_prefix_sensitivity(reference, candidate)
             paired = dict(status="ok", calibration_only=True, mean_mbb_descriptive=statistics.mean(differences),
-                          first_divergent_action=first_divergent_action(reference, candidate),
+                          first_divergent_action=sensitivity["first_divergent_action"],
+                          matched_prefix_sensitivity=sensitivity,
                           reference_coverage=aggregate_coverage(reference),
                           candidate_coverage=aggregate_coverage(candidate))
             return paired
@@ -784,6 +786,35 @@ class Experiment:
         observation = self.execute(identity, operation)
         write_json(self.path / f"calibration-s{scale}-sampling.json", observation)
         return observation
+
+    def recompute_calibration_sampling(self):
+        """Derive sensitivity from retained arms only; dispatch no native commands."""
+        arms = {}
+        for history in self.observations.values():
+            for record in history:
+                identity = record["identity"]
+                if (record["status"] == "ok" and identity["stage"] == "calibration-arm"
+                        and identity["seed"] == CALIBRATION and identity["horizon"] == HORIZONS[0]):
+                    scale = identity["scale"]
+                    if scale in arms:
+                        v.require_matching(arms[scale]["identity"], identity, "unique retained calibration policy")
+                        v.require_matching(arms[scale]["visits_sha256"], record["visits_sha256"],
+                                           "unique retained calibration visit trace")
+                    arms[scale] = record
+        if 0 not in arms:
+            raise RuntimeError("retained f64 calibration arm missing")
+        reference = arms[0]
+        if len(arms) == 1:
+            raise RuntimeError("retained integer calibration arms missing")
+        for scale, arm in sorted(arms.items()):
+            if scale == 0:
+                continue
+            for field in ("seed", "schedule", "horizon", "opponent", "evaluation_seed", "blocks"):
+                v.require_matching(arm["identity"][field], reference["identity"][field],
+                                   f"retained calibration pairing {field}")
+            observation = self.calibration_pair(reference, arm, scale, HORIZONS[0])
+            if observation["status"] != "ok":
+                raise RuntimeError(f"calibration sensitivity refused at scale {scale}: {observation}")
 
     def equal_byte_memory(self, reference, scale, *, equal_slot=None):
         geometry = dict(self.geometry)
@@ -913,6 +944,9 @@ class Experiment:
         write_json(self.path / "summary.json", summary)
 
     def run(self, phase):
+        if phase == "sampling-analysis":
+            self.recompute_calibration_sampling()
+            return
         controls = [self.golden(start, baseline) for start in STARTS for baseline in (True, False)]
         if any(control["status"] != "ok" for control in controls) or phase == "baseline":
             return
@@ -1061,6 +1095,99 @@ def first_divergent_action(reference, candidate):
     return None
 
 
+def matched_prefix_sensitivity(reference, candidate):
+    """Match only the common trajectory prefix within each identical physical rotation."""
+    seats = ("BTN", "SB", "BB", "UTG", "HJ", "CO")
+    streets = ("preflop", "flop", "turn", "river")
+    paths = [Path(arm["visits"]) for arm in (reference, candidate)]
+    for path, arm in zip(paths, (reference, candidate)):
+        v.require_matching(v.sha256(path), arm["visits_sha256"], "immutable matched-prefix visit trace")
+
+    def rotations(stream):
+        records = ((index, json.loads(line)) for index, line in enumerate(stream))
+        return groupby(records, lambda item: (item[1]["block"], item[1]["focal_seat"]))
+
+    def counts():
+        return {"matched_draws": 0, "different_ordinals": 0}
+
+    def add(stats, different):
+        stats["matched_draws"] += 1
+        stats["different_ordinals"] += int(different)
+
+    def finish(stats):
+        count = stats["matched_draws"]
+        stats["fraction"] = stats["different_ordinals"] / count if count else None
+        return stats
+
+    overall = counts()
+    focal = counts()
+    opponents = counts()
+    by_street = {street: counts() for street in streets}
+    focal_by_street = {street: counts() for street in streets}
+    opponent_by_street = {street: counts() for street in streets}
+    first_divergence = None
+    hands = divergent_hands = 0
+    with paths[0].open(encoding="utf-8") as left, paths[1].open(encoding="utf-8") as right:
+        for index, (a, b) in enumerate(zip_longest(rotations(left), rotations(right))):
+            if a is None or b is None:
+                raise RuntimeError("incomplete matched-prefix rotation trace")
+            expected = (index // 6, seats[index % 6])
+            v.require_matching(a[0], expected, "reference duplicate rotation order")
+            v.require_matching(b[0], expected, "candidate duplicate rotation order")
+            hands += 1
+            for visit_a, visit_b in zip_longest(a[1], b[1]):
+                if visit_a is None or visit_b is None:
+                    raise RuntimeError("paired rotation ended before its identical common trajectory")
+                offset_a, row_a = visit_a
+                offset_b, row_b = visit_b
+                lookup_a, lookup_b = row_a["lookup"], row_b["lookup"]
+                for field in ("actor", "street", "actor_draw"):
+                    v.require_matching(row_a[field], row_b[field], f"common trajectory {field}")
+                forced_a = lookup_a["category"] == "Forced"
+                forced_b = lookup_b["category"] == "Forced"
+                v.require_matching(forced_a, forced_b, "common trajectory forced decision")
+                differing_ordinal = row_a["ordinal"] != row_b["ordinal"]
+                differing_action = row_a["action"] != row_b["action"]
+                v.require_matching(differing_ordinal, differing_action, "common trajectory ordered action")
+                street = row_a["street"]
+                if street not in by_street:
+                    raise RuntimeError("unknown street in matched-prefix trace")
+                if not forced_a:
+                    if lookup_a["key"] is None or lookup_b["key"] is None:
+                        raise RuntimeError("nonforced draw lacks semantic key")
+                    v.require_matching(lookup_a["key"], lookup_b["key"], "common trajectory semantic key")
+                    v.require_matching(lookup_a["actions"], lookup_b["actions"], "common trajectory action layout")
+                    if type(row_a["actor_draw"]) is not int or row_a["actor_draw"] <= 0:
+                        raise RuntimeError("nonforced draw lacks positive actor draw count")
+                    add(overall, differing_ordinal)
+                    add(by_street[street], differing_ordinal)
+                    if row_a["actor"] == row_a["focal_seat"]:
+                        add(focal, differing_ordinal)
+                        add(focal_by_street[street], differing_ordinal)
+                    else:
+                        add(opponents, differing_ordinal)
+                        add(opponent_by_street[street], differing_ordinal)
+                if differing_action:
+                    if forced_a:
+                        raise RuntimeError("forced action differs on common trajectory")
+                    divergent_hands += 1
+                    if first_divergence is None:
+                        v.require_matching(offset_a, offset_b, "first global divergent visit offset")
+                        first_divergence = {"visit_index": offset_a, "reference": row_a, "candidate": row_b}
+                    # Advancing the two group iterators drains each remainder
+                    # independently. No post-divergence draw is paired.
+                    break
+    if hands != BLOCKS * 6:
+        raise RuntimeError("matched-prefix trace lacks complete duplicate-deal rotations")
+    return dict(metric="matched-prefix draw sensitivity", nonforced_only=True,
+                hands_compared=hands, hands_diverged=divergent_hands, hands_identical=hands - divergent_hands,
+                overall=finish(overall), by_street={street: finish(stats) for street, stats in by_street.items()},
+                focal=finish(focal), focal_by_street={street: finish(stats) for street, stats in focal_by_street.items()},
+                frozen_opponents=finish(opponents),
+                frozen_opponents_by_street={street: finish(stats) for street, stats in opponent_by_street.items()},
+                first_divergent_action=first_divergence)
+
+
 def aggregate_coverage(arm):
     path = Path(arm["blocks"])
     v.require_matching(v.sha256(path), arm["blocks_sha256"], "immutable coverage blocks")
@@ -1127,7 +1254,7 @@ def main():
     parser.add_argument("--one-million", type=Path, required=True)
     parser.add_argument("--ten-million", type=Path, required=True)
     parser.add_argument("--model-directory", type=Path, required=True)
-    parser.add_argument("--phase", choices=("all", "baseline", "calibration", "pilot", "held-out"), default="all")
+    parser.add_argument("--phase", choices=("all", "baseline", "calibration", "pilot", "held-out", "sampling-analysis"), default="all")
     args = parser.parse_args()
     run = Experiment(args.out.resolve(), args.executable.resolve(), args.baseline.resolve(),
                      args.model_directory.resolve(), {STARTS[0]: args.one_million.resolve(),

@@ -281,6 +281,67 @@ class QualificationLogicTest(unittest.TestCase):
                                                               exact_rate=0.5))
             self.assertIsNone(stats["opponent_coverage"][3]["exact_rate"])
 
+    def test_matched_prefix_draws_reset_on_next_focal_rotation(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(ir, "BLOCKS", 1):
+            root = Path(work)
+            def visit(seat, actor, street, draw, ordinal, *, forced=False):
+                actions = ["Check"] if forced else ["Call", "Fold"]
+                return dict(block=0, focal_seat=seat, actor=actor, street=street,
+                            actor_draw=draw, ordinal=ordinal, action=actions[ordinal],
+                            lookup=dict(category="Forced" if forced else "Exact",
+                                        key=None if forced else {"path": [seat, actor, street]},
+                                        actions=actions, probabilities=[1.0] if forced else [0.6, 0.4]))
+            reference, candidate = [], []
+            for seat in ("BTN", "SB", "BB", "UTG", "HJ", "CO"):
+                forced = visit(seat, seat, "preflop", 0, 0, forced=True)
+                reference.append(forced)
+                candidate.append(forced)
+                reference.append(visit(seat, seat, "preflop", 1, 0))
+                candidate.append(visit(seat, seat, "preflop", 1, int(seat == "BTN")))
+                if seat == "BTN":
+                    # Unequal post-divergence tails must both be drained.
+                    reference.extend([visit(seat, "SB", "flop", 1, 0), visit(seat, seat, "turn", 2, 0)])
+                    candidate.append(visit(seat, "CO", "river", 1, 1))
+                else:
+                    shared = visit(seat, "BTN", "flop", 1, 0)
+                    reference.append(shared)
+                    candidate.append(shared)
+
+            def arm(label, rows):
+                path = root / label
+                path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                return dict(visits=str(path), visits_sha256=v.sha256(path))
+
+            a, b = arm("reference.jsonl", reference), arm("candidate.jsonl", candidate)
+            result = ir.matched_prefix_sensitivity(a, b)
+            self.assertEqual(result["hands_compared"], 6)
+            self.assertEqual(result["hands_diverged"], 1)
+            self.assertEqual(result["hands_identical"], 5)
+            self.assertEqual(result["overall"], dict(matched_draws=11, different_ordinals=1, fraction=1 / 11))
+            self.assertEqual(result["focal"], dict(matched_draws=6, different_ordinals=1, fraction=1 / 6))
+            self.assertEqual(result["frozen_opponents"], dict(matched_draws=5, different_ordinals=0, fraction=0))
+            self.assertEqual(result["by_street"]["preflop"]["matched_draws"], 6)
+            self.assertEqual(result["by_street"]["flop"]["matched_draws"], 5)
+            self.assertEqual(result["by_street"]["river"]["matched_draws"], 0)
+            self.assertEqual(result["first_divergent_action"], ir.first_divergent_action(a, b))
+
+            altered = list(candidate)
+            altered[1] = dict(altered[1], lookup=dict(altered[1]["lookup"], key={"path": ["wrong"]}))
+            with self.assertRaises(RuntimeError):
+                ir.matched_prefix_sensitivity(a, arm("misaligned.jsonl", altered))
+
+    def test_sampling_analysis_reuses_retained_arms_without_dispatch(self):
+        experiment = object.__new__(ir.Experiment)
+        def record(scale):
+            identity = ir.key("calibration-arm", scale, ir.CALIBRATION, 96, ir.HORIZONS[0], str(scale),
+                              opponent="frozen", evaluation_seed=ir.PROBE_SEEDS[17], blocks=ir.BLOCKS)
+            return {"status": "ok", "identity": identity, "visits_sha256": str(scale)}
+        reference, candidate = record(0), record(4)
+        experiment.observations = {"a": [reference], "b": [candidate]}
+        with patch.object(experiment, "calibration_pair", return_value={"status": "ok"}) as pair:
+            experiment.run("sampling-analysis")
+        pair.assert_called_once_with(reference, candidate, 4, ir.HORIZONS[0])
+
     def test_refusals_are_retained_without_overwriting_success(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
