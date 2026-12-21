@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     digest::{self, LogicalHasher},
-    epoch::{self, EpochOptions, EpochReport},
+    epoch::{self, EpochExecutor, EpochOptions, EpochReport, WorkerVariant},
     micro_io::CodecError,
     reduce, worker,
 };
@@ -914,6 +914,38 @@ impl ResidentRun {
         workers: usize,
         options: EpochOptions,
     ) -> Result<EpochReport, TrainError> {
+        if !self.is_r1() || workers == 0 {
+            return Err(TrainError::Invalid("R1 schedule or stop boundary"));
+        }
+        let active = workers.min(epoch::logical_chunks(self.epoch_passes)?);
+        let mut executor = EpochExecutor::new(WorkerVariant::W0, active, None)?;
+        self.run_epoch_with_executor_options(rules, model, workers, &mut executor, options)
+    }
+
+    pub fn run_epoch_with_executor(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        workers: usize,
+        executor: &mut EpochExecutor,
+    ) -> Result<EpochReport, TrainError> {
+        self.run_epoch_with_executor_options(
+            rules,
+            model,
+            workers,
+            executor,
+            EpochOptions::default(),
+        )
+    }
+
+    pub fn run_epoch_with_executor_options(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        workers: usize,
+        executor: &mut EpochExecutor,
+        options: EpochOptions,
+    ) -> Result<EpochReport, TrainError> {
         let first_pass = self.next_pass();
         let next_pass = first_pass
             .checked_add(self.epoch_passes)
@@ -927,6 +959,7 @@ impl ResidentRun {
         }
         let logical_chunks = epoch::logical_chunks(self.epoch_passes)?;
         let active = workers.min(logical_chunks);
+        executor.validate_workers(active)?;
         if adapter::model_buckets(model)? != self.buckets() {
             return Err(TrainError::Invalid("epoch card profile"));
         }
@@ -940,8 +973,9 @@ impl ResidentRun {
             logical_chunks * epoch::CHUNK_BYTES,
             self.resident_limits.ledger.merge,
         )?;
-        let card_bytes = self
-            .limits
+        let mut worker_limits = self.limits;
+        worker_limits.cache_bytes = executor.cache_bytes(self.limits.cache_bytes);
+        let card_bytes = worker_limits
             .cache_bytes
             .checked_add(model.scratch_bytes())
             .and_then(|n| n.checked_mul(active))
@@ -951,7 +985,7 @@ impl ResidentRun {
         let inputs = worker::Inputs {
             view: self.store.frozen_view(),
             identity: self.identity,
-            limits: self.limits,
+            limits: worker_limits,
             rules,
             model,
             generation: self.generation(),
@@ -960,9 +994,15 @@ impl ResidentRun {
             buckets: self.buckets(),
         };
         let traversal_started = std::time::Instant::now();
-        let dispatched = epoch::dispatch(inputs, active, options)?;
+        let dispatched = executor.dispatch(inputs, options)?;
         let traversal_micros =
             u64::try_from(traversal_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let chunk_micros: Vec<_> = dispatched
+            .chunks
+            .iter()
+            .map(|chunk| chunk.elapsed_micros)
+            .collect();
+        let worker_traversal_micros = chunk_micros.iter().sum();
         let reduction_started = std::time::Instant::now();
         let mut reduced = reduce::remap(
             dispatched.chunks,
@@ -972,6 +1012,9 @@ impl ResidentRun {
             self.limits.max_path,
             self.epoch_passes,
         )?;
+        let reduction_only_micros =
+            u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let prepare_started = std::time::Instant::now();
         let prepared = self.store.prepare_epoch(
             &reduced.updates,
             self.generation(),
@@ -1004,6 +1047,8 @@ impl ResidentRun {
         let peak_scratch_bytes = active * (reduced.scratch + epoch::STACK_BYTES);
         let reduction_micros =
             u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let prepare_micros =
+            u64::try_from(prepare_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let merge_bytes = prepared.scratch_bytes();
         let commit_started = std::time::Instant::now();
         self.store.commit(prepared)?;
@@ -1023,7 +1068,17 @@ impl ResidentRun {
             reduction_micros,
             traversal_micros,
             commit_micros,
+            reduction_only_micros,
+            prepare_micros,
+            atomic_commit_micros: commit_micros,
+            executor_init_micros: dispatched.executor_init_micros,
+            worker_init_micros: dispatched.worker_init_micros,
+            worker_traversal_micros,
+            queue_wait_micros: dispatched.queue_wait_micros,
+            worker_startups: dispatched.worker_startups,
+            cache_allocations: dispatched.cache_allocations,
             slowest_chunk_micros: reduced.slowest_chunk_micros,
+            chunk_micros,
             cache_hits: reduced.cache_hits,
             cache_misses: reduced.cache_misses,
             cache_evictions: reduced.cache_evictions,

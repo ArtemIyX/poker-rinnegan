@@ -5,11 +5,11 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -71,7 +71,17 @@ pub struct EpochReport {
     pub reduction_micros: u64,
     pub traversal_micros: u64,
     pub commit_micros: u64,
+    pub reduction_only_micros: u64,
+    pub prepare_micros: u64,
+    pub atomic_commit_micros: u64,
+    pub executor_init_micros: u64,
+    pub worker_init_micros: u64,
+    pub worker_traversal_micros: u64,
+    pub queue_wait_micros: u64,
+    pub worker_startups: usize,
+    pub cache_allocations: usize,
     pub slowest_chunk_micros: u64,
+    pub chunk_micros: Vec<u64>,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_evictions: u64,
@@ -83,6 +93,93 @@ pub struct EpochReport {
     pub peak_active_workers: usize,
     pub completion_order: Vec<usize>,
     pub delivery_order: Vec<usize>,
+}
+
+/// Execution variants differ only in thread and assignment-cache lifetime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkerVariant {
+    #[default]
+    W0,
+    W1,
+    W2,
+    W3,
+}
+
+/// Owns the bounded persistent executor. Thread and cache allocation happens
+/// only after the resident coordinator has admitted their full reservations.
+pub struct EpochExecutor {
+    variant: WorkerVariant,
+    active: usize,
+    aggregate_cache_bytes: Option<usize>,
+    pool: Option<rayon::ThreadPool>,
+    pool_threads: Vec<thread::JoinHandle<()>>,
+    caches: Vec<Option<AssignmentCache>>,
+    allocated_budget: Option<usize>,
+    cached_artifact: Option<[u8; 32]>,
+}
+
+impl EpochExecutor {
+    pub fn new(
+        variant: WorkerVariant,
+        active_workers: usize,
+        aggregate_cache_bytes: Option<usize>,
+    ) -> Result<Self, TrainError> {
+        if active_workers == 0 || active_workers > BENCHMARK_EPOCH_PASSES as usize / CHUNK_PASSES {
+            return Err(TrainError::Invalid("invalid R1 worker count"));
+        }
+        Ok(Self {
+            variant,
+            active: active_workers,
+            aggregate_cache_bytes,
+            pool: None,
+            pool_threads: Vec::new(),
+            caches: Vec::new(),
+            allocated_budget: None,
+            cached_artifact: None,
+        })
+    }
+
+    pub fn cache_bytes(&self, default_per_worker: usize) -> usize {
+        self.aggregate_cache_bytes
+            .map_or(default_per_worker, |budget| budget / self.active)
+    }
+
+    /// Idle stacks and caches remain charged to their usual ledger categories.
+    pub fn retained_stack_bytes(&self) -> usize {
+        self.pool_threads.len() * STACK_BYTES
+    }
+
+    pub fn retained_cache_bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .flatten()
+            .map(|cache| cache.stats().bytes)
+            .sum()
+    }
+
+    fn stop_pool(&mut self) {
+        drop(self.pool.take());
+        for handle in self.pool_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    pub(crate) fn validate_workers(&self, active: usize) -> Result<(), TrainError> {
+        if self.active != active {
+            return Err(TrainError::Invalid("executor worker count mismatch"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EpochExecutor {
+    fn drop(&mut self) {
+        self.stop_pool();
+    }
+}
+
+fn micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 type Message = Result<Chunk, TrainError>;
@@ -97,6 +194,7 @@ struct QueueDepth {
 struct QueueTelemetry {
     state: Mutex<QueueDepth>,
     ready: Condvar,
+    wait_micros: AtomicU64,
 }
 
 impl QueueTelemetry {
@@ -113,7 +211,10 @@ impl QueueTelemetry {
                 Err(TrySendError::Disconnected(_)) => return,
                 Err(TrySendError::Full(value)) => {
                     message = value;
+                    let started = Instant::now();
                     state = self.ready.wait(state).expect("queue telemetry");
+                    self.wait_micros
+                        .fetch_add(micros(started), Ordering::Relaxed);
                 }
             }
         }
@@ -152,103 +253,106 @@ pub(crate) struct DispatchResult {
     pub peak_active_workers: usize,
     pub completion_order: Vec<usize>,
     pub delivery_order: Vec<usize>,
+    pub executor_init_micros: u64,
+    pub worker_init_micros: u64,
+    pub queue_wait_micros: u64,
+    pub worker_startups: usize,
+    pub cache_allocations: usize,
 }
 
-pub(crate) fn dispatch(
-    inputs: Inputs<'_>,
-    active: usize,
-    options: EpochOptions,
-) -> Result<DispatchResult, TrainError> {
-    let logical_chunks = logical_chunks(inputs.epoch_passes)?;
-    if active == 0 || active > logical_chunks {
-        return Err(TrainError::Invalid("invalid R1 worker count"));
-    }
-    let cursor = AtomicUsize::new(0);
-    let cancel = AtomicBool::new(false);
-    let live_workers = AtomicUsize::new(0);
-    let peak_active_workers = AtomicUsize::new(0);
-    let queue = QueueTelemetry::default();
-    let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
-    let mut results = Vec::new();
-    results
-        .try_reserve_exact(logical_chunks)
-        .map_err(|_| TrainError::Limit("epoch chunk results"))?;
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut error = None;
-        for _ in 0..active {
-            let tx = sender.clone();
-            let cursor = &cursor;
-            let cancel = &cancel;
-            let queue = &queue;
-            let live_workers = &live_workers;
-            let peak_active_workers = &peak_active_workers;
-            let result =
-                thread::Builder::new()
-                    .stack_size(STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        let work = catch_unwind(AssertUnwindSafe(|| -> Result<(), TrainError> {
-                            let mut cache = AssignmentCache::new(inputs.limits.cache_bytes)?;
-                            while !cancel.load(Ordering::Acquire) {
-                                let claimed = cursor.fetch_add(1, Ordering::Relaxed);
-                                if claimed >= logical_chunks {
-                                    break;
-                                }
-                                let id = match options.delivery {
-                                    Delivery::Reversed => logical_chunks - 1 - claimed,
-                                    _ => claimed,
-                                };
-                                if options.panic_chunk == Some(id) {
-                                    panic!("injected epoch worker panic");
-                                }
-                                let live = live_workers.fetch_add(1, Ordering::AcqRel) + 1;
-                                peak_active_workers.fetch_max(live, Ordering::AcqRel);
-                                let result = worker::run_chunk(inputs, id, &mut cache, cancel);
-                                live_workers.fetch_sub(1, Ordering::AcqRel);
-                                let mut chunk = result?;
-                                if options.fail_chunk == Some(id) {
-                                    return Err(TrainError::Invalid(
-                                        "injected epoch worker failure",
-                                    ));
-                                }
-                                if options.stale_chunk == Some(id) {
-                                    chunk.generation = chunk.generation.wrapping_add(1);
-                                }
-                                if matches!(options.delivery, Delivery::Delayed) && id % 2 == 0 {
-                                    thread::sleep(Duration::from_millis(2));
-                                }
-                                queue.send(&tx, Ok(chunk));
-                            }
-                            Ok(())
-                        }));
-                        let failure = match work {
-                            Ok(Ok(())) => None,
-                            Ok(Err(error)) => Some(error),
-                            Err(_) => Some(TrainError::Invalid("epoch worker panicked")),
-                        };
-                        if let Some(error) = failure {
-                            cancel.store(true, Ordering::Release);
-                            queue.send(&tx, Err(error));
-                        }
-                    });
-            match result {
-                Ok(handle) => handles.push(handle),
-                Err(spawn_error) => {
-                    cancel.store(true, Ordering::Release);
-                    error = Some(TrainError::Io(spawn_error));
+#[derive(Default)]
+struct DispatchState {
+    cursor: AtomicUsize,
+    cancel: AtomicBool,
+    panicked: AtomicBool,
+    live_workers: AtomicUsize,
+    peak_active_workers: AtomicUsize,
+    queue: QueueTelemetry,
+    worker_init_micros: AtomicU64,
+    cache_allocations: AtomicUsize,
+}
+
+impl DispatchState {
+    fn run_worker(
+        &self,
+        inputs: Inputs<'_>,
+        logical_chunks: usize,
+        options: EpochOptions,
+        tx: SyncSender<Message>,
+        cache: &mut Option<AssignmentCache>,
+        retain: bool,
+    ) {
+        let work = catch_unwind(AssertUnwindSafe(|| -> Result<(), TrainError> {
+            let started = Instant::now();
+            let cache = match cache {
+                Some(cache) => {
+                    cache.begin_epoch(retain);
+                    cache
+                }
+                empty => {
+                    *empty = Some(AssignmentCache::new(inputs.limits.cache_bytes)?);
+                    self.cache_allocations.fetch_add(1, Ordering::Relaxed);
+                    empty.as_mut().expect("initialized assignment cache")
+                }
+            };
+            self.worker_init_micros
+                .fetch_add(micros(started), Ordering::Relaxed);
+            while !self.cancel.load(Ordering::Acquire) {
+                let claimed = self.cursor.fetch_add(1, Ordering::Relaxed);
+                if claimed >= logical_chunks {
                     break;
                 }
+                let id = match options.delivery {
+                    Delivery::Reversed => logical_chunks - 1 - claimed,
+                    _ => claimed,
+                };
+                if options.panic_chunk == Some(id) {
+                    panic!("injected epoch worker panic");
+                }
+                let live = self.live_workers.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak_active_workers.fetch_max(live, Ordering::AcqRel);
+                let result = worker::run_chunk(inputs, id, cache, &self.cancel);
+                self.live_workers.fetch_sub(1, Ordering::AcqRel);
+                let mut chunk = result?;
+                if options.fail_chunk == Some(id) {
+                    return Err(TrainError::Invalid("injected epoch worker failure"));
+                }
+                if options.stale_chunk == Some(id) {
+                    chunk.generation = chunk.generation.wrapping_add(1);
+                }
+                if matches!(options.delivery, Delivery::Delayed) && id % 2 == 0 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                self.queue.send(&tx, Ok(chunk));
             }
+            Ok(())
+        }));
+        let failure = match work {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                Some(TrainError::Invalid("epoch worker panicked"))
+            }
+        };
+        if let Some(error) = failure {
+            self.cancel.store(true, Ordering::Release);
+            self.queue.send(&tx, Err(error));
         }
-        drop(sender);
-        let mut received = 0;
-        let mut completion_order = Vec::with_capacity(logical_chunks);
-        while let Some(message) = queue.recv(&receiver) {
+    }
+
+    fn drain(
+        &self,
+        receiver: &mpsc::Receiver<Message>,
+        results: &mut Vec<Chunk>,
+        completion_order: &mut Vec<usize>,
+        error: &mut Option<TrainError>,
+    ) {
+        while let Some(message) = self.queue.recv(receiver) {
             match message {
                 Ok(chunk) => {
-                    received += 1;
                     completion_order.push(chunk.id);
-                    if received == 1
+                    if completion_order.len() == 1
                         && std::env::var("RINNEGAN_EPOCH_FAILPOINT").as_deref()
                             == Ok("after-first-result")
                     {
@@ -262,16 +366,128 @@ pub(crate) fn dispatch(
                     }
                 }
                 Err(worker_error) => {
-                    cancel.store(true, Ordering::Release);
+                    self.cancel.store(true, Ordering::Release);
                     if error.is_none() {
-                        error = Some(worker_error);
+                        *error = Some(worker_error);
                     }
                 }
             }
         }
-        for handle in handles {
-            if handle.join().is_err() && error.is_none() {
-                error = Some(TrainError::Invalid("epoch worker panicked"));
+    }
+}
+
+impl EpochExecutor {
+    pub(crate) fn dispatch(
+        &mut self,
+        inputs: Inputs<'_>,
+        options: EpochOptions,
+    ) -> Result<DispatchResult, TrainError> {
+        let logical_chunks = logical_chunks(inputs.epoch_passes)?;
+        if self.active > logical_chunks {
+            return Err(TrainError::Invalid("invalid R1 worker count"));
+        }
+        let state = DispatchState::default();
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        let mut results = Vec::new();
+        results
+            .try_reserve_exact(logical_chunks)
+            .map_err(|_| TrainError::Limit("epoch chunk results"))?;
+        let mut completion_order = Vec::with_capacity(logical_chunks);
+        let mut error = None;
+        let mut worker_startups = 0;
+        let mut executor_init_micros = 0;
+        if self.variant == WorkerVariant::W0 {
+            thread::scope(|scope| {
+                let started = Instant::now();
+                let mut handles = Vec::new();
+                for _ in 0..self.active {
+                    let tx = sender.clone();
+                    let state = &state;
+                    let result = thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(
+                        scope,
+                        move || {
+                            state.run_worker(inputs, logical_chunks, options, tx, &mut None, false);
+                        },
+                    );
+                    match result {
+                        Ok(handle) => {
+                            worker_startups += 1;
+                            handles.push(handle);
+                        }
+                        Err(spawn_error) => {
+                            state.cancel.store(true, Ordering::Release);
+                            error = Some(TrainError::Io(spawn_error));
+                            break;
+                        }
+                    }
+                }
+                executor_init_micros = micros(started);
+                drop(sender);
+                state.drain(&receiver, &mut results, &mut completion_order, &mut error);
+                for handle in handles {
+                    if handle.join().is_err() && error.is_none() {
+                        error = Some(TrainError::Invalid("epoch worker panicked"));
+                    }
+                }
+            });
+        } else {
+            if self.pool.is_none() {
+                let started = Instant::now();
+                let pool_threads = &mut self.pool_threads;
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(self.active)
+                    .stack_size(STACK_BYTES)
+                    .spawn_handler(|worker_thread| {
+                        let handle = thread::Builder::new()
+                            .stack_size(STACK_BYTES)
+                            .spawn(move || worker_thread.run())?;
+                        pool_threads.push(handle);
+                        Ok(())
+                    })
+                    .build();
+                match pool {
+                    Ok(pool) => self.pool = Some(pool),
+                    Err(_) => {
+                        self.stop_pool();
+                        return Err(TrainError::Invalid("cannot initialize epoch executor"));
+                    }
+                }
+                worker_startups = self.active;
+                executor_init_micros = micros(started);
+            }
+            if self.allocated_budget != Some(inputs.limits.cache_bytes) {
+                self.caches.clear();
+                self.caches.resize_with(self.active, || None);
+                self.allocated_budget = Some(inputs.limits.cache_bytes);
+            }
+            let artifact = inputs.model.identity();
+            let retain =
+                self.variant == WorkerVariant::W3 && self.cached_artifact == Some(artifact);
+            self.cached_artifact = Some(artifact);
+            // Keep the coordinating thread outside the pool so it can always
+            // drain the bounded queue, including with a one-thread executor.
+            self.pool
+                .as_ref()
+                .expect("initialized executor")
+                .in_place_scope(|scope| {
+                    for cache in &mut self.caches {
+                        let tx = sender.clone();
+                        let state = &state;
+                        scope.spawn(move |_| {
+                            state.run_worker(inputs, logical_chunks, options, tx, cache, retain);
+                        });
+                    }
+                    drop(sender);
+                    state.drain(&receiver, &mut results, &mut completion_order, &mut error);
+                });
+            let panicked = state.panicked.load(Ordering::Acquire);
+            if panicked {
+                // All scoped jobs are joined. A panic may have interrupted cache
+                // mutation, so discard those tables and rebuild the pool on retry.
+                self.stop_pool();
+            }
+            if panicked || self.variant == WorkerVariant::W1 {
+                self.caches.iter_mut().for_each(|cache| *cache = None);
             }
         }
         if let Some(error) = error {
@@ -285,12 +501,17 @@ pub(crate) fn dispatch(
         let delivery_order = results.iter().map(|chunk| chunk.id).collect();
         Ok(DispatchResult {
             chunks: results,
-            max_queue_depth: queue.peak(),
-            peak_active_workers: peak_active_workers.load(Ordering::Acquire),
+            max_queue_depth: state.queue.peak(),
+            peak_active_workers: state.peak_active_workers.load(Ordering::Acquire),
             completion_order,
             delivery_order,
+            executor_init_micros,
+            worker_init_micros: state.worker_init_micros.load(Ordering::Relaxed),
+            queue_wait_micros: state.queue.wait_micros.load(Ordering::Relaxed),
+            worker_startups,
+            cache_allocations: state.cache_allocations.load(Ordering::Relaxed),
         })
-    })
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 blake3.workspace = true
+rayon = "1.10"
 rinnegan-abstraction = { path = "../abstraction" }
 rinnegan-cards = { path = "../cards" }
 rinnegan-cfr = { path = "../cfr" }

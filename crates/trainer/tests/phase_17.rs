@@ -8,7 +8,7 @@ use rinnegan_store::ResidentLimits;
 use rinnegan_trainer::{
     RunIdentity, RunLimits, SerialRun,
     adapter::reference_rules,
-    epoch::{Delivery, EPOCH_PASSES, EpochOptions},
+    epoch::{Delivery, EPOCH_PASSES, EpochExecutor, EpochOptions, WorkerVariant},
     resident::ResidentRun,
 };
 use serde_json::json;
@@ -244,6 +244,132 @@ fn worker_abort() {
         "PHASE17_WORKER_ABORT={}",
         json!({"prior_digest":digest,"retry_digest":retry_digest,"final_digest":run.logical_digest().unwrap(),"capacity_refused":true,"next_pass":288})
     );
+}
+
+#[test]
+fn pool_epoch_isolation() {
+    let (rules, model, identity, limits) = fixture();
+    let resident_limits = ResidentLimits::micro_r1();
+    let mut baseline = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        let report = baseline.run_epoch(rules, model, 1).unwrap();
+        expected.push((report.trace_digests, baseline.expand_reference().unwrap()));
+    }
+    for variant in [WorkerVariant::W1, WorkerVariant::W2, WorkerVariant::W3] {
+        for workers in [1, 8, 16] {
+            let mut run = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+            let budget = 32 << 10;
+            let mut executor = EpochExecutor::new(variant, workers, Some(budget)).unwrap();
+            let first = run
+                .run_epoch_with_executor(rules, model, workers, &mut executor)
+                .unwrap();
+            assert_eq!(first.worker_startups, workers);
+            assert_eq!(first.cache_allocations, workers);
+            assert_eq!(first.trace_digests, expected[0].0);
+            compare(&expected[0].1, &run);
+            assert_eq!(
+                executor.retained_stack_bytes(),
+                workers * rinnegan_trainer::epoch::STACK_BYTES
+            );
+            assert!(executor.retained_cache_bytes() <= budget);
+
+            let second = run
+                .run_epoch_with_executor_options(
+                    rules,
+                    model,
+                    workers,
+                    &mut executor,
+                    EpochOptions {
+                        delivery: Delivery::Reversed,
+                        ..EpochOptions::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(second.worker_startups, 0);
+            assert_eq!(
+                second.cache_allocations,
+                if variant == WorkerVariant::W1 {
+                    workers
+                } else {
+                    0
+                }
+            );
+            assert_eq!(second.trace_digests, expected[1].0);
+            assert_eq!(second.delivery_order, (0..16).rev().collect::<Vec<_>>());
+            assert!((1..=2).contains(&second.max_queue_depth));
+            compare(&expected[1].1, &run);
+
+            let digest = run.logical_digest().unwrap();
+            let metadata = run.checkpoint_metadata().unwrap();
+            for options in [
+                EpochOptions {
+                    fail_chunk: Some(15),
+                    ..EpochOptions::default()
+                },
+                EpochOptions {
+                    stale_chunk: Some(15),
+                    ..EpochOptions::default()
+                },
+                EpochOptions {
+                    panic_chunk: Some(15),
+                    ..EpochOptions::default()
+                },
+            ] {
+                assert!(
+                    run.run_epoch_with_executor_options(
+                        rules,
+                        model,
+                        workers,
+                        &mut executor,
+                        options,
+                    )
+                    .is_err()
+                );
+                assert_eq!(run.logical_digest().unwrap(), digest);
+                assert_eq!(run.checkpoint_metadata().unwrap(), metadata);
+            }
+            assert_eq!(executor.retained_stack_bytes(), 0);
+            assert_eq!(executor.retained_cache_bytes(), 0);
+            let retry = run
+                .run_epoch_with_executor(rules, model, workers, &mut executor)
+                .unwrap();
+            assert_eq!(retry.worker_startups, workers);
+            assert_eq!(retry.trace_digests, expected[2].0);
+            compare(&expected[2].1, &run);
+        }
+    }
+}
+
+#[test]
+fn cache_budget_parity() {
+    let (rules, model, identity, limits) = fixture();
+    let resident_limits = ResidentLimits::micro_r1();
+    let mut baseline = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..3 {
+        let report = baseline.run_epoch(rules, model, 1).unwrap();
+        expected.push((report.trace_digests, baseline.expand_reference().unwrap()));
+    }
+    let one_slot = AssignmentCache::slot_bytes();
+    for budget in [0, one_slot, 32 << 10] {
+        let mut run = ResidentRun::new_r1(identity, limits, resident_limits).unwrap();
+        let mut executor = EpochExecutor::new(WorkerVariant::W3, 1, Some(budget)).unwrap();
+        for (traces, reference) in &expected {
+            let report = run
+                .run_epoch_with_executor(rules, model, 1, &mut executor)
+                .unwrap();
+            assert_eq!(&report.trace_digests, traces);
+            compare(reference, &run);
+            if budget == 0 {
+                assert_eq!(report.cache_hits + report.deal_cache_hits, 0);
+                assert_eq!(executor.retained_cache_bytes(), 0);
+            } else if budget == one_slot {
+                assert!(report.cache_evictions > 0);
+            }
+            assert!(executor.retained_cache_bytes() <= budget);
+        }
+    }
 }
 
 #[test]

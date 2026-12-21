@@ -98,6 +98,21 @@ impl AssignmentCache {
         self.stats
     }
 
+    /// Begin an epoch with fresh telemetry and no deal-local entries. The
+    /// bounded table may retain pure, artifact-keyed assignments across epochs.
+    pub fn begin_epoch(&mut self, retain: bool) {
+        self.clear_deal();
+        if !retain {
+            self.table.fill(None);
+            self.len = 0;
+            self.next_evict = 0;
+        }
+        self.stats = CacheStats {
+            bytes: self.stats.bytes,
+            ..CacheStats::default()
+        };
+    }
+
     /// Call when beginning a new sampled deal or changing the acting hand.
     pub fn clear_deal(&mut self) {
         self.deal.fill(None);
