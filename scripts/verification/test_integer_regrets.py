@@ -224,6 +224,63 @@ class QualificationLogicTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ir.first_divergent_action(arm("short", [a]), equal)
 
+    def test_calibration_uses_probe_seed_and_separate_visit_receipt(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            experiment = object.__new__(ir.Experiment)
+            experiment.sources = {ir.STARTS[1]: root / "frozen"}
+            experiment.path = root
+            arm = {"identity": ir.key("train", 4, 17, 96, 100032, "empty"), "run": str(root / "arm")}
+            frozen = {"policy": "frozen.bin", "policy_sha256": "frozen"}
+            policy = {"policy": "focal.bin", "policy_sha256": "focal"}
+            captured = {}
+            def command(label, args, cwd):
+                captured["args"] = args
+                for flag in ("--output", "--visit-output"):
+                    Path(args[args.index(flag) + 1]).write_text("evidence", encoding="utf-8")
+                return {"status": "ok"}, {"exit": 0}
+            experiment.q = type("Q", (), {"path": root, "command": staticmethod(command)})()
+            def execute(identity, operation):
+                captured["identity"] = identity
+                return operation("calibration")
+            experiment.execute = execute
+            result = experiment.evaluate(arm, frozen, policy, calibration=True)
+            self.assertEqual(captured["identity"]["stage"], "calibration-arm")
+            self.assertEqual(captured["args"][captured["args"].index("--seed") + 1], ir.PROBE_SEEDS[17])
+            self.assertEqual(result["visits_sha256"], v.sha256(Path(result["visits"])))
+
+    def test_equal_byte_memory_is_resource_only(self):
+        with tempfile.TemporaryDirectory() as work:
+            experiment = object.__new__(ir.Experiment)
+            experiment.path = Path(work)
+            experiment.geometry = {"payload_slots": 100, "slots_per_shard": 25}
+            state = {"store": {"allocated": {"payload": 800, "index": 400}},
+                     "peak_category_charge": {"payload": 800, "index": 400}, "forecast": {"admitted": True}}
+            reference = {"state": state}
+            with patch.object(experiment, "train", return_value={"status": "ok", "state": state}) as train:
+                result = experiment.equal_byte_memory(reference, 1)
+            train.assert_called_once_with(1, ir.CALIBRATION, ir.HORIZONS[0],
+                                          geometry={"payload_slots": 200, "slots_per_shard": 25},
+                                          stage="equal-byte-memory")
+            self.assertTrue(result["resource_only"])
+            self.assertTrue(result["equal_byte_payload_verified"])
+            self.assertEqual(result["forecast"], {"admitted": True})
+            self.assertEqual(result["expanded_i32_peak_category_charge"]["index"], 400)
+            self.assertTrue((Path(work) / "memory-s1-equal-byte.json").is_file())
+
+    def test_calibration_coverage_preserves_unseen_and_forced_counts(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(ir, "BLOCKS", 2):
+            path = Path(work) / "blocks.jsonl"
+            focal = [dict(exact=3, unseen_history=2, unseen_bucket=1, forced=4)] * 4
+            opponent = [dict(exact=0, unseen_history=0, unseen_bucket=0, forced=1)] * 4
+            records = [dict(block=index, focal_coverage=focal, opponent_coverage=opponent) for index in range(2)]
+            path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+            stats = ir.aggregate_coverage({"blocks": str(path), "blocks_sha256": v.sha256(path)})
+            self.assertEqual(stats["focal_coverage"][0], dict(exact=6, unseen_history=4,
+                                                              unseen_bucket=2, forced=8,
+                                                              exact_rate=0.5))
+            self.assertIsNone(stats["opponent_coverage"][3]["exact_rate"])
+
     def test_refusals_are_retained_without_overwriting_success(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

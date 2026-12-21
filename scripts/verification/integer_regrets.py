@@ -521,10 +521,10 @@ class Experiment:
         print(label, record["status"], flush=True)
         return record
 
-    def train(self, scale, seed, horizon, previous=None, *, trace=False, geometry=None):
+    def train(self, scale, seed, horizon, previous=None, *, trace=False, geometry=None, stage=None):
         geometry = geometry or self.geometry
         prior_source = manifest_digest(Path(previous["run"])) if previous else "empty"
-        identity = key("trace" if trace else "train", scale, seed, 96, horizon, prior_source,
+        identity = key(stage or ("trace" if trace else "train"), scale, seed, 96, horizon, prior_source,
                        geometry=geometry)
 
         def operation(label):
@@ -740,10 +740,14 @@ class Experiment:
 
         return self.execute(identity, operation)
 
-    def evaluate(self, arm, frozen, policy):
+    def evaluate(self, arm, frozen, policy, *, calibration=False):
         scale, seed, horizon = (arm["identity"][name] for name in ("scale", "seed", "horizon"))
-        identity = key("utility-arm", scale, seed, 96, horizon, policy["policy_sha256"],
-                       opponent=frozen["policy_sha256"], evaluation_seed=EVALUATION_SEEDS[seed], blocks=BLOCKS,
+        if calibration and seed != CALIBRATION:
+            raise RuntimeError("calibration sampling requires training seed 17")
+        evaluation_seed = PROBE_SEEDS[seed] if calibration else EVALUATION_SEEDS[seed]
+        stage = "calibration-arm" if calibration else "utility-arm"
+        identity = key(stage, scale, seed, 96, horizon, policy["policy_sha256"],
+                       opponent=frozen["policy_sha256"], evaluation_seed=evaluation_seed, blocks=BLOCKS,
                        visit_trace=True)
 
         def operation(label):
@@ -752,7 +756,7 @@ class Experiment:
             state, command = self.q.command(label, ("policy-evaluate", "--config",
                 Path(arm["run"]) / "config/micro-r0.toml", "--opponent-config",
                 self.sources[STARTS[1]] / "config/micro-r0.toml", "--focal", policy["policy"],
-                "--opponent", frozen["policy"], "--seed", EVALUATION_SEEDS[seed], "--blocks", BLOCKS,
+                "--opponent", frozen["policy"], "--seed", evaluation_seed, "--blocks", BLOCKS,
                 "--output", output, "--visit-output", visits), self.path)
             if command["exit"] != 0:
                 return dict(status=refusal_status(state), state=state, command=command)
@@ -762,6 +766,47 @@ class Experiment:
                         visits=str(visits), visits_sha256=v.sha256(visits), state=state, command=command)
 
         return self.execute(identity, operation)
+
+    def calibration_pair(self, reference, candidate, scale, horizon):
+        identity = key("calibration-sampling", scale, CALIBRATION, 96, horizon, reference["visits_sha256"],
+                       candidate_visits=candidate["visits_sha256"], reference_blocks=reference["blocks_sha256"],
+                       candidate_blocks=candidate["blocks_sha256"], evaluation_seed=PROBE_SEEDS[CALIBRATION],
+                       blocks=BLOCKS)
+
+        def operation(label):
+            differences = paired_differences(reference, candidate)
+            paired = dict(status="ok", calibration_only=True, mean_mbb_descriptive=statistics.mean(differences),
+                          first_divergent_action=first_divergent_action(reference, candidate),
+                          reference_coverage=aggregate_coverage(reference),
+                          candidate_coverage=aggregate_coverage(candidate))
+            return paired
+
+        observation = self.execute(identity, operation)
+        write_json(self.path / f"calibration-s{scale}-sampling.json", observation)
+        return observation
+
+    def equal_byte_memory(self, reference, scale, *, equal_slot=None):
+        geometry = dict(self.geometry)
+        geometry["payload_slots"] *= 2
+        expanded = self.train(scale, CALIBRATION, HORIZONS[0], geometry=geometry, stage="equal-byte-memory")
+        report = dict(expanded, resource_only=True,
+                      f64_geometry=self.geometry, expanded_i32_geometry=geometry)
+        if expanded["status"] == "ok":
+            expected = reference["state"]["store"]["allocated"]["payload"]
+            actual = expanded["state"]["store"]["allocated"]["payload"]
+            report.update(equal_byte_payload_verified=actual == expected,
+                          f64_payload_bytes=expected, expanded_i32_payload_bytes=actual,
+                          f64_allocated=reference["state"]["store"]["allocated"],
+                          f64_peak_category_charge=reference["state"]["peak_category_charge"],
+                          expanded_i32_allocated=expanded["state"]["store"]["allocated"],
+                          expanded_i32_peak_category_charge=expanded["state"]["peak_category_charge"],
+                          forecast=expanded["state"].get("forecast"))
+            if equal_slot and equal_slot["status"] == "ok":
+                v.require_matching(exact_boundary(expanded["state"]), exact_boundary(equal_slot["state"]),
+                                   "same-format learning state at equal byte geometry")
+                report["same_format_equal_slot_parity"] = True
+        write_json(self.path / f"memory-s{scale}-equal-byte.json", report)
+        return report
 
     def performance(self, scale, start, source, workers, mode, repetition):
         epochs = SUSTAINED if mode == "sustained" else WARMUP + TIMED
@@ -892,8 +937,13 @@ class Experiment:
         if phase == "calibration":
             return
         reference = self.train(0, CALIBRATION, HORIZONS[0])
+        calibration_reference = reference
+        equal_byte = None
+        if phase == "all" and candidates and reference["status"] == "ok":
+            equal_byte = self.equal_byte_memory(reference, min(candidates))
         frozen = self.frozen_policy()
         survivors = []
+        calibration_arms = {}
         if reference["status"] != "ok" or frozen["status"] != "ok":
             return
         reference_policy = self.export(reference)
@@ -902,8 +952,10 @@ class Experiment:
         probe = self.probes(reference, frozen, reference_policy)
         if probe["status"] != "ok":
             return
+        reference_eval = self.evaluate(reference, frozen, reference_policy, calibration=True)
         for scale in candidates:
             arm = self.train(scale, CALIBRATION, HORIZONS[0])
+            calibration_arms[scale] = arm
             if arm["status"] == "ok":
                 ref_bytes = reference["state"]["store"]["allocated"]["payload"]
                 int_bytes = arm["state"]["store"]["allocated"]["payload"]
@@ -913,6 +965,13 @@ class Experiment:
                 comparison = self.drift(reference, arm, probe)
                 if memory["status"] == "ok" and comparison["status"] == "ok" and comparison["gate"].get("admitted"):
                     survivors.append(scale)
+                policy = self.export(arm)
+                if policy["status"] == "ok":
+                    evaluation = self.evaluate(arm, frozen, policy, calibration=True)
+                    if reference_eval["status"] == "ok" and evaluation["status"] == "ok":
+                        self.calibration_pair(reference_eval, evaluation, scale, HORIZONS[0])
+        if equal_byte and equal_byte["status"] == "ok":
+            self.equal_byte_memory(reference, min(candidates), equal_slot=calibration_arms.get(min(candidates)))
         if phase == "pilot" or not survivors:
             return
         previous = {}
@@ -976,15 +1035,7 @@ class Experiment:
         if not survivors or phase != "all":
             return
         scale = min(survivors)
-        equal_byte_geometry = dict(self.geometry)
-        equal_byte_geometry["payload_slots"] *= 2
-        expanded = self.train(scale, CALIBRATION, HORIZONS[0], geometry=equal_byte_geometry)
-        if expanded["status"] == "ok":
-            expected = reference["state"]["store"]["allocated"]["payload"]
-            actual = expanded["state"]["store"]["allocated"]["payload"]
-            expanded = dict(expanded, equal_byte_payload_verified=actual == expected,
-                            f64_payload_bytes=expected, expanded_i32_payload_bytes=actual)
-        write_json(self.path / f"memory-s{scale}-equal-byte.json", expanded)
+        self.equal_byte_memory(calibration_reference, scale, equal_slot=calibration_arms.get(scale))
         for repetition in range(1, 4):
             formats = (0, scale) if repetition % 2 else (scale, 0)
             for start in STARTS:
@@ -1008,6 +1059,37 @@ def first_divergent_action(reference, candidate):
             if any(record_a[field] != record_b[field] for field in fields):
                 return {"visit_index": index, "reference": record_a, "candidate": record_b}
     return None
+
+
+def aggregate_coverage(arm):
+    path = Path(arm["blocks"])
+    v.require_matching(v.sha256(path), arm["blocks_sha256"], "immutable coverage blocks")
+    categories = ("exact", "unseen_history", "unseen_bucket", "forced")
+    roles = ("focal_coverage", "opponent_coverage")
+    coverage = {role: [{name: 0 for name in categories} for _ in range(4)] for role in roles}
+    count = 0
+    with path.open(encoding="utf-8") as stream:
+        for index, line in enumerate(stream):
+            block = json.loads(line)
+            if block["block"] != index:
+                raise RuntimeError("invalid coverage block order")
+            count += 1
+            for role in roles:
+                if len(block[role]) != 4:
+                    raise RuntimeError("invalid coverage street count")
+                for target, row in zip(coverage[role], block[role]):
+                    for name in categories:
+                        value = row[name]
+                        if type(value) is not int or value < 0:
+                            raise RuntimeError("invalid coverage count")
+                        target[name] += value
+    if count != BLOCKS:
+        raise RuntimeError("incomplete coverage blocks")
+    for rows in coverage.values():
+        for row in rows:
+            nonforced = row["exact"] + row["unseen_history"] + row["unseen_bucket"]
+            row["exact_rate"] = row["exact"] / nonforced if nonforced else None
+    return coverage
 
 
 def paired_differences(reference, candidate):
