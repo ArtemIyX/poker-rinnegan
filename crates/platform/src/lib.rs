@@ -249,6 +249,8 @@ mod native {
 
 pub use native::{Affinity, pin_current, sample};
 
+pub mod rank_masks;
+
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;

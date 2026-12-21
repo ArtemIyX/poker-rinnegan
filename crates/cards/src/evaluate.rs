@@ -77,7 +77,18 @@ pub fn best_seven_direct(cards: [Card; 7]) -> Result<HandRank, CardError> {
         }
     }
 
-    let rank = if quads != 0 {
+    Ok(finish_rank(ranks, flush, quads, trips, pairs, pair_count))
+}
+
+fn finish_rank(
+    ranks: u16,
+    flush: Option<u16>,
+    quads: u8,
+    trips: u8,
+    pairs: [u8; 3],
+    pair_count: usize,
+) -> HandRank {
+    if quads != 0 {
         let kicker = top_ranks::<1>(ranks & !rank_bit(quads))[0];
         HandRank::new(HandCategory::FourOfAKind, [quads, kicker, 0, 0, 0])
     } else if trips != 0 && pair_count != 0 {
@@ -99,8 +110,148 @@ pub fn best_seven_direct(cards: [Card; 7]) -> Result<HandRank, CardError> {
         HandRank::new(HandCategory::OnePair, [pair, first, second, third, 0])
     } else {
         HandRank::new(HandCategory::HighCard, top_ranks::<5>(ranks))
-    };
-    Ok(rank)
+    }
+}
+
+/// A verified common five-card board for independent opponent evaluations.
+pub struct PreparedBoard {
+    physical: u64,
+    occurrence: [u32; 4],
+    suits: [u16; 4],
+}
+
+impl PreparedBoard {
+    pub fn new(board: [Card; 5]) -> Result<Self, CardError> {
+        validate_unique(&board)?;
+        let mut result = Self {
+            physical: 0,
+            occurrence: [0; 4],
+            suits: [0; 4],
+        };
+        for card in board {
+            let bit = 1u32 << card.rank();
+            let [one, two, three, four] = result.occurrence;
+            result.occurrence = [
+                one | bit,
+                two | (one & bit),
+                three | (two & bit),
+                four | (three & bit),
+            ];
+            result.suits[usize::from(card.suit())] |= bit as u16;
+            result.physical |= 1u64 << card.id();
+        }
+        Ok(result)
+    }
+
+    /// The batch has fixed stack storage for all lanes. For an incomplete
+    /// batch, repeat a valid holding in the unused lanes and ignore its rank.
+    pub fn rank_batch(
+        &self,
+        holdings: &[[Card; 2]; crate::EQUITY_BATCH_LANES],
+        kernel: crate::EquityKernel,
+    ) -> Result<[HandRank; crate::EQUITY_BATCH_LANES], CardError> {
+        let mut first = [0; crate::EQUITY_BATCH_LANES];
+        let mut second = first;
+        for (lane, [a, b]) in holdings.iter().copied().enumerate() {
+            if self.physical & (1u64 << a.id()) != 0 {
+                return Err(CardError::DuplicateCard(a.id()));
+            }
+            if a == b || self.physical & (1u64 << b.id()) != 0 {
+                return Err(CardError::DuplicateCard(b.id()));
+            }
+            first[lane] = 1u32 << a.rank();
+            second[lane] = 1u32 << b.rank();
+        }
+        let masks = kernel.calculate(self.occurrence, &first, &second);
+        Ok(std::array::from_fn(|lane| {
+            let mut suits = self.suits;
+            suits[usize::from(holdings[lane][0].suit())] |= first[lane] as u16;
+            suits[usize::from(holdings[lane][1].suit())] |= second[lane] as u16;
+            let flush = suits.into_iter().find(|suit| suit.count_ones() >= 5);
+            if let Some(high) = flush.and_then(mask_straight_high) {
+                return HandRank::new(HandCategory::StraightFlush, [high, 0, 0, 0, 0]);
+            }
+            let highest = |mask: u32| {
+                if mask == 0 {
+                    0
+                } else {
+                    (u32::BITS + 1 - mask.leading_zeros()) as u8
+                }
+            };
+            let quads = highest(masks.four[lane]);
+            let trips = highest(masks.three[lane] & !masks.four[lane]);
+            let mut pair_mask = masks.two[lane] & !masks.four[lane];
+            if trips != 0 {
+                pair_mask &= !u32::from(rank_bit(trips));
+            }
+            let pair_count = pair_mask.count_ones() as usize;
+            let mut pairs = [0; 3];
+            for pair in pairs.iter_mut().take(pair_count) {
+                *pair = highest(pair_mask);
+                pair_mask &= !u32::from(rank_bit(*pair));
+            }
+            finish_rank(
+                masks.one[lane] as u16,
+                flush,
+                quads,
+                trips,
+                pairs,
+                pair_count,
+            )
+        }))
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_batches_match_scalar_on_odd_tails_and_varied_hands() {
+        let card = |id| Card::try_from(id).unwrap();
+        let boards = [
+            [0, 4, 8, 12, 16], // suited straight
+            [0, 1, 2, 4, 5],   // full house and quads
+            [48, 0, 4, 8, 12], // wheel
+            [0, 5, 14, 23, 36],
+            [44, 45, 37, 39, 50],
+        ];
+        for ids in boards {
+            let board = ids.map(card);
+            let prepared = PreparedBoard::new(board).unwrap();
+            let remaining: Vec<Card> = (0..52).map(card).filter(|c| !board.contains(c)).collect();
+            let holdings: Vec<[Card; 2]> = remaining
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| remaining[i + 1..].iter().map(move |b| [*a, *b]))
+                .collect();
+            for batch in holdings.chunks(crate::EQUITY_BATCH_LANES) {
+                let mut padded = [batch[0]; crate::EQUITY_BATCH_LANES];
+                padded[..batch.len()].copy_from_slice(batch);
+                for name in ["portable", "avx2", "avx512"] {
+                    if let Some(kernel) = crate::EquityKernel::select(name) {
+                        let ranks = prepared.rank_batch(&padded, kernel).unwrap();
+                        for (&[a, b], rank) in batch.iter().zip(ranks) {
+                            assert_eq!(
+                                rank,
+                                best_seven_direct([
+                                    a, b, board[0], board[1], board[2], board[3], board[4]
+                                ])
+                                .unwrap(),
+                                "{name} {ids:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            let invalid = [[board[0], remaining[0]]; crate::EQUITY_BATCH_LANES];
+            assert!(
+                prepared
+                    .rank_batch(&invalid, crate::EquityKernel::select("portable").unwrap())
+                    .is_err()
+            );
+        }
+    }
 }
 
 fn rank_bit(rank: u8) -> u16 {

@@ -2,7 +2,10 @@
 
 use std::cmp::Ordering;
 
-use rinnegan_cards::{Card, CardError, HandRank, Stream, best_seven_direct};
+use rinnegan_cards::{
+    Card, CardError, EQUITY_BATCH_LANES, EquityKernel, HandRank, PreparedBoard, Stream,
+    best_seven_direct,
+};
 use rinnegan_game::Street;
 use thiserror::Error;
 
@@ -52,6 +55,8 @@ pub enum FeatureError {
     Preflop,
     #[error("exact river equity requires five visible board cards")]
     NotRiver,
+    #[error("requested equity kernel is invalid or unsupported by CPU/OS")]
+    UnsupportedKernel,
     #[error("equity must be finite and in [0, 1]")]
     InvalidEquity,
     #[error(transparent)]
@@ -137,14 +142,46 @@ fn completed_hand(hole: [Card; 2], board: [Card; 5]) -> [Card; 7] {
     ]
 }
 
+/// Execution-only selection, checked once per process before any batch enters
+/// a SIMD target-feature function. Absent selection retains the original evaluator.
+pub fn selected_equity_kernel() -> Result<Option<EquityKernel>, FeatureError> {
+    static KERNEL: std::sync::OnceLock<Result<Option<EquityKernel>, ()>> =
+        std::sync::OnceLock::new();
+    (*KERNEL.get_or_init(|| match std::env::var("RINNEGAN_EQUITY_KERNEL") {
+        Ok(name) => EquityKernel::select(&name).map(Some).ok_or(()),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(()),
+    }))
+    .map_err(|()| FeatureError::UnsupportedKernel)
+}
+
 fn sampled_board_equity(
     hole: [Card; 2],
     board: [Card; 5],
     opponent_deck: &[Card],
     stream: &mut Stream,
     samples: usize,
+    kernel: Option<EquityKernel>,
 ) -> Result<EquityCounts, FeatureError> {
     let hero = best_seven_direct(completed_hand(hole, board))?;
+    if let Some(kernel) = kernel {
+        let board = PreparedBoard::new(board)?;
+        let mut counts = EquityCounts::default();
+        let mut holdings = [hole; EQUITY_BATCH_LANES];
+        let mut remaining = samples;
+        while remaining != 0 {
+            let count = remaining.min(EQUITY_BATCH_LANES);
+            for holding in &mut holdings[..count] {
+                let [first, second] = draw_pair(stream, opponent_deck.len());
+                *holding = [opponent_deck[first], opponent_deck[second]];
+            }
+            for rank in &board.rank_batch(&holdings, kernel)?[..count] {
+                counts.observe(hero, *rank);
+            }
+            remaining -= count;
+        }
+        return Ok(counts);
+    }
     let mut hand = completed_hand(hole, board);
     let mut counts = EquityCounts::default();
     for _ in 0..samples {
@@ -165,6 +202,31 @@ pub fn river_equity(input: &CardInput) -> Result<EquityCounts, FeatureError> {
     let board: [Card; 5] = input.board().try_into().expect("checked river input");
     let (deck, len) = unseen(input);
     let hero = best_seven_direct(completed_hand(input.hole_cards(), board))?;
+    if let Some(kernel) = selected_equity_kernel()? {
+        let board = PreparedBoard::new(board)?;
+        let mut holdings = [input.hole_cards(); EQUITY_BATCH_LANES];
+        let mut counts = EquityCounts::default();
+        let mut cursor = 0;
+        for first in 0..len {
+            for &second in &deck[first + 1..len] {
+                holdings[cursor] = [deck[first], second];
+                cursor += 1;
+                if cursor == EQUITY_BATCH_LANES {
+                    for rank in board.rank_batch(&holdings, kernel)? {
+                        counts.observe(hero, rank);
+                    }
+                    cursor = 0;
+                }
+            }
+        }
+        if cursor != 0 {
+            for rank in &board.rank_batch(&holdings, kernel)?[..cursor] {
+                counts.observe(hero, *rank);
+            }
+        }
+        debug_assert_eq!(counts.trials(), 990);
+        return Ok(counts);
+    }
     let mut hand = completed_hand(input.hole_cards(), board);
     let mut counts = EquityCounts::default();
     for first in 0..len {
@@ -190,6 +252,7 @@ fn potential(
         Street::River => return Ok(vec![river_equity(input)?.equity()]),
         Street::Flop | Street::Turn => {}
     }
+    let kernel = selected_equity_kernel()?;
     let (deck, len) = unseen(input);
     let hole = input.hole_cards();
     let mut board = [hole[0]; 5];
@@ -235,6 +298,7 @@ fn potential(
                     &opponent_deck,
                     &mut stream,
                     opponent_samples,
+                    kernel,
                 )?;
                 histogram[counts.bin()] += 1;
             }
@@ -251,6 +315,7 @@ fn potential(
                     &opponent_deck,
                     &mut stream,
                     opponent_samples,
+                    kernel,
                 )?;
                 histogram[counts.bin()] += 1;
             }
@@ -286,6 +351,37 @@ pub fn feature_large(key: CanonicalKey, seed: u64) -> Result<Vec<f64>, FeatureEr
 mod tests {
     use super::*;
     use crate::corpus::build_corpus;
+
+    #[test]
+    fn batch_equity_preserves_draw_order_and_counts() {
+        let card = |id| Card::try_from(id).unwrap();
+        let hole = [card(0), card(7)];
+        let board = [card(10), card(19), card(28), card(35), card(42)];
+        let deck: Vec<_> = (0..52)
+            .map(card)
+            .filter(|c| !hole.contains(c) && !board.contains(c))
+            .collect();
+        for samples in [1, 15, 16, 17, 64, 65] {
+            let mut reference = domain_stream("batch-equivalence", 17, b"recorded-pairs");
+            let expected =
+                sampled_board_equity(hole, board, &deck, &mut reference, samples, None).unwrap();
+            for name in ["portable", "avx2", "avx512"] {
+                if let Some(kernel) = EquityKernel::select(name) {
+                    let mut stream = domain_stream("batch-equivalence", 17, b"recorded-pairs");
+                    let actual = sampled_board_equity(
+                        hole,
+                        board,
+                        &deck,
+                        &mut stream,
+                        samples,
+                        Some(kernel),
+                    )
+                    .unwrap();
+                    assert_eq!(actual, expected, "{name} {samples}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_equity_bin_boundaries() {

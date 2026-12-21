@@ -8,6 +8,7 @@ rust-version.workspace = true
 blake3.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
+rinnegan-platform = { path = "../platform" }
 serde.workspace = true
 thiserror.workspace = true
 

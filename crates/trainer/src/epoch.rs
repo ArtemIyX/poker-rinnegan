@@ -168,6 +168,8 @@ impl EpochExecutor {
             Err(_) => return Err(TrainError::Invalid("invalid worker CPU list")),
         };
         let profile_workers = std::env::var("RINNEGAN_WORKER_PROFILE").as_deref() == Ok("1");
+        rinnegan_abstraction::features::selected_equity_kernel()
+            .map_err(rinnegan_abstraction::artifact::ArtifactError::from)?;
         if (placement.is_some() || profile_workers) && variant != WorkerVariant::W2 {
             return Err(TrainError::Invalid(
                 "worker placement and profiling require W2",

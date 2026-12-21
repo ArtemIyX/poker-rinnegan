@@ -402,6 +402,7 @@ dependencies = [
  "blake3",
  "rand_chacha",
  "rand_core",
+ "rinnegan-platform",
  "serde",
  "serde_json",
  "thiserror",
