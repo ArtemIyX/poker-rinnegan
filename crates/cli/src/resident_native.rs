@@ -1622,7 +1622,7 @@ fn execute(
                 diagnostic["report"] = step_report;
                 let path = directory.join(format!("diagnostics/pass-{pass:06}.json"));
                 let path = match fs::symlink_metadata(&path) {
-                    Ok(_) => {
+                    Ok(_) if config.is_r1() => {
                         // An interrupted publication may leave an observation
                         // for an epoch that must be replayed. Learning state and
                         // ordered traces must agree; execution timings can vary.
@@ -1650,9 +1650,10 @@ fn execute(
                             .map_err(|_| numeric(boundary))?
                             .as_nanos();
                         directory.join(format!(
-                            "diagnostics/pass-{pass:06}-retry-{attempt:032}.json"
+                            "diagnostic-retries/pass-{pass:06}-retry-{attempt:032}.json"
                         ))
                     }
+                    Ok(_) => path,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => path,
                     Err(error) => return Err(io_failure(error, boundary)),
                 };

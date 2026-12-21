@@ -228,7 +228,7 @@ fn integer_native_lifecycle() {
     assert_eq!(continued["logical_digest"], fresh["logical_digest"]);
     assert_eq!(fs::read(&failed_diagnostic).unwrap(), original_receipt);
     assert!(
-        fs::read_dir(failed_diagnostic.parent().unwrap())
+        fs::read_dir(root.join("runs/integer/diagnostic-retries"))
             .unwrap()
             .any(|entry| {
                 entry
