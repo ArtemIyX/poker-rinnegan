@@ -78,7 +78,7 @@ Raw command receipts retain machine-specific timings and sampled OS process work
 After collecting completed Windows, Linux and Docker receipts, compare them locally (substitute the actual directories):
 
 ```sh
-python scripts/verification/verify.py compare --windows target/verification/milestone-09-windows --linux target/verification/milestone-09-linux --docker target/verification/milestone-09-docker --windows-peer target/verification/milestone-09-windows-peer --linux-peer target/verification/milestone-09-linux-peer --out target/verification/milestone-09-parity
+python scripts/verification/verify.py compare --windows <windows-receipts> --linux <linux-receipts> --docker <docker-receipts> --windows-peer <windows-peer-receipts> --linux-peer <linux-peer-receipts> --shared-conversion <shared-conversion-receipts> --out <new-parity-directory>
 ```
 
 The comparison requires the same source revision, workspace digest and lock digest, the expected Windows/Linux target triples, matching deterministic test data and matching resolved micro chance, menu and experiment identity in all three environments. Native CFR comparison checks discrete identities, action and row order, seed and pass indices, and replay choices exactly. Finite chip-valued results in the CFR summaries and sampling files use an absolute tolerance of 1e-10. Normalized probabilities, reach and trace mass compare within 1e-12 and must preserve zero-probability support exactly. Accumulated average denominators use a relative tolerance of 1e-12 (or the absolute 1e-10 floor), preserving zero denominators exactly. All scripted traces and R0 replay choices are compared, including their draw indices, optional exact 53-bit draws, node IDs and ordering. It checks each platform's compact iteration records for count and order and verifies their archived hashes independently because a digest of floating-point bits may vary across platforms. The result is `platform-parity.json`.
@@ -123,6 +123,16 @@ python -B scripts/verification/frozen_workers.py --out target/verification/froze
 ```
 
 Phase 18 extends the native regression harness with `pilot_receipt`, `slope_stop`, `cycle_growth`, and the lossless action-layout comparison. The CPU Docker runtime also refuses the certified local12 pilot in its 2 GiB enclosure. These fast gates and their platform comparisons are separate from production qualification.
+
+Phase 19 adds integer arithmetic and lifecycle markers, native/Docker scheduler parity, integer publication retry and checkpoint interchange. Diagnostic conversion binds the source manifest digest, so converting two independently published native manifests produces two diagnostic identities. Verify exact conversion parity from one immutable Windows R1 boundary-96 archive shared with Linux.
+
+```sh
+python -B scripts/verification/shared_conversion.py --source <windows-receipts>/frozen-workers/boundary-96 --out <shared-conversion-receipts>
+```
+
+On Windows use its archived native executable with the source archive and the generated `config/windows.toml`. Redirect `regret-convert --source <windows-receipts>/frozen-workers/boundary-96 --config <shared-conversion-receipts>/config/windows.toml` to `windows.json` in the shared directory. Redirect `resume --run <shared-conversion-receipts>/runs/diagnostic-windows --additional-epochs 0` to `windows-zero.json`. On Linux use its archived native executable against the same source, generated `config/linux.toml`, and run `runs/diagnostic-linux`, retaining `linux.json` and `linux-zero.json` in the shared directory. Pass the directory to `verify.py compare --shared-conversion`.
+
+Run the restartable production qualification with `integer_regrets.py` using the pinned baseline, candidate and immutable mature inputs described in [Milestone 12](../../docs/verification/milestone-12.md). It retains successful observations and expected numeric and admission refusals. The held-out and mature performance stages require the frozen preceding gates.
 
 On a target host with the verified local12 artifact, run:
 
