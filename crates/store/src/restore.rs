@@ -287,6 +287,11 @@ pub fn recover_with_format<T>(
     mut validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
     mut validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
 ) -> Result<Recovery<T>, CodecError> {
+    if format == RegretFormat::F32 {
+        // An incompatible floating-point environment is a terminal numeric
+        // refusal, independent of which complete generation is available.
+        format.validate()?;
+    }
     let started = Instant::now();
     let mut timings = RestoreTimings::default();
     let checkpoints = PinnedDirectory::open(checkpoints)?;

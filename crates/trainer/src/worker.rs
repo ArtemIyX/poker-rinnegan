@@ -2,7 +2,7 @@
 use rinnegan_abstraction::{artifact::VerifiedArtifact, cache::AssignmentCache};
 use rinnegan_game::{Action, ValidatedRules};
 use rinnegan_store::{
-    ActionToken, Edge, FrozenStoreView, ProbeStats, RegretView, arena::MAX_WIDTH,
+    ActionToken, Edge, FrozenStoreView, ProbeStats, RegretFormat, RegretView, arena::MAX_WIDTH,
 };
 use std::{
     cell::Cell,
@@ -15,7 +15,7 @@ use crate::{
     epoch::{CHUNK_BYTES, CHUNK_PASSES, TRAVERSAL_BYTES},
     map,
     resident::{action_token, capacity, to_key},
-    serial::{self, FrozenRows, RunCounters},
+    serial::{self, ChoiceTraceBuffer, FrozenRows, RunCounters},
 };
 
 struct Reader<'a> {
@@ -61,6 +61,7 @@ pub(crate) struct Chunk {
     pub id: usize,
     pub passes: [u64; CHUNK_PASSES],
     pub trace_digests: [[u8; 32]; CHUNK_PASSES],
+    pub choice_trace: Option<Box<ChoiceTraceBuffer>>,
     pub prefixes: Vec<Prefix>,
     pub visits: Vec<Visit>,
     pub counters: RunCounters,
@@ -79,6 +80,7 @@ impl Chunk {
             id,
             passes: [u64::MAX; CHUNK_PASSES],
             trace_digests: [[0; 32]; CHUNK_PASSES],
+            choice_trace: None,
             prefixes: Vec::new(),
             visits: Vec::new(),
             counters: RunCounters::default(),
@@ -95,6 +97,7 @@ impl Chunk {
         size_of::<Self>()
             + self.prefixes.capacity() * size_of::<Prefix>()
             + self.visits.capacity() * size_of::<Visit>()
+            + self.choice_trace.as_ref().map_or(0, |trace| trace.bytes())
     }
 
     fn prefix(&mut self, path: &[Edge]) -> Result<u32, TrainError> {
@@ -142,6 +145,8 @@ impl Chunk {
 #[derive(Clone, Copy)]
 pub(crate) struct Inputs<'a> {
     pub view: FrozenStoreView<'a>,
+    pub regret_format: RegretFormat,
+    pub choice_trace_limit: usize,
     pub identity: RunIdentity,
     pub limits: RunLimits,
     pub rules: &'a ValidatedRules,
@@ -159,12 +164,24 @@ pub(crate) fn run_chunk(
     cancel: &AtomicBool,
 ) -> Result<Chunk, TrainError> {
     let started = std::time::Instant::now();
+    if inputs.regret_format == RegretFormat::F32 {
+        // The numerical environment is thread-local on supported CPUs.
+        inputs.regret_format.validate()?;
+    }
     let cache_before = cache.stats();
     let reader = Reader {
         view: inputs.view,
         stats: Cell::new(ProbeStats::default()),
     };
     let mut chunk = Chunk::new(inputs.generation, id);
+    if inputs.choice_trace_limit != 0 {
+        let limit = inputs
+            .choice_trace_limit
+            .min(CHUNK_BYTES.saturating_sub(chunk.bytes()));
+        let mut trace = ChoiceTraceBuffer::new(limit);
+        trace.set_limit(limit)?;
+        chunk.choice_trace = Some(Box::new(trace));
+    }
     let first = inputs.first_pass + (id * CHUNK_PASSES) as u64;
     let mut limits = inputs.limits;
     limits.scratch_bytes = limits.scratch_bytes.min(TRAVERSAL_BYTES);
@@ -173,6 +190,15 @@ pub(crate) fn run_chunk(
             return Err(TrainError::Invalid("epoch cancelled"));
         }
         let pass = first + offset as u64;
+        let chunk_bytes = chunk.bytes();
+        if let Some(trace) = chunk.choice_trace.as_mut() {
+            let other = chunk_bytes - trace.bytes();
+            trace.set_limit(
+                inputs
+                    .choice_trace_limit
+                    .min(CHUNK_BYTES.saturating_sub(other)),
+            )?;
+        }
         let draft = serial::walk_pass(
             &reader,
             inputs.identity,
@@ -183,6 +209,7 @@ pub(crate) fn run_chunk(
             cache,
             false,
             inputs.buckets,
+            chunk.choice_trace.as_deref_mut(),
         )?;
         // Conversion replays one bounded path and one fixed action layout at a time.
         let scratch = draft
@@ -246,6 +273,11 @@ pub(crate) fn run_chunk(
         evictions: cache_after.evictions - cache_before.evictions,
         deal_hits: cache_after.deal_hits - cache_before.deal_hits,
         bytes: cache_after.bytes,
+        entries: cache_after.entries,
+        recompute_misses: cache_after.recompute_misses - cache_before.recompute_misses,
+        miss_compute_nanos: cache_after.miss_compute_nanos - cache_before.miss_compute_nanos,
+        feature_nanos: cache_after.feature_nanos - cache_before.feature_nanos,
+        center_nanos: cache_after.center_nanos - cache_before.center_nanos,
     };
     chunk.elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(chunk)

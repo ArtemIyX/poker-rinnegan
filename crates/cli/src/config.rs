@@ -30,6 +30,8 @@ pub enum ConfigError {
     HostLimit(String),
     #[error("{0}")]
     Io(#[source] std::io::Error),
+    #[error("{0}")]
+    Numeric(String),
 }
 
 impl ConfigError {
@@ -38,6 +40,7 @@ impl ConfigError {
             Self::Invalid(_) => 2,
             Self::HostLimit(_) => 3,
             Self::Io(_) => 4,
+            Self::Numeric(_) => 5,
         }
     }
 
@@ -46,6 +49,7 @@ impl ConfigError {
             Self::Invalid(_) => "CONFIG",
             Self::HostLimit(_) => "HOST_LIMIT",
             Self::Io(_) => "IO",
+            Self::Numeric(_) => "NUMERIC",
         }
     }
 
@@ -126,6 +130,13 @@ impl RawTraining {
             self.quantizer.as_deref(),
         ) {
             ("f64", None, None, None) => RegretFormat::F64,
+            ("f32", None, None, None)
+                if self.variant == "R1"
+                    && matches!(self.epoch_passes, 96 | 384)
+                    && self.logical_chunk == 6 =>
+            {
+                RegretFormat::F32
+            }
             ("i32", Some(units_per_chip), Some(INTEGER_ROUNDING), Some(INTEGER_QUANTIZER))
                 if self.variant == "R1"
                     && matches!(self.epoch_passes, 96 | 384)
@@ -135,24 +146,25 @@ impl RawTraining {
             }
             _ => {
                 return Err(ConfigError::invalid(
-                    "f64 forbids integer quantization fields; i32 requires an explicit supported scale, ties-even rounding, epoch-sum-v1 quantizer, and the 96- or 384-pass R1 schedule",
+                    "f64 and f32 forbid integer quantization fields; f32 and i32 require the 96- or 384-pass R1 schedule; i32 requires an explicit supported scale, ties-even rounding and epoch-sum-v1 quantizer",
                 ));
             }
         };
         if let Some(source) = &self.diagnostic_source
-            && (!matches!(format, RegretFormat::I32 { .. })
+            && (format == RegretFormat::F64
                 || source.len() != 64
                 || !source
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
         {
             return Err(ConfigError::invalid(
-                "diagnostic_source requires i32 and a lowercase 64-digit hexadecimal source manifest digest",
+                "diagnostic_source requires i32 or f32 and a lowercase 64-digit hexadecimal source manifest digest",
             ));
         }
-        format
-            .validate()
-            .map_err(|error| ConfigError::invalid(error.to_string()))?;
+        format.validate().map_err(|error| match error {
+            rinnegan_store::StoreError::Numeric(_) => ConfigError::Numeric(error.to_string()),
+            _ => ConfigError::invalid(error.to_string()),
+        })?;
         Ok(format)
     }
 }
@@ -652,12 +664,12 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
         ));
     }
     let format = training.regret_format()?;
-    if matches!(format, RegretFormat::I32 { .. })
+    if format != RegretFormat::F64
         && !((raw.profile == "micro" && training.epoch_passes == 96)
             || (raw.profile == "local12" && raw.resident_geometry.is_some()))
     {
         return Err(ConfigError::invalid(
-            "i32 requires micro R1 or local12 R1 with explicit resident geometry",
+            "i32 and f32 require micro R1 or local12 R1 with explicit resident geometry",
         ));
     }
     if training.workers == 0
@@ -799,7 +811,9 @@ impl ValidatedConfig {
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
                 learning_fingerprint: None,
-                fingerprint_schema: if raw.training.regret == "i32" {
+                fingerprint_schema: if raw.training.regret == "f32" {
+                    6
+                } else if raw.training.regret == "i32" {
                     5
                 } else if raw.resident_geometry.is_some() {
                     4
@@ -826,6 +840,8 @@ impl ValidatedConfig {
                 training: TrainingSpec {
                     algorithm: raw.training.algorithm,
                     variant: raw.training.variant,
+                    update_contract: (raw.training.regret == "f32")
+                        .then_some(rinnegan_store::F32_UPDATE_CONTRACT),
                     regret: raw.training.regret,
                     units_per_chip: raw.training.units_per_chip,
                     rounding: raw.training.rounding,

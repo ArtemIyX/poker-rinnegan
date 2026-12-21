@@ -87,6 +87,8 @@ pub struct TrainingSpec {
     pub(crate) variant: String,
     pub(crate) regret: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) update_contract: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) units_per_chip: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rounding: Option<String>,
@@ -105,9 +107,11 @@ pub struct TrainingSpec {
 impl TrainingSpec {
     /// This type is constructed only by validated configuration resolution.
     pub fn regret_format(&self) -> RegretFormat {
-        match self.units_per_chip {
-            Some(units_per_chip) => RegretFormat::I32 { units_per_chip },
-            None => RegretFormat::F64,
+        match (self.regret.as_str(), self.units_per_chip) {
+            ("f32", None) => RegretFormat::F32,
+            ("i32", Some(units_per_chip)) => RegretFormat::I32 { units_per_chip },
+            ("f64", None) => RegretFormat::F64,
+            _ => unreachable!("validated regret format"),
         }
     }
 }
@@ -171,6 +175,7 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         match format {
             RegretFormat::F64 => hash.extend_from_slice(b"rinnegan-learning-r1\0"),
             RegretFormat::I32 { .. } => hash.extend_from_slice(b"rinnegan-learning-r1-i32\0"),
+            RegretFormat::F32 => hash.extend_from_slice(b"rinnegan-learning-r1-f32\0"),
         }
         hash.extend_from_slice(&1u32.to_le_bytes());
         string(
@@ -218,6 +223,13 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         string(&mut hash, INTEGER_QUANTIZER);
         string(&mut hash, INTEGER_REDUCTION);
         string(&mut hash, "i32-le");
+        hash.extend_from_slice(&(format.stride() as u32).to_le_bytes());
+    }
+    if format == RegretFormat::F32 {
+        string(&mut hash, rinnegan_store::F32_UPDATE_CONTRACT);
+        string(&mut hash, "nearest-ties-even");
+        string(&mut hash, INTEGER_REDUCTION);
+        string(&mut hash, "f32-le");
         hash.extend_from_slice(&(format.stride() as u32).to_le_bytes());
     }
     hash.extend_from_slice(&[u8::from(training.pruning)]);

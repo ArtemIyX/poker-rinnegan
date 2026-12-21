@@ -16,15 +16,17 @@ pub mod restore;
 pub mod shard;
 
 pub use arena::{
-    ActionToken, Descriptor, FrozenStoreView, IntegerEpochStats, IntegerRangeDiagnostics,
-    LogicalKey, LogicalRow, Namespace, ProbeStats, RegretView, ResidentStore, StoreReport, Update,
+    ActionToken, Descriptor, F32EpochStats, FrozenStoreView, IntegerEpochStats,
+    IntegerRangeDiagnostics, LogicalKey, LogicalRow, Namespace, ProbeStats, RegretView,
+    ResidentStore, StoreReport, Update,
 };
 pub use capacity::{Ledger, ResidentLimits};
 pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};
 pub use layout::ActionLayoutKind;
 pub use numeric::{
-    INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING, IntegerRegretError, RegretFormat,
-    checked_integer_update,
+    F32_UPDATE_CONTRACT, F32RegretError, F32UpdateDiagnostics, INTEGER_QUANTIZER,
+    INTEGER_REDUCTION, INTEGER_ROUNDING, IntegerRegretError, RegretFormat, checked_f32_conversion,
+    checked_f32_update, checked_integer_update, validate_f32_execution,
 };
 pub use prefix::{Edge, PrefixDictionary, PrefixPlan, ROOT};
 pub use prepare::{AggregateTrace, PreparedBatch};
@@ -47,6 +49,8 @@ pub enum StoreError {
     Numeric(&'static str),
     #[error(transparent)]
     Integer(Box<IntegerRegretError>),
+    #[error(transparent)]
+    F32(Box<F32RegretError>),
     #[error("stale resident preparation")]
     Stale,
     #[error("resident allocation failed")]

@@ -41,6 +41,7 @@ pub struct ResidentOptions {
     pub prefix_nodes: Option<usize>,
     pub prefix_slots: Option<usize>,
     pub numeric_trace_bytes: Option<usize>,
+    pub choice_trace_bytes: Option<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -122,6 +123,11 @@ impl ResidentFailure {
             StoreError::Integer(ref context) => {
                 let mut failure = Self::new("NUMERIC", 5, &error, boundary);
                 failure.receipt["integer_regret"] = json!(context);
+                failure
+            }
+            StoreError::F32(ref context) => {
+                let mut failure = Self::new("NUMERIC", 5, &error, boundary);
+                failure.receipt["f32_regret"] = json!(context);
                 failure
             }
             _ => Self::new("INVARIANT", 5, error, boundary),
@@ -322,6 +328,15 @@ fn bounded_checkpoint_copy(
 
 pub fn convert(source: &Path, config: &Path) -> Result<Value, ResidentFailure> {
     native::convert(source, config)
+}
+
+pub fn replay(
+    config: &Path,
+    trace_directory: &Path,
+    durable_pass: u64,
+    output: &Path,
+) -> Result<Value, ResidentFailure> {
+    native::replay::run(config, trace_directory, durable_pass, output)
 }
 
 pub fn drift(

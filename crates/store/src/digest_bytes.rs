@@ -18,6 +18,10 @@ pub(crate) fn words(hash: &mut blake3::Hasher, words: impl Iterator<Item = u64>)
     hash_words(hash, words.map(u64::to_le_bytes));
 }
 
+pub(crate) fn f32_words(hash: &mut blake3::Hasher, words: &[f32]) {
+    hash_words(hash, words.iter().map(|word| word.to_bits().to_le_bytes()));
+}
+
 pub(crate) fn signed_words(hash: &mut blake3::Hasher, words: &[i32]) {
     hash_words(hash, words.iter().map(|word| word.to_le_bytes()));
 }

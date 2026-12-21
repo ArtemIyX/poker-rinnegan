@@ -2,6 +2,8 @@
 
 Frozen before calibration. Control source: `3d1838c2278e9dd6c08f396af4b74b457439410c`. Keep f64 as the qualified default. Record control and candidate release executable SHA-256, source revisions, toolchain, lockfile SHA-256 and execution environment in the immutable qualification input receipt before dispatch. Build with locked dependencies, ordinary release profile, no fast-math, floating-point reassociation, or target-dependent numerical contraction. Verify native Windows x86_64 and pinned Linux x86_64. Retain the six chance identifiers, menu and verified local12 seed-17 model digest `9b7043eec5f501dd5b9892bfdd734b776f77848dd4fe4890e130af654653276c`.
 
+The pinned Windows control build from the detached source completed with Rust 1.99.1 (`58cf8f9c35b355199727627d07ae34a4e2846d67`, LLVM 23.1.1, x86_64-pc-windows-msvc). Executable SHA-256 `139b8a80bef12452e88857295d267631a026dbc44e146293e0a6ea66494f0a01`; control lockfile SHA-256 `e710bc774458eb24892d340ee6dbc1e4872ed592c2204cbe4cc05f805f39c104`.
+
 ## Arithmetic and identity
 
 Opt in with R1 `regret = "f32"`, six-pass chunks and epoch length 96 or 384. Integer scale, rounding and quantizer configuration fields are forbidden. The immutable update contract is `f32-epoch-add-v1`, nearest-even at the final balance, with adjacent-pair-v1 reduction. Experiment fingerprint schema 6 and learning domain `rinnegan-learning-r1-f32` v1 bind the format and schedule. Preserve f64 and i32 identities. Store four little-endian IEEE binary32 bytes per slot, including signed zeros and gradual subnormals. Use distinct checkpoint format v3, explicit regret segment kind and rounding metadata. Logical digests bind raw bits; policy inference remains current-v1 f32 with storage provenance.

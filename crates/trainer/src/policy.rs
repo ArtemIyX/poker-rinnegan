@@ -32,6 +32,8 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"RNGPOL01";
 const INTEGER_MAGIC: &[u8; 8] = b"RNGPOL02";
+const F32_STORAGE_MAGIC: &[u8; 8] = b"RNGPOL03";
+const F32_STORAGE_PROVENANCE: &[u8] = b"f32-le/f32-epoch-add-v1/adjacent-pair-v1";
 const INTEGER_PROVENANCE: &[u8] = b"i32-le/ties-even/epoch-sum-v1/adjacent-pair-v1";
 // Includes immutable policy, layout, fixed seat order, and fallback identities.
 const CONTRACT: &[u8] =
@@ -324,6 +326,11 @@ pub(crate) fn write_policy_header(
             writer.write_all(MAGIC)?;
             writer.write_all(CONTRACT)?;
         }
+        RegretFormat::F32 => {
+            writer.write_all(F32_STORAGE_MAGIC)?;
+            writer.write_all(CONTRACT)?;
+            writer.write_all(F32_STORAGE_PROVENANCE)?;
+        }
         RegretFormat::I32 { units_per_chip } => {
             regret_format.validate()?;
             writer.write_all(INTEGER_MAGIC)?;
@@ -512,7 +519,7 @@ fn decode_policy_stream(
     };
     let mut magic = [0; 8];
     reader.read_exact(&mut magic)?;
-    if &magic != MAGIC && &magic != INTEGER_MAGIC {
+    if &magic != MAGIC && &magic != INTEGER_MAGIC && &magic != F32_STORAGE_MAGIC {
         return Err(PolicyError::Invalid("policy file kind or version"));
     }
     let mut contract = [0; CONTRACT.len()];
@@ -531,6 +538,13 @@ fn decode_policy_stream(
         };
         format.validate()?;
         format
+    } else if &magic == F32_STORAGE_MAGIC {
+        let mut provenance = [0; F32_STORAGE_PROVENANCE.len()];
+        reader.read_exact(&mut provenance)?;
+        if provenance != F32_STORAGE_PROVENANCE {
+            return Err(PolicyError::Incompatible("f32 storage provenance"));
+        }
+        RegretFormat::F32
     } else {
         RegretFormat::F64
     };

@@ -68,6 +68,9 @@ enum Command {
         /// Maximum per-epoch memory for diagnostic aggregate traces.
         #[arg(long, requires = "checkpoint")]
         numeric_trace_bytes: Option<usize>,
+        /// Maximum per-epoch memory for ordered diagnostic opponent choices.
+        #[arg(long, requires = "checkpoint")]
+        choice_trace_bytes: Option<usize>,
     },
     /// Verify or extend a previously committed run.
     Resume {
@@ -96,13 +99,27 @@ enum Command {
         /// Maximum per-epoch memory for diagnostic aggregate traces.
         #[arg(long)]
         numeric_trace_bytes: Option<usize>,
+        /// Maximum per-epoch memory for ordered diagnostic opponent choices.
+        #[arg(long)]
+        choice_trace_bytes: Option<usize>,
     },
-    /// Fork a verified floating checkpoint into a new diagnostic integer run.
+    /// Fork a verified f64 checkpoint into a new diagnostic compact-regret run.
     RegretConvert {
         #[arg(long)]
         source: PathBuf,
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Replay admitted epoch aggregates from zero and stream exact action bits.
+    RegretReplay {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        trace_directory: PathBuf,
+        #[arg(long)]
+        durable_pass: u64,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Export the current policy from a committed checkpoint.
     Export {
@@ -260,6 +277,7 @@ fn main() -> ExitCode {
             prefix_nodes,
             prefix_slots,
             numeric_trace_bytes,
+            choice_trace_bytes,
         } => {
             use rinnegan_cli::resident::{ResidentOptions, execute};
             let options = ResidentOptions {
@@ -272,6 +290,7 @@ fn main() -> ExitCode {
                 prefix_nodes,
                 prefix_slots,
                 numeric_trace_bytes,
+                choice_trace_bytes,
             };
             match execute(&config, &options) {
                 Ok(report) => write_report(&report),
@@ -291,6 +310,7 @@ fn main() -> ExitCode {
             worker_variant,
             aggregate_cache_bytes,
             numeric_trace_bytes,
+            choice_trace_bytes,
         } => {
             use rinnegan_trainer::epoch::WorkerVariant;
             let worker_variant = worker_variant.as_deref().map(|variant| match variant {
@@ -311,11 +331,26 @@ fn main() -> ExitCode {
                     worker_variant,
                     aggregate_cache_bytes,
                     numeric_trace_bytes,
+                    choice_trace_bytes,
                 },
             ))
         }
         Command::RegretConvert { source, config } => {
             match rinnegan_cli::resident::convert(&source, &config) {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("{}: {}", error.code(), error.receipt());
+                    ExitCode::from(error.exit_code())
+                }
+            }
+        }
+        Command::RegretReplay {
+            config,
+            trace_directory,
+            durable_pass,
+            output,
+        } => {
+            match rinnegan_cli::resident::replay(&config, &trace_directory, durable_pass, &output) {
                 Ok(report) => write_report(&report),
                 Err(error) => {
                     eprintln!("{}: {}", error.code(), error.receipt());

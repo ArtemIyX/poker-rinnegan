@@ -7,13 +7,13 @@ use std::{
     },
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    IntegerEpochStats, LogicalKey, PackedKey, PrefixPlan, RegretFormat, StoreError,
+    F32EpochStats, IntegerEpochStats, LogicalKey, PackedKey, PrefixPlan, RegretFormat, StoreError,
     arena::{ActionToken, Descriptor, MAX_WIDTH, Payload, ProbeStats, RegretView, ResidentStore},
     capacity::{add, check, product},
-    checked_integer_update,
+    checked_f32_conversion, checked_f32_update, checked_integer_update,
     layout::{LayoutGrowth, StagedLayout},
     shard::{IndexSlot, Placement, ProbeOutcome},
 };
@@ -37,6 +37,7 @@ struct Write<T> {
 
 enum PreparedWrites {
     F64(Vec<Write<f64>>),
+    F32(Vec<Write<f32>>),
     I32(Vec<Write<i32>>),
 }
 
@@ -44,6 +45,7 @@ impl PreparedWrites {
     fn element_bytes(format: RegretFormat) -> usize {
         match format {
             RegretFormat::F64 => size_of::<Write<f64>>(),
+            RegretFormat::F32 => size_of::<Write<f32>>(),
             RegretFormat::I32 { .. } => size_of::<Write<i32>>(),
         }
     }
@@ -58,6 +60,7 @@ impl PreparedWrites {
         }
         Ok(match format {
             RegretFormat::F64 => Self::F64(reserve(count)?),
+            RegretFormat::F32 => Self::F32(reserve(count)?),
             RegretFormat::I32 { .. } => Self::I32(reserve(count)?),
         })
     }
@@ -65,6 +68,7 @@ impl PreparedWrites {
     fn allocated_bytes(&self) -> Result<usize, StoreError> {
         match self {
             Self::F64(writes) => product(writes.capacity(), size_of::<Write<f64>>()),
+            Self::F32(writes) => product(writes.capacity(), size_of::<Write<f32>>()),
             Self::I32(writes) => product(writes.capacity(), size_of::<Write<i32>>()),
         }
     }
@@ -89,7 +93,7 @@ impl Drop for Reservation {
 }
 
 /// One reduced epoch contribution vector. Records are released only after commit.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AggregateTrace {
     pub key: LogicalKey,
     pub actions: Vec<ActionToken>,
@@ -112,6 +116,7 @@ pub struct PreparedBatch {
     layout_growth: LayoutGrowth,
     trace: Vec<AggregateTrace>,
     integer_epoch: Option<[IntegerEpochStats; 4]>,
+    f32_epoch: Option<[F32EpochStats; 4]>,
     next_slot: usize,
     rows_after: usize,
     new_rows: [u64; 4],
@@ -259,10 +264,21 @@ fn prepare_batch(
         return Err(StoreError::Stale);
     }
     let format = store.regret_format();
-    if !epoch && !absolute && format != RegretFormat::F64 {
-        return Err(StoreError::Invalid(
-            "integer regret requires epoch preparation",
-        ));
+    if !epoch && !absolute {
+        match format {
+            RegretFormat::F64 => {}
+            RegretFormat::F32 => {
+                return Err(StoreError::Invalid("f32 regret requires epoch preparation"));
+            }
+            RegretFormat::I32 { .. } => {
+                return Err(StoreError::Invalid(
+                    "integer regret requires epoch preparation",
+                ));
+            }
+        }
+    }
+    if format == RegretFormat::F32 {
+        format.validate()?;
     }
     let reservation = Reservation::acquire(&store.preparation)?;
     let generation_after = expected_generation
@@ -357,7 +373,8 @@ fn prepare_batch(
     let mut new_rows = [0u64; 4];
     let mut stats = initial_stats;
     let mut integer_epoch =
-        (format != RegretFormat::F64).then_some([IntegerEpochStats::default(); 4]);
+        matches!(format, RegretFormat::I32 { .. }).then_some([IntegerEpochStats::default(); 4]);
+    let mut f32_epoch = (format == RegretFormat::F32).then_some([F32EpochStats::default(); 4]);
     while cursor < ordered.len() {
         let start = cursor;
         let item = ordered[start];
@@ -392,7 +409,7 @@ fn prepare_batch(
                     RegretFormat::F64 => {
                         adjacent_pair_tree(&ordered[start..cursor], updates, action)?
                     }
-                    RegretFormat::I32 { .. } => {
+                    RegretFormat::I32 { .. } | RegretFormat::F32 => {
                         adjacent_pair_sum(&ordered[start..cursor], updates, action)
                     }
                 };
@@ -522,6 +539,42 @@ fn prepare_batch(
                     placement,
                 });
             }
+            PreparedWrites::F32(writes) => {
+                let RegretView::F32(old) = store.payload.view(offset..offset + width) else {
+                    unreachable!("prepared format")
+                };
+                let mut final_values = [0.0f32; MAX_WIDTH];
+                let street_stats =
+                    &mut f32_epoch.as_mut().expect("f32 format")[usize::from(key.street())];
+                for action in 0..width {
+                    let prior = if hit { old[action] } else { 0.0 };
+                    final_values[action] = if absolute {
+                        checked_f32_conversion(
+                            values[action],
+                            &first.key,
+                            actions[action],
+                            generation_after,
+                        )?
+                    } else {
+                        let (value, diagnostics) = checked_f32_update(
+                            prior,
+                            values[action],
+                            &first.key,
+                            actions[action],
+                            generation_after,
+                        )?;
+                        street_stats.record(diagnostics)?;
+                        value
+                    };
+                }
+                writes.push(Write {
+                    offset,
+                    width,
+                    values: final_values,
+                    layout,
+                    placement,
+                });
+            }
             PreparedWrites::I32(writes) => {
                 let RegretView::I32 {
                     units,
@@ -580,6 +633,7 @@ fn prepare_batch(
         layout_growth,
         trace,
         integer_epoch,
+        f32_epoch,
         next_slot,
         rows_after,
         new_rows,
@@ -620,6 +674,16 @@ pub(crate) fn commit_traced(
                 publish_placement(store, write.placement, write.layout);
             }
         }
+        PreparedWrites::F32(writes) => {
+            for write in writes {
+                let Payload::F32(payload) = &mut store.payload else {
+                    unreachable!("prepared format")
+                };
+                payload[write.offset..write.offset + write.width]
+                    .copy_from_slice(&write.values[..write.width]);
+                publish_placement(store, write.placement, write.layout);
+            }
+        }
         PreparedWrites::I32(writes) => {
             for write in writes {
                 let Payload::I32 { units, .. } = &mut store.payload else {
@@ -638,6 +702,7 @@ pub(crate) fn commit_traced(
     store.peak_merge = store.peak_merge.max(batch.scratch);
     store.stats.set(stats);
     store.integer_epoch = batch.integer_epoch;
+    store.f32_epoch = batch.f32_epoch;
     Ok(batch.trace)
 }
 

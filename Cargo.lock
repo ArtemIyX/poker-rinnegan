@@ -451,6 +451,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinnegan-platform"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rinnegan-store"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +483,7 @@ dependencies = [
  "rinnegan-cards",
  "rinnegan-cfr",
  "rinnegan-game",
+ "rinnegan-platform",
  "rinnegan-store",
  "serde",
  "serde_json",

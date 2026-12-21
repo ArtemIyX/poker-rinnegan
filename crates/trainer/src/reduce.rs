@@ -5,7 +5,7 @@ use crate::{
     TrainError,
     epoch::{CHUNK_BYTES, CHUNK_PASSES, logical_chunks},
     resident::capacity,
-    serial::RunCounters,
+    serial::{ChoiceTrace, RunCounters},
     worker::Chunk,
 };
 use rinnegan_store::{Edge, LogicalKey, ProbeStats, Update, arena::MAX_WIDTH};
@@ -17,6 +17,7 @@ pub(crate) struct ReducedInputs {
     pub scratch: usize,
     pub input_bytes: usize,
     pub trace_digests: Vec<String>,
+    pub choice_trace: Vec<Vec<ChoiceTrace>>,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_evictions: u64,
@@ -115,6 +116,33 @@ pub(crate) fn remap(
                 return Err(TrainError::Invalid("invalid epoch chunk counters"));
             }
         }
+        if let Some(trace) = &chunk.choice_trace {
+            let count = chunk
+                .counters
+                .streets
+                .iter()
+                .try_fold(0u64, |sum, street| {
+                    sum.checked_add(street.opponent_reads)
+                        .ok_or(TrainError::Numeric("choice trace count"))
+                })?;
+            if trace.records.len() as u64 != count {
+                return Err(TrainError::Invalid("incomplete choice trace"));
+            }
+            let mut last = None;
+            for record in &trace.records {
+                let expected_event = last
+                    .filter(|(pass, _)| *pass == record.pass)
+                    .map_or(0, |(_, event)| event + 1);
+                if !chunk.passes.contains(&record.pass)
+                    || last.is_some_and(|(pass, _)| record.pass < pass)
+                    || record.event != expected_event
+                    || record.selected >= record.actions.len()
+                {
+                    return Err(TrainError::Invalid("choice trace order or action"));
+                }
+                last = Some((record.pass, record.event));
+            }
+        }
         let leaves = slots_by_street.iter().sum::<u64>() - visits_by_street.iter().sum::<u64>()
             + CHUNK_PASSES as u64;
         if chunk.counters.terminals != leaves
@@ -198,6 +226,39 @@ pub(crate) fn remap(
             });
         }
     }
+    // Retain already admitted choice buffers in canonical chunk order without
+    // flattening or copying their allocation. Charge the outer vector too.
+    let mut choice_trace = Vec::new();
+    if chunks.iter().any(|chunk| chunk.choice_trace.is_some()) {
+        let extra = chunks
+            .len()
+            .checked_mul(size_of::<Vec<ChoiceTrace>>())
+            .ok_or(TrainError::Limit("choice trace epoch accounting"))?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or(TrainError::Limit("choice trace epoch accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        choice_trace
+            .try_reserve_exact(chunks.len())
+            .map_err(|_| TrainError::Limit("choice trace epoch allocation"))?;
+        let actual = choice_trace
+            .capacity()
+            .checked_mul(size_of::<Vec<ChoiceTrace>>())
+            .ok_or(TrainError::Limit("choice trace epoch accounting"))?;
+        bytes = bytes
+            .checked_add(actual - extra)
+            .ok_or(TrainError::Limit("choice trace epoch accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        for chunk in &mut chunks {
+            choice_trace.push(
+                chunk
+                    .choice_trace
+                    .take()
+                    .ok_or(TrainError::Invalid("inconsistent choice trace"))?
+                    .records,
+            );
+        }
+    }
     // The store canonicalizes prefix IDs and orders exact keys while retaining
     // this input sequence as chunk/pass/event order for its fixed tree.
     Ok(ReducedInputs {
@@ -207,6 +268,7 @@ pub(crate) fn remap(
         scratch,
         input_bytes: bytes,
         trace_digests,
+        choice_trace,
         cache_hits,
         cache_misses,
         cache_evictions,
@@ -229,6 +291,7 @@ mod tests {
                 id,
                 passes: std::array::from_fn(|offset| 96 + (id * CHUNK_PASSES + offset) as u64),
                 trace_digests: [[0; 32]; CHUNK_PASSES],
+                choice_trace: None,
                 prefixes: Vec::new(),
                 visits: Vec::new(),
                 counters: RunCounters {

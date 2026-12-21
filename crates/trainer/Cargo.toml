@@ -11,6 +11,7 @@ rinnegan-abstraction = { path = "../abstraction" }
 rinnegan-cards = { path = "../cards" }
 rinnegan-cfr = { path = "../cfr" }
 rinnegan-game = { path = "../game" }
+rinnegan-platform = { path = "../platform" }
 rinnegan-store = { path = "../store" }
 serde.workspace = true
 serde_json.workspace = true

@@ -37,6 +37,15 @@ pub fn contract_for_format(
 ) -> Result<&'static str, TrainError> {
     match format {
         rinnegan_store::RegretFormat::F64 => contract(epoch_passes),
+        rinnegan_store::RegretFormat::F32 => match epoch_passes {
+            EPOCH_PASSES => Ok(
+                "resident-r1-v3/external-sampling/current-v1/f32-le/f32-epoch-add-v1/no-pruning/6-pass-chunk/96-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
+            ),
+            BENCHMARK_EPOCH_PASSES => Ok(
+                "resident-r1-v3/external-sampling/current-v1/f32-le/f32-epoch-add-v1/no-pruning/6-pass-chunk/384-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
+            ),
+            _ => Err(TrainError::Invalid("unsupported R1 epoch width")),
+        },
         rinnegan_store::RegretFormat::I32 { .. } => match epoch_passes {
             EPOCH_PASSES => Ok(
                 "resident-r1-v2/external-sampling/current-v1/i32-le/ties-even/epoch-sum-v1/no-pruning/6-pass-chunk/96-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
@@ -109,6 +118,8 @@ pub struct EpochReport {
     pub trace_digests: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub numeric_trace: Vec<rinnegan_store::AggregateTrace>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choice_trace: Vec<Vec<crate::serial::ChoiceTrace>>,
     pub merge_bytes: usize,
     pub peak_active_workers: usize,
     pub completion_order: Vec<usize>,
@@ -137,6 +148,9 @@ pub struct EpochExecutor {
     allocated_budget: Option<usize>,
     cached_artifact: Option<[u8; 32]>,
     numeric_trace_limit: usize,
+    choice_trace_limit: usize,
+    placement: Option<Vec<usize>>,
+    profile_workers: bool,
 }
 
 impl EpochExecutor {
@@ -148,6 +162,17 @@ impl EpochExecutor {
         if active_workers == 0 || active_workers > BENCHMARK_EPOCH_PASSES as usize / CHUNK_PASSES {
             return Err(TrainError::Invalid("invalid R1 worker count"));
         }
+        let placement = match std::env::var("RINNEGAN_WORKER_CPUS") {
+            Ok(raw) => Some(parse_placement(&raw, active_workers)?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err(TrainError::Invalid("invalid worker CPU list")),
+        };
+        let profile_workers = std::env::var("RINNEGAN_WORKER_PROFILE").as_deref() == Ok("1");
+        if (placement.is_some() || profile_workers) && variant != WorkerVariant::W2 {
+            return Err(TrainError::Invalid(
+                "worker placement and profiling require W2",
+            ));
+        }
         Ok(Self {
             variant,
             active: active_workers,
@@ -158,6 +183,9 @@ impl EpochExecutor {
             allocated_budget: None,
             cached_artifact: None,
             numeric_trace_limit: 0,
+            choice_trace_limit: 0,
+            placement,
+            profile_workers,
         })
     }
 
@@ -168,6 +196,16 @@ impl EpochExecutor {
 
     pub(crate) fn numeric_trace_limit(&self) -> usize {
         self.numeric_trace_limit
+    }
+
+    /// Maximum additional retained choice trace bytes per epoch, including
+    /// per-chunk records. Zero disables choice tracing.
+    pub fn set_choice_trace_limit(&mut self, bytes: usize) {
+        self.choice_trace_limit = bytes;
+    }
+
+    pub(crate) fn choice_trace_limit(&self) -> usize {
+        self.choice_trace_limit
     }
 
     pub fn cache_bytes(&self, default_per_worker: usize) -> usize {
@@ -206,6 +244,32 @@ impl EpochExecutor {
 impl Drop for EpochExecutor {
     fn drop(&mut self) {
         self.stop_pool();
+    }
+}
+
+fn parse_placement(raw: &str, active: usize) -> Result<Vec<usize>, TrainError> {
+    let mut cpus = Vec::with_capacity(active);
+    for value in raw.split(',') {
+        let cpu = value
+            .parse::<usize>()
+            .map_err(|_| TrainError::Invalid("invalid worker CPU list"))?;
+        if cpus.len() == active || cpus.contains(&cpu) {
+            return Err(TrainError::Invalid(
+                "worker CPU list must contain distinct CPUs",
+            ));
+        }
+        cpus.push(cpu);
+    }
+    if cpus.len() != active {
+        return Err(TrainError::Invalid("worker CPU count mismatch"));
+    }
+    Ok(cpus)
+}
+
+fn log_thread_sample(stage: &str, id: u64) {
+    match rinnegan_platform::sample() {
+        Ok(sample) => eprintln!("{stage} {id} {} {}", sample.cpu, sample.cpu_nanos),
+        Err(error) => eprintln!("WORKER_SAMPLE_UNAVAILABLE {stage} {error}"),
     }
 }
 
@@ -293,6 +357,7 @@ pub(crate) struct DispatchResult {
 
 #[derive(Default)]
 struct DispatchState {
+    profile: bool,
     cursor: AtomicUsize,
     cancel: AtomicBool,
     panicked: AtomicBool,
@@ -313,6 +378,7 @@ impl DispatchState {
         cache: &mut Option<AssignmentCache>,
         retain: bool,
     ) {
+        let profile = self.profile;
         let work = catch_unwind(AssertUnwindSafe(|| -> Result<(), TrainError> {
             let started = Instant::now();
             let cache = match cache {
@@ -326,8 +392,18 @@ impl DispatchState {
                     empty.as_mut().expect("initialized assignment cache")
                 }
             };
-            self.worker_init_micros
-                .fetch_add(micros(started), Ordering::Relaxed);
+            cache.set_profile(profile);
+            let init = micros(started);
+            self.worker_init_micros.fetch_add(init, Ordering::Relaxed);
+            if profile {
+                eprintln!(
+                    "WORKER_CACHE {} {} {} {}",
+                    inputs.first_pass,
+                    rayon::current_thread_index().unwrap_or(usize::MAX),
+                    init,
+                    cache.stats().bytes
+                );
+            }
             while !self.cancel.load(Ordering::Acquire) {
                 let claimed = self.cursor.fetch_add(1, Ordering::Relaxed);
                 if claimed >= logical_chunks {
@@ -342,9 +418,52 @@ impl DispatchState {
                 }
                 let live = self.live_workers.fetch_add(1, Ordering::AcqRel) + 1;
                 self.peak_active_workers.fetch_max(live, Ordering::AcqRel);
+                let before = profile.then(rinnegan_platform::sample);
                 let result = worker::run_chunk(inputs, id, cache, &self.cancel);
                 self.live_workers.fetch_sub(1, Ordering::AcqRel);
                 let mut chunk = result?;
+                if let Some(before) = before {
+                    match (before, rinnegan_platform::sample()) {
+                        (Ok(before), Ok(after)) => {
+                            eprintln!(
+                                "WORKER_CHUNK {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                                inputs.first_pass,
+                                id,
+                                rayon::current_thread_index().unwrap_or(usize::MAX),
+                                before.cpu,
+                                after.cpu,
+                                after.cpu_nanos.saturating_sub(before.cpu_nanos),
+                                chunk.elapsed_micros,
+                                chunk.assignment_micros,
+                                chunk.lookup_micros,
+                                chunk.scratch,
+                                chunk.bytes(),
+                                chunk.cache.bytes,
+                                chunk.cache.hits,
+                                chunk.cache.misses,
+                                chunk.cache.deal_hits,
+                                chunk.cache.evictions,
+                                chunk.visits.len(),
+                                chunk.cache.entries,
+                                chunk.cache.recompute_misses,
+                                chunk.cache.miss_compute_nanos,
+                                chunk.cache.feature_nanos,
+                                chunk.cache.center_nanos
+                            );
+                        }
+                        (before, after) => {
+                            eprintln!(
+                                "WORKER_SAMPLE_UNAVAILABLE {} {}",
+                                before
+                                    .err()
+                                    .map_or_else(String::new, |error| error.to_string()),
+                                after
+                                    .err()
+                                    .map_or_else(String::new, |error| error.to_string())
+                            );
+                        }
+                    }
+                }
                 if options.fail_chunk == Some(id) {
                     return Err(TrainError::Invalid("injected epoch worker failure"));
                 }
@@ -417,7 +536,10 @@ impl EpochExecutor {
         if self.active > logical_chunks {
             return Err(TrainError::Invalid("invalid R1 worker count"));
         }
-        let state = DispatchState::default();
+        let state = DispatchState {
+            profile: self.profile_workers,
+            ..DispatchState::default()
+        };
         let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
         let mut results = Vec::new();
         results
@@ -465,20 +587,67 @@ impl EpochExecutor {
             if self.pool.is_none() {
                 let started = Instant::now();
                 let pool_threads = &mut self.pool_threads;
+                let placement = self.placement.as_deref();
+                let profile = self.profile_workers;
+                let receipt =
+                    std::env::var("RINNEGAN_WORKER_PLACEMENT_RECEIPT").as_deref() == Ok("1");
+                if receipt {
+                    log_thread_sample("COORDINATOR_START", inputs.first_pass);
+                }
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(self.active)
                     .stack_size(STACK_BYTES)
                     .spawn_handler(|worker_thread| {
-                        let handle = thread::Builder::new()
-                            .stack_size(STACK_BYTES)
-                            .spawn(move || worker_thread.run())?;
+                        let index = worker_thread.index();
+                        let cpu = placement.map(|cpus| cpus[index]);
+                        let handle = if let Some(cpu) = cpu {
+                            let (ready, admitted) = mpsc::sync_channel(0);
+                            let handle = thread::Builder::new().stack_size(STACK_BYTES).spawn(
+                                move || match rinnegan_platform::pin_current(cpu) {
+                                    Ok(guard) => {
+                                        eprintln!("WORKER_PIN {index} {cpu}");
+                                        if ready.send(Ok(())).is_ok() {
+                                            worker_thread.run();
+                                        }
+                                        drop(guard);
+                                    }
+                                    Err(error) => {
+                                        let _ = ready.send(Err(error));
+                                    }
+                                },
+                            )?;
+                            match admitted.recv() {
+                                Ok(Ok(())) => handle,
+                                result => {
+                                    let _ = handle.join();
+                                    return Err(match result {
+                                        Ok(Err(error)) => error,
+                                        _ => std::io::Error::other(
+                                            "worker affinity acknowledgment lost",
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            thread::Builder::new()
+                                .stack_size(STACK_BYTES)
+                                .spawn(move || {
+                                    if profile || receipt {
+                                        log_thread_sample("WORKER_START", index as u64);
+                                    }
+                                    worker_thread.run();
+                                })?
+                        };
                         pool_threads.push(handle);
                         Ok(())
                     })
                     .build();
                 match pool {
                     Ok(pool) => self.pool = Some(pool),
-                    Err(_) => {
+                    Err(error) => {
+                        if self.placement.is_some() {
+                            eprintln!("WORKER_PLACEMENT_FAILED {error}");
+                        }
                         self.stop_pool();
                         return Err(TrainError::Invalid("cannot initialize epoch executor"));
                     }
@@ -497,6 +666,10 @@ impl EpochExecutor {
             self.cached_artifact = Some(artifact);
             // Keep the coordinating thread outside the pool so it can always
             // drain the bounded queue, including with a one-thread executor.
+            let profile = self.profile_workers;
+            if profile {
+                log_thread_sample("COORDINATOR_BEFORE", inputs.first_pass);
+            }
             self.pool
                 .as_ref()
                 .expect("initialized executor")
@@ -511,6 +684,9 @@ impl EpochExecutor {
                     drop(sender);
                     state.drain(&receiver, &mut results, &mut completion_order, &mut error);
                 });
+            if profile {
+                log_thread_sample("COORDINATOR_AFTER", inputs.first_pass);
+            }
             let panicked = state.panicked.load(Ordering::Acquire);
             if panicked {
                 // All scoped jobs are joined. A panic may have interrupted cache
@@ -548,6 +724,14 @@ impl EpochExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_preserves_shuffled_cpu_ids_and_rejects_duplicates() {
+        assert_eq!(parse_placement("7,2,11", 3).unwrap(), [7, 2, 11]);
+        assert!(parse_placement("7,7,11", 3).is_err());
+        assert!(parse_placement("7,2", 3).is_err());
+        assert!(parse_placement("7,2,11,0", 3).is_err());
+    }
 
     #[test]
     fn bounded_queue_releases_blocked_sender() {

@@ -40,6 +40,11 @@ pub struct CacheStats {
     pub deal_hits: u64,
     /// Allocated hash table capacity, including metadata and unused slots.
     pub bytes: usize,
+    pub entries: usize,
+    pub recompute_misses: u64,
+    pub miss_compute_nanos: u64,
+    pub feature_nanos: u64,
+    pub center_nanos: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +61,7 @@ pub struct AssignmentCache {
     next_evict: usize,
     deal: [Option<Entry>; 4],
     stats: CacheStats,
+    profile: bool,
 }
 
 impl AssignmentCache {
@@ -87,6 +93,7 @@ impl AssignmentCache {
             len: 0,
             next_evict: 0,
             deal: [None; 4],
+            profile: false,
             stats: CacheStats {
                 bytes,
                 ..CacheStats::default()
@@ -95,7 +102,18 @@ impl AssignmentCache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        self.stats
+        CacheStats {
+            entries: self.len,
+            ..self.stats
+        }
+    }
+
+    pub fn set_profile(&mut self, profile: bool) {
+        self.profile = profile;
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.profile
     }
 
     /// Begin an epoch with fresh telemetry and no deal-local entries. The
@@ -181,7 +199,18 @@ impl AssignmentCache {
                 hit: true,
             });
         }
-        let assignment = model.assign(input)?;
+        let assignment = if self.profile {
+            let start = std::time::Instant::now();
+            let (assignment, feature, center) = model.assign_profiled(input)?;
+            self.stats.miss_compute_nanos +=
+                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.stats.feature_nanos += feature;
+            self.stats.center_nanos += center;
+            self.stats.recompute_misses += 1;
+            assignment
+        } else {
+            model.assign(input)?
+        };
         self.stats.misses += 1;
         let entry = Entry { key, assignment };
         if self.capacity != 0 {

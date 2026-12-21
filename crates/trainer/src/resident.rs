@@ -74,7 +74,7 @@ impl CheckpointState {
         if state.regret_format
             != match format {
                 RegretFormat::F64 => None,
-                integer => Some(integer),
+                compact => Some(compact),
             }
         {
             return Err(TrainError::Invalid("checkpoint regret format"));
@@ -276,8 +276,8 @@ pub struct ResidentPassReport {
     pub trace: Vec<TraceEvent>,
 }
 
-/// Canonical sidecar row. Integer raw bits occupy the low 32 bits and decode
-/// as signed little-endian i32 units. Probabilities retain their exact f64 bits.
+/// Canonical sidecar row. I32 and f32 raw bits occupy the low 32 bits,
+/// interpreted according to the format tag. Probabilities retain exact f64 bits.
 #[derive(Debug, Serialize)]
 pub struct NumericPolicyRow<'a> {
     pub key: &'a DecisionKey,
@@ -536,7 +536,7 @@ impl ResidentRun {
             reduction_version: self.is_r1().then_some(1),
             regret_format: match self.regret_format() {
                 RegretFormat::F64 => None,
-                integer => Some(integer),
+                compact => Some(compact),
             },
         };
         state.progress().validate_boundary()?;
@@ -682,7 +682,7 @@ impl ResidentRun {
                 experiment: diagnostic_identity.experiment,
                 ..source_identity
             }) != diagnostic_identity
-            || !matches!(store.regret_format(), RegretFormat::I32 { .. })
+            || store.regret_format() == RegretFormat::F64
             || store.namespace() != namespace_with_buckets(diagnostic_identity, buckets)?
             || store.limits() != resident_limits
             || diagnostic_identity.rules != *rules.fingerprint().as_bytes()
@@ -765,6 +765,10 @@ impl ResidentRun {
             let probabilities = serial::regret_policy(regrets)?;
             let raw_regret_bits = match regrets {
                 RegretView::F64(values) => values.iter().map(|value| value.to_bits()).collect(),
+                RegretView::F32(values) => values
+                    .iter()
+                    .map(|value| u64::from(value.to_bits()))
+                    .collect(),
                 RegretView::I32 { units, .. } => units
                     .iter()
                     .map(|unit| u64::from(u32::from_le_bytes(unit.to_le_bytes())))
@@ -810,6 +814,7 @@ impl ResidentRun {
             RegretFormat::I32 { units_per_chip } => {
                 LogicalHasher::new_r1_integer(units_per_chip, self.epoch_passes)
             }
+            RegretFormat::F32 => LogicalHasher::new_r1_f32(self.epoch_passes),
             RegretFormat::F64 if self.is_r1() => LogicalHasher::new_r1(),
             RegretFormat::F64 => LogicalHasher::new(),
         };
@@ -871,7 +876,10 @@ impl ResidentRun {
                     }
                 }
             }
-            if actions.len() != regrets.len() || matches!(regrets, RegretView::F64(values) if values.iter().any(|r| !r.is_finite())) {
+            if actions.len() != regrets.len()
+                || matches!(regrets, RegretView::F64(values) if values.iter().any(|r| !r.is_finite()))
+                || matches!(regrets, RegretView::F32(values) if values.iter().any(|r| !r.is_finite()))
+            {
                 return Err(TrainError::Invalid("resident checkpoint row regrets"));
             }
             let street = map::street_index(key.street);
@@ -887,6 +895,12 @@ impl ResidentRun {
                 RegretView::F64(values) => {
                     for regret in values {
                         digest::write_u64(&mut writer, regret.to_bits()).map_err(digest_error)?;
+                    }
+                }
+                RegretView::F32(values) => {
+                    use std::io::Write;
+                    for regret in values {
+                        writer.write_all(&regret.to_bits().to_le_bytes())?;
                     }
                 }
                 RegretView::I32 { units, .. } => {
@@ -999,6 +1013,7 @@ impl ResidentRun {
             cache,
             trace,
             self.buckets(),
+            None,
         )?;
         // Conversion vectors overlap the original deltas until preparation.
         // Use the reference conservative row charge for the conversion, and
@@ -1149,8 +1164,19 @@ impl ResidentRun {
             .and_then(|n| n.checked_add(model.model_bytes()))
             .ok_or(TrainError::Limit("epoch card accounting"))?;
         capacity("cards", card_bytes, self.resident_limits.ledger.cards)?;
+        let choice_limit = executor.choice_trace_limit();
+        // Allocate each chunk a deterministic equal share independent of
+        // scheduling. A too-small nonzero grant must refuse, never truncate.
+        let chunk_choice_limit = choice_limit
+            .saturating_sub(logical_chunks * size_of::<Vec<serial::ChoiceTrace>>())
+            / logical_chunks;
+        if choice_limit != 0 && chunk_choice_limit < size_of::<serial::ChoiceTraceBuffer>() {
+            return Err(TrainError::Limit("choice trace budget"));
+        }
         let inputs = worker::Inputs {
             view: self.store.frozen_view(),
+            regret_format: self.regret_format(),
+            choice_trace_limit: chunk_choice_limit,
             identity: self.identity,
             limits: worker_limits,
             rules,
@@ -1255,6 +1281,7 @@ impl ResidentRun {
             lookup_micros: reduced.lookup_micros,
             trace_digests: reduced.trace_digests,
             numeric_trace,
+            choice_trace: reduced.choice_trace,
             merge_bytes,
             peak_active_workers: dispatched.peak_active_workers,
             completion_order: dispatched.completion_order,

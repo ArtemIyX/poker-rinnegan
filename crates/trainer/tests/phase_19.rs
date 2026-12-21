@@ -60,7 +60,7 @@ fn units(store: &ResidentStore, bucket: u16) -> Vec<i32> {
     let row = update(bucket, [0.0; 2]);
     match store.read_typed(&row.key, &row.actions).unwrap().unwrap() {
         RegretView::I32 { units, .. } => units.to_vec(),
-        RegretView::F64(_) => panic!("expected integer row"),
+        _ => panic!("expected integer row"),
     }
 }
 

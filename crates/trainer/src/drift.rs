@@ -26,6 +26,8 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"RINNEGAN-DRIFT-ROWS-V1\0";
+const TYPED_MAGIC: &[u8] = b"RINNEGAN-DRIFT-ROWS-V2\0";
+const F32_TAG: u8 = 2;
 const BUFFER_BYTES: usize = 64 << 10;
 /// Charge both I/O buffers, four bounded decoded rows, hashers and summaries.
 const FIXED_SCRATCH: usize = 256 << 10;
@@ -76,7 +78,11 @@ struct Header {
 
 impl Header {
     fn write(self, writer: &mut impl Write) -> Result<(), DriftError> {
-        writer.write_all(MAGIC)?;
+        writer.write_all(if self.format == RegretFormat::F32 {
+            TYPED_MAGIC
+        } else {
+            MAGIC
+        })?;
         write_identity(writer, &self.identity)?;
         for count in [
             self.generation,
@@ -89,18 +95,20 @@ impl Header {
         for bucket in self.buckets {
             writer.write_all(&bucket.to_le_bytes())?;
         }
-        let scale = match self.format {
-            RegretFormat::F64 => 0,
-            RegretFormat::I32 { units_per_chip } => units_per_chip,
-        };
-        writer.write_all(&scale.to_le_bytes())?;
+        match self.format {
+            RegretFormat::F64 => writer.write_all(&0u32.to_le_bytes())?,
+            RegretFormat::I32 { units_per_chip } => {
+                writer.write_all(&units_per_chip.to_le_bytes())?
+            }
+            RegretFormat::F32 => writer.write_all(&[F32_TAG])?,
+        }
         Ok(())
     }
 
     fn read(reader: &mut impl Read) -> Result<Self, DriftError> {
         let mut magic = [0; MAGIC.len()];
         reader.read_exact(&mut magic)?;
-        if magic != MAGIC {
+        if magic != MAGIC && magic != TYPED_MAGIC {
             return Err(DriftError::Invalid("sidecar magic"));
         }
         let identity = read_identity(reader)?;
@@ -113,12 +121,15 @@ impl Header {
             u16::from_le_bytes(read_array(reader)?),
             u16::from_le_bytes(read_array(reader)?),
         ];
-        let scale = u32::from_le_bytes(read_array(reader)?);
-        let format = if scale == 0 {
-            RegretFormat::F64
+        let format = if magic == TYPED_MAGIC {
+            match read_array::<1>(reader)?[0] {
+                F32_TAG => RegretFormat::F32,
+                _ => return Err(DriftError::Invalid("unknown sidecar regret type tag")),
+            }
         } else {
-            RegretFormat::I32 {
-                units_per_chip: scale,
+            match u32::from_le_bytes(read_array(reader)?) {
+                0 => RegretFormat::F64,
+                units_per_chip => RegretFormat::I32 { units_per_chip },
             }
         };
         format.validate()?;
@@ -230,6 +241,14 @@ fn write_row(
     write_actions(&mut writer, actions)?;
     match regrets {
         RegretView::F64(values) => {
+            for value in values {
+                if !value.is_finite() {
+                    return Err(DriftError::Invalid("nonfinite regret"));
+                }
+                writer.write_all(&value.to_bits().to_le_bytes())?;
+            }
+        }
+        RegretView::F32(values) => {
             for value in values {
                 if !value.is_finite() {
                     return Err(DriftError::Invalid("nonfinite regret"));
@@ -352,6 +371,7 @@ impl SidecarReader {
         for value in &mut regrets[..actions.len()] {
             *value = match self.header.format {
                 RegretFormat::F64 => f64::from_bits(read_u64(&mut self.reader)?),
+                RegretFormat::F32 => f64::from(f32::from_le_bytes(read_array(&mut self.reader)?)),
                 RegretFormat::I32 { units_per_chip } => {
                     let unit = i32::from_le_bytes(read_array(&mut self.reader)?);
                     f64::from(unit) / f64::from(units_per_chip)

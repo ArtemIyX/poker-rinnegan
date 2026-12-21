@@ -438,6 +438,22 @@ impl VerifiedArtifact {
         })
     }
 
+    pub(crate) fn assign_profiled(
+        &self,
+        input: &CardInput,
+    ) -> Result<(Assignment, u64, u64), ArtifactError> {
+        if input.street() == Street::Preflop {
+            return Ok((self.assign(input)?, 0, 0));
+        }
+        let start = std::time::Instant::now();
+        let values = features::feature_input(input, self.seed())?;
+        let feature = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let start = std::time::Instant::now();
+        let assignment = self.assign_features(input.street(), &values)?;
+        let center = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        Ok((assignment, feature, center))
+    }
+
     pub fn assign(&self, input: &CardInput) -> Result<Assignment, ArtifactError> {
         if input.street() == Street::Preflop {
             return Ok(Assignment {

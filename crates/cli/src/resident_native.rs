@@ -1,6 +1,8 @@
 //! Durable resident run lifecycle. Checkpoint files and recovery selection belong
 //! to the store; model, trainer identity and operator receipts belong here.
 use super::*;
+#[path = "regret_replay.rs"]
+pub(super) mod replay;
 use crate::{
     config::{TrainingConfig, read_bounded, resident_training_config},
     training::{self, CHECKPOINTS, LifecycleError, ResumeProfile, SNAPSHOT},
@@ -20,6 +22,55 @@ use std::io::Write;
 const FORMAT_FILE: &str = "checkpoint-format";
 const FORMAT: &[u8] = b"resident-v1\n";
 const INTEGER_FORMAT: &[u8] = b"resident-v2\n";
+const F32_FORMAT: &[u8] = b"resident-v3\n";
+
+#[derive(serde::Serialize)]
+struct EpochTrace<'a, T> {
+    first_pass: u64,
+    next_pass: u64,
+    generation: u64,
+    records: &'a T,
+}
+
+fn write_epoch_trace<T: serde::Serialize>(
+    directory: &Path,
+    name: &str,
+    trace_bytes: usize,
+    disk_floor: u64,
+    trace: &EpochTrace<'_, T>,
+    boundary: Boundary,
+) -> Result<(), ResidentFailure> {
+    // Diagnostic records represent in-memory commits. Readers reconcile
+    // them against the last durable boundary and detect conflicting retries.
+    let required = (trace_bytes as u64)
+        .checked_mul(32)
+        .and_then(|bytes| bytes.checked_add(4096))
+        .and_then(|bytes| bytes.checked_add(disk_floor))
+        .ok_or_else(|| numeric(boundary))?;
+    check_floor(directory, required, boundary)?;
+    let trace_path = directory.join(name);
+    fs::create_dir_all(&trace_path).map_err(|error| io_failure(error, boundary))?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| numeric(boundary))?
+        .as_nanos();
+    let mut trace_file = tempfile::NamedTempFile::new_in(&trace_path)
+        .map_err(|error| io_failure(error, boundary))?;
+    serde_json::to_writer(&mut trace_file, trace)
+        .map_err(|error| ResidentFailure::new("IO", 4, error, boundary))?;
+    trace_file
+        .as_file()
+        .sync_all()
+        .map_err(|error| io_failure(error, boundary))?;
+    check_floor(directory, disk_floor, boundary)?;
+    trace_file
+        .persist_noclobber(trace_path.join(format!(
+            "pass-{:012}-{timestamp:032}.json",
+            trace.first_pass
+        )))
+        .map_err(|error| io_failure(error.error, boundary))?;
+    Ok(())
+}
 
 fn io_failure(error: io::Error, boundary: Boundary) -> ResidentFailure {
     ResidentFailure::new("IO", 4, error, boundary)
@@ -36,7 +87,8 @@ fn native_failure(error: NativeError, boundary: Boundary) -> ResidentFailure {
             error @ (StoreError::Capacity { .. }
             | StoreError::Allocation
             | StoreError::Numeric(_)
-            | StoreError::Integer(_)),
+            | StoreError::Integer(_)
+            | StoreError::F32(_)),
         ) => ResidentFailure::store(error, boundary),
         NativeError::DiskFloor {
             required,
@@ -79,7 +131,7 @@ pub(crate) fn is_native(directory: &Path) -> Result<bool, ResidentFailure> {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let format = read_bounded(&path, FORMAT.len())
                 .map_err(|error| ResidentFailure::config(error, boundary))?;
-            if format != FORMAT && format != INTEGER_FORMAT {
+            if format != FORMAT && format != INTEGER_FORMAT && format != F32_FORMAT {
                 return Err(invalid("unsupported run checkpoint format", boundary));
             }
             Ok(true)
@@ -130,6 +182,12 @@ fn state_report(run: &ResidentRun, logical: &str) -> Value {
         report["regret_format"] = json!({
             "storage": "i32", "units_per_chip": units_per_chip,
             "rounding": "ties-even", "quantizer": "epoch-sum-v1",
+        });
+    }
+    if run.store().regret_format() == rinnegan_store::RegretFormat::F32 {
+        report["regret_format"] = json!({
+            "storage": "f32", "rounding": "nearest-ties-even",
+            "update_contract": rinnegan_store::F32_UPDATE_CONTRACT,
         });
     }
     if run.is_r1() {
@@ -277,6 +335,7 @@ fn recover_run(
     let expected_marker = match config.regret_format() {
         rinnegan_store::RegretFormat::F64 => FORMAT,
         rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
+        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
     };
     let marker = read_bounded(&directory.join(FORMAT_FILE), expected_marker.len())
         .map_err(|error| ResidentFailure::config(error, boundary))?;
@@ -415,10 +474,13 @@ pub(super) fn start(
     other_allowance(limits, boundary)?;
     let workers = config.spec.training.workers;
     let mut peak = Peak::new(&config, boundary)?;
-    if options.numeric_trace_bytes.is_some() && !config.is_r1() {
+    if (options.numeric_trace_bytes.is_some() || options.choice_trace_bytes.is_some())
+        && !config.is_r1()
+    {
         return Err(invalid("numeric tracing requires R1", boundary));
     }
     peak.resume_profile.numeric_trace_bytes = options.numeric_trace_bytes;
+    peak.resume_profile.choice_trace_bytes = options.choice_trace_bytes;
     admit_workers(&config, limits, workers, boundary, &mut peak)?;
     peak.profile.startup_nanos = startup_nanos;
     peak.profile.admission_nanos = admission_started.elapsed().as_nanos();
@@ -442,6 +504,7 @@ pub(super) fn start(
     let format_marker = match config.regret_format() {
         rinnegan_store::RegretFormat::F64 => FORMAT,
         rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
+        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
     };
     training::write_new_exact(&directory.join(FORMAT_FILE), format_marker)
         .map_err(|error| lifecycle_failure(error, boundary))?;
@@ -632,6 +695,7 @@ pub(crate) fn resume(
 #[derive(Default)]
 struct Peak {
     integer_epoch_max: Option<[rinnegan_store::IntegerEpochStats; 4]>,
+    f32_epoch_total: Option<[rinnegan_store::F32EpochStats; 4]>,
     cards: usize,
     workers: usize,
     merge: usize,
@@ -1370,6 +1434,9 @@ fn execute(
         if let Some(bytes) = peak.resume_profile.numeric_trace_bytes {
             executor.set_numeric_trace_limit(bytes);
         }
+        if let Some(bytes) = peak.resume_profile.choice_trace_bytes {
+            executor.set_choice_trace_limit(bytes);
+        }
         Some(executor)
     } else {
         None
@@ -1394,10 +1461,7 @@ fn execute(
                     failure.receipt["attempted_epoch"] =
                         json!(pass / config.spec.training.epoch_passes);
                     if failure.code() == "NUMERIC"
-                        && matches!(
-                            config.regret_format(),
-                            rinnegan_store::RegretFormat::I32 { .. }
-                        )
+                        && config.regret_format() != rinnegan_store::RegretFormat::F64
                         && boundary.durable != Some(run.next_pass())
                     {
                         // The failed preparation left the preceding committed generation intact.
@@ -1448,49 +1512,47 @@ fn execute(
                         .max(current.max_increment_magnitude);
                 }
             }
-            if let Some(trace_bytes) = peak.resume_profile.numeric_trace_bytes {
-                // A trace describes one in-memory committed epoch. Readers must
-                // reconcile the generation with a verified durable boundary and
-                // reject conflicting duplicate epochs after a restart.
-                #[derive(serde::Serialize)]
-                struct EpochTrace<'a> {
-                    first_pass: u64,
-                    next_pass: u64,
-                    generation: u64,
-                    records: &'a [rinnegan_store::AggregateTrace],
+            if let Some(stats) = run.store().f32_epoch_stats() {
+                let totals = peak.f32_epoch_total.get_or_insert_with(Default::default);
+                for (total, current) in totals.iter_mut().zip(stats) {
+                    total.absorbed_updates += current.absorbed_updates;
+                    total.underflow_updates += current.underflow_updates;
+                    total.subnormal_values += current.subnormal_values;
+                    total.addition_lost_updates += current.addition_lost_updates;
+                    total.absorbed_delta_mass += current.absorbed_delta_mass;
+                    total.addition_lost_delta_mass += current.addition_lost_delta_mass;
+                    total.underflow_mass += current.underflow_mass;
                 }
-                let trace = EpochTrace {
-                    first_pass: pass,
-                    next_pass: run.next_pass(),
-                    generation: run.generation(),
-                    records: &report.numeric_trace,
-                };
-                let required = (trace_bytes as u64)
-                    .checked_mul(32)
-                    .and_then(|bytes| bytes.checked_add(4096))
-                    .and_then(|bytes| bytes.checked_add(config.spec.storage.min_free_bytes))
-                    .ok_or_else(|| numeric(boundary))?;
-                check_floor(directory, required, boundary)?;
-                let trace_path = directory.join("numeric-trace");
-                fs::create_dir_all(&trace_path).map_err(|error| io_failure(error, boundary))?;
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| numeric(boundary))?
-                    .as_nanos();
-                let mut trace_file = tempfile::NamedTempFile::new_in(&trace_path)
-                    .map_err(|error| io_failure(error, boundary))?;
-                serde_json::to_writer(&mut trace_file, &trace)
-                    .map_err(|error| ResidentFailure::new("IO", 4, error, boundary))?;
-                trace_file
-                    .as_file()
-                    .sync_all()
-                    .map_err(|error| io_failure(error, boundary))?;
-                check_floor(directory, config.spec.storage.min_free_bytes, boundary)?;
-                trace_file
-                    .persist_noclobber(
-                        trace_path.join(format!("pass-{pass:012}-{timestamp:032}.json")),
-                    )
-                    .map_err(|error| io_failure(error.error, boundary))?;
+            }
+            if let Some(trace_bytes) = peak.resume_profile.numeric_trace_bytes {
+                write_epoch_trace(
+                    directory,
+                    "numeric-trace",
+                    trace_bytes,
+                    config.spec.storage.min_free_bytes,
+                    &EpochTrace {
+                        first_pass: pass,
+                        next_pass: run.next_pass(),
+                        generation: run.generation(),
+                        records: &report.numeric_trace,
+                    },
+                    boundary,
+                )?;
+            }
+            if let Some(trace_bytes) = peak.resume_profile.choice_trace_bytes {
+                write_epoch_trace(
+                    directory,
+                    "choice-trace",
+                    trace_bytes,
+                    config.spec.storage.min_free_bytes,
+                    &EpochTrace {
+                        first_pass: pass,
+                        next_pass: run.next_pass(),
+                        generation: run.generation(),
+                        records: &report.choice_trace,
+                    },
+                    boundary,
+                )?;
             }
             peak.workers = peak.workers.max(report.peak_scratch_bytes);
             peak.active_workers = peak.active_workers.max(report.active_workers);
@@ -1693,7 +1755,9 @@ fn execute(
             .map_err(|error| {
                 save_failure(match error {
                     NativeError::Store(
-                        error @ (StoreError::Numeric(_) | StoreError::Integer(_)),
+                        error @ (StoreError::Numeric(_)
+                        | StoreError::Integer(_)
+                        | StoreError::F32(_)),
                     ) => ResidentFailure::store(error, boundary),
                     _ => native_failure(error, boundary),
                 })
@@ -1831,6 +1895,7 @@ fn finish_report(
     report["backend"] = json!(match config.regret_format() {
         rinnegan_store::RegretFormat::F64 => "resident-v1",
         rinnegan_store::RegretFormat::I32 { .. } => "resident-v2",
+        rinnegan_store::RegretFormat::F32 => "resident-v3",
     });
     report["run"] = json!(directory);
     report["passes_this_invocation"] = json!(passes);
@@ -1854,6 +1919,9 @@ fn finish_report(
     {
         report["integer_range"] = json!(range);
         report["integer_epoch_max_this_invocation"] = json!(peak.integer_epoch_max);
+    }
+    if config.regret_format() == rinnegan_store::RegretFormat::F32 {
+        report["f32_epoch_total_this_invocation"] = json!(peak.f32_epoch_total);
     }
     report["peak_category_charge"] = json!(peak_charge);
     report["experiment_fingerprint"] = json!(config.spec.experiment_fingerprint);
@@ -1970,12 +2038,13 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     drop(source_config);
     let config = resident_training_config(config_path)
         .map_err(|error| ResidentFailure::config(error, boundary))?;
-    let rinnegan_store::RegretFormat::I32 { units_per_chip } = config.regret_format() else {
+    let format = config.regret_format();
+    if format == rinnegan_store::RegretFormat::F64 {
         return Err(invalid(
-            "conversion destination must configure i32",
+            "conversion destination must configure i32 or f32",
             boundary,
         ));
-    };
+    }
     if config.spec.training.diagnostic_source.as_deref() != Some(source_digest.as_str())
         || config.limits != source_reference_limits
         || config.spec.training.epoch_passes != source_epoch_passes
@@ -2000,13 +2069,26 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     let generation_path = source
         .join(CHECKPOINTS)
         .join(format!("gen-{source_generation:06}"));
-    let (store, drift) = rinnegan_store::codec::convert_verified_f64_segments(
-        &generation_path,
-        &source_digest,
-        source_namespace,
-        limits,
-        units_per_chip,
-    )
+    let (store, drift) = match format {
+        rinnegan_store::RegretFormat::I32 { units_per_chip } => {
+            rinnegan_store::codec::convert_verified_f64_segments(
+                &generation_path,
+                &source_digest,
+                source_namespace,
+                limits,
+                units_per_chip,
+            )
+        }
+        rinnegan_store::RegretFormat::F32 => {
+            rinnegan_store::codec::convert_verified_f64_segments_to_f32(
+                &generation_path,
+                &source_digest,
+                source_namespace,
+                limits,
+            )
+        }
+        rinnegan_store::RegretFormat::F64 => unreachable!("checked conversion destination"),
+    }
     .map_err(|error| native_failure(error, boundary))?;
     let run = ResidentRun::from_diagnostic_conversion(
         store,
@@ -2037,7 +2119,12 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     let writer = WriterLock::acquire(&directory).map_err(lock_error)?;
     training::snapshot_inputs(&directory, &config)
         .map_err(|error| lifecycle_failure(error, boundary))?;
-    training::write_new_exact(&directory.join(FORMAT_FILE), INTEGER_FORMAT)
+    let format_marker = match format {
+        rinnegan_store::RegretFormat::F64 => unreachable!("checked conversion destination"),
+        rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
+        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
+    };
+    training::write_new_exact(&directory.join(FORMAT_FILE), format_marker)
         .map_err(|error| lifecycle_failure(error, boundary))?;
     let resolved = config
         .snapshot_toml

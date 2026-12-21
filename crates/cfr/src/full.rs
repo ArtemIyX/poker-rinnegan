@@ -29,6 +29,35 @@ pub fn regret_matching(regrets: &[f64]) -> Result<Vec<f64>, CfrError> {
         .collect())
 }
 
+/// Normalize stored binary32 regrets after exact binary64 widening. No
+/// intermediate regret buffer is needed, and all arithmetic is binary64.
+pub fn f32_regret_matching(regrets: &[f32]) -> Result<Vec<f64>, CfrError> {
+    if regrets.is_empty() || regrets.iter().any(|regret| !regret.is_finite()) {
+        return Err(CfrError::Invalid("invalid regret row"));
+    }
+    let positive: f64 = regrets
+        .iter()
+        .map(|&regret| f64::from(regret).max(0.0))
+        .sum();
+    let policy = if positive == 0.0 {
+        vec![1.0 / regrets.len() as f64; regrets.len()]
+    } else {
+        regrets
+            .iter()
+            .map(|&regret| f64::from(regret).max(0.0) / positive)
+            .collect()
+    };
+    if !positive.is_finite()
+        || policy
+            .iter()
+            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+        || (policy.iter().sum::<f64>() - 1.0).abs() > 1e-12
+    {
+        return Err(CfrError::Invalid("invalid widened binary32 regret policy"));
+    }
+    Ok(policy)
+}
+
 /// Normalize positive fixed-point regret units using an exact widened sum.
 /// The common scale cancels from every probability.
 pub fn integer_regret_matching(regrets: &[i32]) -> Result<Vec<f64>, CfrError> {

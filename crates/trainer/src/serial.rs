@@ -298,6 +298,7 @@ impl SerialRun {
                 cache,
                 false,
                 [4; 3],
+                None,
             )?;
             counters = counters.checked_add(draft.counters)?;
             trace_digests.push(draft.trace_digest);
@@ -401,6 +402,7 @@ impl SerialRun {
             cache,
             trace,
             [4; 3],
+            None,
         )?;
         let pass = self.next_pass;
         let target = Seat::ORDER[(pass % 6) as usize];
@@ -445,6 +447,7 @@ impl SerialRun {
 pub(crate) fn regret_policy(regrets: RegretView<'_>) -> Result<Vec<f64>, rinnegan_cfr::CfrError> {
     match regrets {
         RegretView::F64(values) => rinnegan_cfr::full::regret_matching(values),
+        RegretView::F32(values) => rinnegan_cfr::full::f32_regret_matching(values),
         RegretView::I32 { units, .. } => rinnegan_cfr::full::integer_regret_matching(units),
     }
 }
@@ -473,6 +476,84 @@ impl FrozenRows for BTreeMap<DecisionKey, Row> {
     }
 }
 
+/// One actual opponent draw from training, before applying the chosen action.
+#[derive(Debug, Serialize)]
+pub struct ChoiceTrace {
+    pub pass: u64,
+    pub event: u64,
+    pub key: DecisionKey,
+    pub actions: Vec<Action>,
+    pub policy_bits: [u64; MAX_MENU_WIDTH],
+    pub selected: usize,
+    pub unit53: Option<u64>,
+}
+
+pub(crate) struct ChoiceTraceBuffer {
+    pub records: Vec<ChoiceTrace>,
+    heap_bytes: usize,
+    limit: usize,
+}
+
+impl ChoiceTraceBuffer {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            records: Vec::new(),
+            heap_bytes: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.heap_bytes + self.records.capacity() * size_of::<ChoiceTrace>()
+    }
+
+    pub(crate) fn set_limit(&mut self, limit: usize) -> Result<(), TrainError> {
+        self.limit = limit;
+        if self.bytes() > limit {
+            return Err(capacity_error("choice trace", self.bytes(), limit));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, record: ChoiceTrace) -> Result<(), TrainError> {
+        let heap = record
+            .key
+            .path
+            .capacity()
+            .checked_mul(size_of::<PathEdge>())
+            .and_then(|n| {
+                n.checked_add(record.actions.capacity().checked_mul(size_of::<Action>())?)
+            })
+            .ok_or(TrainError::Limit("choice trace accounting"))?;
+        let required = self
+            .bytes()
+            .checked_add(heap)
+            .and_then(|n| {
+                if self.records.len() == self.records.capacity() {
+                    n.checked_add(size_of::<ChoiceTrace>())
+                } else {
+                    Some(n)
+                }
+            })
+            .ok_or(TrainError::Limit("choice trace accounting"))?;
+        if required > self.limit {
+            return Err(capacity_error("choice trace", required, self.limit));
+        }
+        self.records
+            .try_reserve_exact(1)
+            .map_err(|_| TrainError::Limit("choice trace allocation"))?;
+        self.heap_bytes = self
+            .heap_bytes
+            .checked_add(heap)
+            .ok_or(TrainError::Limit("choice trace accounting"))?;
+        if self.bytes() > self.limit {
+            return Err(capacity_error("choice trace", self.bytes(), self.limit));
+        }
+        self.records.push(record);
+        Ok(())
+    }
+}
+
 pub(crate) struct PassDraft {
     pub utility: f64,
     pub counters: RunCounters,
@@ -495,6 +576,7 @@ pub(crate) fn walk_pass(
     cache: &mut AssignmentCache,
     trace: bool,
     buckets: [u16; 3],
+    choice_trace: Option<&mut ChoiceTraceBuffer>,
 ) -> Result<PassDraft, TrainError> {
     if pass >= identity.stop_after_passes {
         return Err(TrainError::Invalid("pass exceeds stop boundary"));
@@ -524,6 +606,9 @@ pub(crate) fn walk_pass(
         updates: Vec::new(),
         trace: Vec::new(),
         retain_trace: trace,
+        choice_trace,
+        pass,
+        choice_event: 0,
         trace_hash: blake3::Hasher::new(),
         assignment_nanos: 0,
         lookup_nanos: 0,
@@ -565,6 +650,9 @@ struct Walk<'a> {
     updates: Vec<DeltaRow>,
     trace: Vec<TraceEvent>,
     retain_trace: bool,
+    choice_trace: Option<&'a mut ChoiceTraceBuffer>,
+    pass: u64,
+    choice_event: u64,
     trace_hash: blake3::Hasher,
     assignment_nanos: u64,
     lookup_nanos: u64,
@@ -601,6 +689,33 @@ impl Walk<'_> {
                 .try_reserve(1)
                 .map_err(|_| TrainError::Limit("trace allocation"))?;
             self.trace.push(event);
+        } else if let Some(trace) = self.choice_trace.as_mut()
+            && let TraceEvent::Opponent {
+                key,
+                actions,
+                policy,
+                selected,
+                unit53,
+                ..
+            } = event
+        {
+            let mut policy_bits = [0; MAX_MENU_WIDTH];
+            for (bits, probability) in policy_bits.iter_mut().zip(policy) {
+                *bits = probability.to_bits();
+            }
+            trace.push(ChoiceTrace {
+                pass: self.pass,
+                event: self.choice_event,
+                key,
+                actions,
+                policy_bits,
+                selected,
+                unit53,
+            })?;
+            self.choice_event = self
+                .choice_event
+                .checked_add(1)
+                .ok_or(TrainError::Numeric("choice event ordinal"))?;
         }
         Ok(())
     }

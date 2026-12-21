@@ -377,6 +377,7 @@ pub struct ResumeProfile {
     pub worker_variant: Option<rinnegan_trainer::epoch::WorkerVariant>,
     pub aggregate_cache_bytes: Option<usize>,
     pub numeric_trace_bytes: Option<usize>,
+    pub choice_trace_bytes: Option<usize>,
 }
 
 impl ResumeProfile {
@@ -386,6 +387,7 @@ impl ResumeProfile {
             || self.worker_variant.is_some()
             || self.aggregate_cache_bytes.is_some()
             || self.numeric_trace_bytes.is_some()
+            || self.choice_trace_bytes.is_some()
     }
 }
 

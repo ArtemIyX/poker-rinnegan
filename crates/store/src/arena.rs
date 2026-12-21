@@ -11,7 +11,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    Edge, PackedKey, PrefixDictionary, RegretFormat, ShardIndex, StoreError,
+    Edge, F32UpdateDiagnostics, PackedKey, PrefixDictionary, RegretFormat, ShardIndex, StoreError,
     capacity::{Ledger, ResidentLimits, add, check, product},
     layout::{LayoutGrowth, LayoutStorage, StagedLayout},
     prefix::PrefixNode,
@@ -270,6 +270,49 @@ impl IntegerRangeDiagnostics {
     }
 }
 
+/// Per-street update classification from the last successful f32 epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct F32EpochStats {
+    pub absorbed_updates: u64,
+    pub underflow_updates: u64,
+    pub subnormal_values: u64,
+    pub addition_lost_updates: u64,
+    pub absorbed_delta_mass: f64,
+    pub addition_lost_delta_mass: f64,
+    pub underflow_mass: f64,
+}
+
+impl F32EpochStats {
+    pub(crate) fn record(&mut self, diagnostics: F32UpdateDiagnostics) -> Result<(), StoreError> {
+        fn count(value: &mut u64, event: bool) -> Result<(), StoreError> {
+            *value = value
+                .checked_add(u64::from(event))
+                .ok_or(StoreError::Numeric("f32 diagnostic count"))?;
+            Ok(())
+        }
+        count(&mut self.absorbed_updates, diagnostics.absorbed_mass != 0.0)?;
+        count(
+            &mut self.addition_lost_updates,
+            diagnostics.addition_lost_mass != 0.0,
+        )?;
+        count(
+            &mut self.underflow_updates,
+            diagnostics.underflow_mass != 0.0,
+        )?;
+        count(&mut self.subnormal_values, diagnostics.subnormal)?;
+        self.absorbed_delta_mass += diagnostics.absorbed_mass;
+        self.addition_lost_delta_mass += diagnostics.addition_lost_mass;
+        self.underflow_mass += diagnostics.underflow_mass;
+        if !self.absorbed_delta_mass.is_finite()
+            || !self.addition_lost_delta_mass.is_finite()
+            || !self.underflow_mass.is_finite()
+        {
+            return Err(StoreError::Numeric("f32 diagnostic mass"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StoreReport {
     pub generation: u64,
@@ -293,12 +336,15 @@ pub struct StoreReport {
     pub physical_digest: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integer_epoch: Option<[IntegerEpochStats; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f32_epoch: Option<[F32EpochStats; 4]>,
 }
 
 /// A borrowed row in its native format. Integer units are decoded only on demand.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RegretView<'a> {
     F64(&'a [f64]),
+    F32(&'a [f32]),
     I32 {
         units: &'a [i32],
         units_per_chip: u32,
@@ -309,6 +355,7 @@ impl<'a> RegretView<'a> {
     pub fn len(self) -> usize {
         match self {
             Self::F64(values) => values.len(),
+            Self::F32(values) => values.len(),
             Self::I32 { units, .. } => units.len(),
         }
     }
@@ -320,6 +367,7 @@ impl<'a> RegretView<'a> {
     pub fn to_vec(self) -> Vec<f64> {
         match self {
             Self::F64(values) => values.to_vec(),
+            Self::F32(values) => values.iter().copied().map(f64::from).collect(),
             Self::I32 {
                 units,
                 units_per_chip,
@@ -333,6 +381,7 @@ impl<'a> RegretView<'a> {
     fn slice(self, span: std::ops::Range<usize>) -> Self {
         match self {
             Self::F64(values) => Self::F64(&values[span]),
+            Self::F32(values) => Self::F32(&values[span]),
             Self::I32 {
                 units,
                 units_per_chip,
@@ -349,6 +398,7 @@ impl<'a> RegretView<'a> {
             Self::I32 { .. } => Err(StoreError::Invalid(
                 "integer regret row requires typed read",
             )),
+            Self::F32(_) => Err(StoreError::Invalid("f32 regret row requires typed read")),
         }
     }
 
@@ -358,6 +408,12 @@ impl<'a> RegretView<'a> {
     {
         match self {
             Self::F64(values) => values,
+            Self::F32(values) => {
+                for (value, &stored) in buffer.iter_mut().zip(values) {
+                    *value = f64::from(stored);
+                }
+                &buffer[..values.len()]
+            }
             Self::I32 {
                 units,
                 units_per_chip,
@@ -373,6 +429,7 @@ impl<'a> RegretView<'a> {
 
 pub(crate) enum Payload {
     F64(Vec<f64>),
+    F32(Vec<f32>),
     I32 {
         units: Vec<i32>,
         units_per_chip: u32,
@@ -383,6 +440,7 @@ impl Payload {
     fn new(format: RegretFormat, slots: usize) -> Result<Self, StoreError> {
         Ok(match format {
             RegretFormat::F64 => Self::F64(filled(slots, 0.0)?),
+            RegretFormat::F32 => Self::F32(filled(slots, 0.0)?),
             RegretFormat::I32 { units_per_chip } => Self::I32 {
                 units: filled(slots, 0)?,
                 units_per_chip,
@@ -393,6 +451,7 @@ impl Payload {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::F64(values) => values.len(),
+            Self::F32(values) => values.len(),
             Self::I32 { units, .. } => units.len(),
         }
     }
@@ -400,6 +459,7 @@ impl Payload {
     pub(crate) fn capacity(&self) -> usize {
         match self {
             Self::F64(values) => values.capacity(),
+            Self::F32(values) => values.capacity(),
             Self::I32 { units, .. } => units.capacity(),
         }
     }
@@ -407,6 +467,7 @@ impl Payload {
     pub(crate) const fn format(&self) -> RegretFormat {
         match self {
             Self::F64(_) => RegretFormat::F64,
+            Self::F32(_) => RegretFormat::F32,
             Self::I32 { units_per_chip, .. } => RegretFormat::I32 {
                 units_per_chip: *units_per_chip,
             },
@@ -416,6 +477,7 @@ impl Payload {
     pub(crate) fn view(&self, span: std::ops::Range<usize>) -> RegretView<'_> {
         match self {
             Self::F64(values) => RegretView::F64(&values[span]),
+            Self::F32(values) => RegretView::F32(&values[span]),
             Self::I32 {
                 units,
                 units_per_chip,
@@ -430,7 +492,7 @@ impl Payload {
     fn f64_mut(&mut self) -> &mut [f64] {
         match self {
             Self::F64(values) => values,
-            Self::I32 { .. } => panic!("test requires f64"),
+            Self::I32 { .. } | Self::F32(_) => panic!("test requires f64"),
         }
     }
 }
@@ -548,6 +610,7 @@ pub struct ResidentStore {
     pub(crate) stats: Cell<ProbeStats>,
     pub(crate) peak_merge: usize,
     pub(crate) integer_epoch: Option<[IntegerEpochStats; 4]>,
+    pub(crate) f32_epoch: Option<[F32EpochStats; 4]>,
     allocated: Ledger,
 }
 
@@ -669,6 +732,7 @@ impl ResidentStore {
             stats: Cell::new(ProbeStats::default()),
             peak_merge: 0,
             integer_epoch: None,
+            f32_epoch: None,
             allocated,
         })
     }
@@ -680,6 +744,10 @@ impl ResidentStore {
     /// Maximum aggregate multiplicity and increment magnitude from the last committed epoch.
     pub const fn integer_epoch_stats(&self) -> Option<[IntegerEpochStats; 4]> {
         self.integer_epoch
+    }
+
+    pub const fn f32_epoch_stats(&self) -> Option<[F32EpochStats; 4]> {
+        self.f32_epoch
     }
 
     pub const fn generation(&self) -> u64 {
@@ -1064,8 +1132,11 @@ impl ResidentStore {
         let actions = &layout[..desc.width()];
         ActionToken::validate(actions)?;
         let regrets = self.payload.view(span);
-        if matches!(regrets, RegretView::F64(values) if values.iter().any(|value| !value.is_finite()))
-        {
+        if match regrets {
+            RegretView::F64(values) => values.iter().any(|value| !value.is_finite()),
+            RegretView::F32(values) => values.iter().any(|value| !value.is_finite()),
+            RegretView::I32 { .. } => false,
+        } {
             return Err(StoreError::Numeric("resident regret").into());
         }
         visit(path, key, actions, regrets)
@@ -1263,6 +1334,9 @@ impl ResidentStore {
             RegretFormat::F64 => {
                 hash.update(b"resident-store-physical-v1\0");
             }
+            RegretFormat::F32 => {
+                hash.update(b"resident-store-physical-f32-v1\0");
+            }
             RegretFormat::I32 { units_per_chip } => {
                 hash.update(b"resident-store-physical-i32-v1\0");
                 hash.update(&units_per_chip.to_le_bytes());
@@ -1314,6 +1388,7 @@ impl ResidentStore {
             RegretView::F64(regrets) => {
                 crate::digest_bytes::words(&mut hash, regrets.iter().map(|regret| regret.to_bits()))
             }
+            RegretView::F32(regrets) => crate::digest_bytes::f32_words(&mut hash, regrets),
             RegretView::I32 { units, .. } => crate::digest_bytes::signed_words(&mut hash, units),
         }
         hash.finalize().to_hex().to_string()
@@ -1323,7 +1398,7 @@ impl ResidentStore {
     pub fn integer_range_diagnostics(
         &self,
     ) -> Result<Option<[IntegerRangeDiagnostics; 4]>, StoreError> {
-        if self.regret_format() == RegretFormat::F64 {
+        if !matches!(self.regret_format(), RegretFormat::I32 { .. }) {
             return Ok(None);
         }
         let mut streets = [IntegerRangeDiagnostics::default(); 4];
@@ -1390,6 +1465,7 @@ impl ResidentStore {
             peak_merge: self.peak_merge,
             physical_digest: String::new(),
             integer_epoch: self.integer_epoch,
+            f32_epoch: self.f32_epoch,
         }
     }
 }

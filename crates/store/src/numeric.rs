@@ -6,13 +6,15 @@ use crate::{ActionToken, LogicalKey, StoreError};
 pub const INTEGER_ROUNDING: &str = "ties-even";
 pub const INTEGER_QUANTIZER: &str = "epoch-sum-v1";
 pub const INTEGER_REDUCTION: &str = "adjacent-pair-v1";
+pub const F32_UPDATE_CONTRACT: &str = "f32-epoch-add-v1";
 
-/// Only the cumulative payload is fixed point. Deltas remain binary64.
+/// Only the cumulative payload varies. Deltas remain binary64.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum RegretFormat {
     #[default]
     F64,
+    F32,
     I32 {
         units_per_chip: u32,
     },
@@ -21,6 +23,7 @@ pub enum RegretFormat {
 impl RegretFormat {
     pub fn validate(self) -> Result<(), StoreError> {
         match self {
+            Self::F32 => validate_f32_execution(),
             Self::F64
             | Self::I32 {
                 units_per_chip: 1 | 4 | 16 | 64 | 256,
@@ -32,6 +35,7 @@ impl RegretFormat {
     pub const fn stride(self) -> usize {
         match self {
             Self::F64 => size_of::<f64>(),
+            Self::F32 => size_of::<f32>(),
             Self::I32 { .. } => size_of::<i32>(),
         }
     }
@@ -97,6 +101,128 @@ pub fn checked_integer_update(
     let result = old_wide.checked_add(increment).ok_or_else(refused)?;
     let result = i32::try_from(result).map_err(|_| refused())?;
     Ok((result, increment))
+}
+
+/// Verify the active execution environment retains subnormals and performs
+/// nearest-even narrowing. Prevent constant folding of the runtime probe.
+pub fn validate_f32_execution() -> Result<(), StoreError> {
+    let smallest = std::hint::black_box(f32::from_bits(1));
+    let smallest_wide = f64::from(smallest);
+    let half = std::hint::black_box(f64::from_bits((1023 - 150) << 52));
+    let midpoint = std::hint::black_box(16_777_217.0f64);
+    let odd_midpoint = std::hint::black_box(16_777_219.0f64);
+    let tiny_f64 = std::hint::black_box(f64::from_bits(1));
+    let f64_half_ulp = std::hint::black_box(f64::from_bits((1023 - 53) << 52));
+    let one = std::hint::black_box(1.0f64);
+    let one_odd = std::hint::black_box(f64::from_bits(1.0f64.to_bits() + 1));
+    if (tiny_f64 + tiny_f64).to_bits() != 2
+        || (one + f64_half_ulp).to_bits() != 1.0f64.to_bits()
+        || (one_odd + f64_half_ulp).to_bits() != 1.0f64.to_bits() + 2
+        || smallest_wide.to_bits() != ((1023 - 149) << 52)
+        || (smallest_wide as f32).to_bits() != 1
+        || ((smallest_wide + smallest_wide) as f32).to_bits() != 2
+        || (half as f32).to_bits() != 0
+        || ((-half) as f32).to_bits() != 0x8000_0000
+        || (midpoint as f32).to_bits() != 16_777_216.0f32.to_bits()
+        || (odd_midpoint as f32).to_bits() != 16_777_220.0f32.to_bits()
+    {
+        return Err(StoreError::Numeric(
+            "incompatible binary32 rounding or gradual underflow",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error(
+    "f32 regret refused at generation {attempted_generation}, key {key:?}, action {action:?}, prior bits {prior_bits:#010x}, delta bits {delta_bits:#018x}, candidate bits {candidate_bits:#018x}"
+)]
+pub struct F32RegretError {
+    pub key: LogicalKey,
+    pub action: ActionToken,
+    pub prior_bits: u32,
+    pub delta_bits: u64,
+    pub candidate_bits: u64,
+    pub attempted_generation: u64,
+}
+
+/// Disjoint categories of absorbed or underflowed updates. Magnitudes are
+/// expressed in chips. Subnormal results are independently counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct F32UpdateDiagnostics {
+    pub addition_lost_mass: f64,
+    pub absorbed_mass: f64,
+    pub underflow_mass: f64,
+    pub subnormal: bool,
+}
+
+fn checked_f32_narrow(
+    old: f32,
+    delta: f64,
+    candidate: f64,
+    key: &LogicalKey,
+    action: ActionToken,
+    attempted_generation: u64,
+) -> Result<f32, StoreError> {
+    let refused = || {
+        StoreError::F32(Box::new(F32RegretError {
+            key: key.clone(),
+            action,
+            prior_bits: old.to_bits(),
+            delta_bits: delta.to_bits(),
+            candidate_bits: candidate.to_bits(),
+            attempted_generation,
+        }))
+    };
+    if !old.is_finite()
+        || !delta.is_finite()
+        || !candidate.is_finite()
+        || candidate.abs() > f64::from(f32::MAX)
+    {
+        return Err(refused());
+    }
+    let next = candidate as f32;
+    if !next.is_finite() {
+        return Err(refused());
+    }
+    Ok(next)
+}
+
+/// Widen old exactly, add the reduced binary64 delta, then narrow once.
+/// The sign of zero is the IEEE result of the f64 addition and conversion.
+pub fn checked_f32_update(
+    old: f32,
+    delta: f64,
+    key: &LogicalKey,
+    action: ActionToken,
+    attempted_generation: u64,
+) -> Result<(f32, F32UpdateDiagnostics), StoreError> {
+    let old_wide = f64::from(old);
+    let candidate = old_wide + delta;
+    let next = checked_f32_narrow(old, delta, candidate, key, action, attempted_generation)?;
+    let mut diagnostics = F32UpdateDiagnostics {
+        subnormal: next.is_subnormal(),
+        ..F32UpdateDiagnostics::default()
+    };
+    if delta != 0.0 && candidate == old_wide {
+        diagnostics.addition_lost_mass = delta.abs();
+    } else if candidate != 0.0 && next == 0.0 {
+        diagnostics.underflow_mass = candidate.abs();
+    } else if candidate != old_wide && next == old {
+        diagnostics.absorbed_mass = (candidate - old_wide).abs();
+    }
+    Ok((next, diagnostics))
+}
+
+/// Narrow an absolute diagnostic conversion without adding an artificial
+/// positive zero, preserving the sign of a negative zero source.
+pub fn checked_f32_conversion(
+    value: f64,
+    key: &LogicalKey,
+    action: ActionToken,
+    attempted_generation: u64,
+) -> Result<f32, StoreError> {
+    checked_f32_narrow(0.0, value, value, key, action, attempted_generation)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Native resident v1 checkpoint framing and bounded streaming reconstruction.
+//! Native resident checkpoint framing and bounded streaming reconstruction.
 use std::{
     ffi::OsStr,
     fs::File,
@@ -32,6 +32,9 @@ const REGRET_WIDTH: usize = 8;
 const WIDTHS: [usize; 3] = [HISTORY_WIDTH, ROW_WIDTH, REGRET_WIDTH];
 const INTEGER_WIDTH: usize = 4;
 const INTEGER_MAGIC: [u8; 8] = *b"RINRES02";
+const F32_WIDTH: usize = 4;
+const F32_KIND: u16 = 4;
+const F32_MAGIC: [u8; 8] = *b"RINRES03";
 const NAMES: [&str; 3] = ["history-0000.bin", "rows-0000.bin", "regrets-0000.bin"];
 const LABELS: [&str; 3] = ["history", "rows", "regrets"];
 
@@ -80,7 +83,9 @@ impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0; HEADER_BYTES];
         let integer = self.kind == 3 && self.width == INTEGER_WIDTH as u32;
-        let (magic, version) = if integer {
+        let (magic, version) = if self.kind == F32_KIND {
+            (F32_MAGIC, 3u16)
+        } else if integer {
             (INTEGER_MAGIC, 2u16)
         } else {
             (MAGIC, 1u16)
@@ -97,11 +102,16 @@ impl Header {
     }
 
     pub fn decode(bytes: [u8; HEADER_BYTES]) -> Result<Self, CodecError> {
-        let integer = bytes[..8] == INTEGER_MAGIC;
-        if !integer && bytes[..8] != MAGIC {
+        let version = if bytes[..8] == MAGIC {
+            1
+        } else if bytes[..8] == INTEGER_MAGIC {
+            2
+        } else if bytes[..8] == F32_MAGIC {
+            3
+        } else {
             return Err(CodecError::Invalid("resident segment magic"));
-        }
-        if bytes[8..12] != [if integer { 2 } else { 1 }, 0, 0, 0] {
+        };
+        if bytes[8..12] != [version, 0, 0, 0] {
             return Err(CodecError::Invalid("unsupported segment version"));
         }
         if bytes[14..16] != [0, 0] || bytes[48..].iter().any(|&byte| byte != 0) {
@@ -115,20 +125,14 @@ impl Header {
             count: u64_at(&bytes, 32),
             payload_bytes: u64_at(&bytes, 40),
         };
-        let index = header
-            .kind
-            .checked_sub(1)
-            .map(usize::from)
-            .filter(|&index| index < WIDTHS.len())
-            .ok_or(CodecError::Invalid("segment kind"))?;
-        let width = if integer {
-            INTEGER_WIDTH
-        } else {
-            WIDTHS[index]
+        let width = match (version, header.kind) {
+            (1, 1..=3) => WIDTHS[usize::from(header.kind - 1)],
+            (2, 3) => INTEGER_WIDTH,
+            (3, F32_KIND) => F32_WIDTH,
+            _ => return Err(CodecError::Invalid("segment kind or numeric format")),
         };
         if header.generation == 0
             || header.shard != 0
-            || (integer && index != 2)
             || header.width != width as u32
             || header.count.checked_mul(u64::from(header.width)) != Some(header.payload_bytes)
             || header
@@ -191,7 +195,7 @@ impl Segment {
             .ok_or(CodecError::Invalid("segment length overflow"))?;
         Ok(Self {
             name: NAMES[index].to_owned(),
-            kind: index as u16 + 1,
+            kind: segment_kind(index, format),
             shard: 0,
             width,
             count,
@@ -201,6 +205,14 @@ impl Segment {
                 .ok_or(CodecError::Invalid("segment file length overflow"))?,
             checksum: String::new(),
         })
+    }
+}
+
+fn segment_kind(index: usize, format: RegretFormat) -> u16 {
+    if index == 2 && format == RegretFormat::F32 {
+        F32_KIND
+    } else {
+        index as u16 + 1
     }
 }
 
@@ -228,6 +240,28 @@ impl IntegerRegretMetadata {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct F32RegretMetadata {
+    pub width: u8,
+    pub encoding: String,
+    pub rounding: String,
+    pub contract: String,
+    pub reduction: String,
+}
+
+impl F32RegretMetadata {
+    fn new() -> Self {
+        Self {
+            width: F32_WIDTH as u8,
+            encoding: "ieee754-binary32".into(),
+            rounding: "nearest-ties-even".into(),
+            contract: crate::numeric::F32_UPDATE_CONTRACT.into(),
+            reduction: INTEGER_REDUCTION.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -249,6 +283,8 @@ pub struct Manifest {
     pub segments: [Segment; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_regrets: Option<IntegerRegretMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f32_regrets: Option<F32RegretMetadata>,
 }
 
 fn digest_valid(digest: &str) -> bool {
@@ -260,23 +296,30 @@ fn digest_valid(digest: &str) -> bool {
 
 impl Manifest {
     pub fn regret_format(&self) -> RegretFormat {
-        match &self.integer_regrets {
-            None => RegretFormat::F64,
-            Some(metadata) => RegretFormat::I32 {
+        match (&self.integer_regrets, &self.f32_regrets) {
+            (Some(metadata), _) => RegretFormat::I32 {
                 units_per_chip: metadata.units_per_chip,
             },
+            (None, Some(_)) => RegretFormat::F32,
+            (None, None) => RegretFormat::F64,
         }
     }
 
     pub fn validate(&self) -> Result<(), CodecError> {
-        let valid_format = match &self.integer_regrets {
-            None => self.format == "resident-checkpoint-v1" && self.major == 1,
-            Some(metadata) => {
+        let valid_format = match (&self.integer_regrets, &self.f32_regrets) {
+            (None, None) => self.format == "resident-checkpoint-v1" && self.major == 1,
+            (Some(metadata), None) => {
                 self.format == "resident-checkpoint-v2"
                     && self.major == 2
                     && *metadata == IntegerRegretMetadata::new(metadata.units_per_chip)
                     && self.regret_format().validate().is_ok()
             }
+            (None, Some(metadata)) => {
+                self.format == "resident-checkpoint-v3"
+                    && self.major == 3
+                    && *metadata == F32RegretMetadata::new()
+            }
+            (Some(_), Some(_)) => false,
         };
         if !valid_format
             || self.minor != 0
@@ -311,7 +354,7 @@ impl Manifest {
         let mut aggregate = 0u64;
         for (index, segment) in self.segments.iter().enumerate() {
             if segment.name != NAMES[index]
-                || segment.kind != index as u16 + 1
+                || segment.kind != segment_kind(index, self.regret_format())
                 || !digest_valid(&segment.checksum)
             {
                 return Err(CodecError::Invalid("segment name, kind or checksum"));
@@ -806,6 +849,21 @@ pub(crate) fn write_segments_in(
                         }
                     }
                 }
+                RegretView::F32(values) => {
+                    let mut buffer = [0; BUFFER_BYTES];
+                    for values in values.chunks(BUFFER_BYTES / F32_WIDTH) {
+                        let bytes = &mut buffer[..values.len() * F32_WIDTH];
+                        for (&value, output) in
+                            values.iter().zip(bytes.as_chunks_mut::<F32_WIDTH>().0)
+                        {
+                            if !value.is_finite() {
+                                return Err(StoreError::Numeric("resident f32 regret").into());
+                            }
+                            output.copy_from_slice(&value.to_bits().to_le_bytes());
+                        }
+                        writer.bytes(bytes)?;
+                    }
+                }
                 RegretView::I32 { units, .. } => {
                     let mut buffer = [0; BUFFER_BYTES];
                     for values in units.chunks(BUFFER_BYTES / INTEGER_WIDTH) {
@@ -823,13 +881,14 @@ pub(crate) fn write_segments_in(
         },
     )?;
     let integer_regrets = match store.regret_format() {
-        RegretFormat::F64 => None,
+        RegretFormat::F64 | RegretFormat::F32 => None,
         RegretFormat::I32 { units_per_chip } => Some(IntegerRegretMetadata::new(units_per_chip)),
     };
-    let (format, major) = if integer_regrets.is_some() {
-        ("resident-checkpoint-v2", 2)
-    } else {
-        ("resident-checkpoint-v1", 1)
+    let f32_regrets = (store.regret_format() == RegretFormat::F32).then(F32RegretMetadata::new);
+    let (format, major) = match store.regret_format() {
+        RegretFormat::F64 => ("resident-checkpoint-v1", 1),
+        RegretFormat::I32 { .. } => ("resident-checkpoint-v2", 2),
+        RegretFormat::F32 => ("resident-checkpoint-v3", 3),
     };
     let manifest = Manifest {
         format: format.to_owned(),
@@ -851,6 +910,7 @@ pub(crate) fn write_segments_in(
         trainer,
         segments,
         integer_regrets,
+        f32_regrets,
     };
     manifest.validate()?;
     timings.io_nanos = history_io
@@ -942,23 +1002,37 @@ pub(crate) fn verify_integrity_in(
     manifest: &Manifest,
 ) -> Result<(), CodecError> {
     manifest.validate()?;
-    let mut buffer = [0; BUFFER_BYTES];
     for segment in &manifest.segments {
         read_segment(dir, segment, manifest.generation, |reader| {
-            while reader.remaining > 0 {
-                let len = reader.remaining.min(BUFFER_BYTES as u64) as usize;
-                reader.read(&mut buffer[..len])?;
-            }
-            Ok(())
+            verify_payload(reader, segment.kind)
         })?;
     }
     Ok(())
 }
 
-/// Bound integer record geometry and validate all checksums before reserving
+fn verify_payload(reader: &mut SegmentReader, kind: u16) -> Result<(), CodecError> {
+    let mut buffer = [0; BUFFER_BYTES];
+    while reader.remaining > 0 {
+        let len = reader.remaining.min(BUFFER_BYTES as u64) as usize;
+        let bytes = &mut buffer[..len];
+        reader.read(bytes)?;
+        if kind == F32_KIND
+            && bytes
+                .as_chunks::<F32_WIDTH>()
+                .0
+                .iter()
+                .any(|bits| !f32::from_bits(u32::from_le_bytes(*bits)).is_finite())
+        {
+            return Err(CodecError::Invalid("nonfinite f32 regret"));
+        }
+    }
+    Ok(())
+}
+
+/// Bound compact-format record geometry and validate all checksums before reserving
 /// the resident slabs. Full prefix topology and exact-key uniqueness are
 /// independently checked while reconstructing the dictionary and index.
-fn verify_integer_preallocation(
+fn verify_compact_preallocation(
     dir: &PinnedDirectory,
     manifest: &Manifest,
 ) -> Result<(), CodecError> {
@@ -999,12 +1073,7 @@ fn verify_integer_preallocation(
         Ok(())
     })?;
     read_segment(dir, regrets, manifest.generation, |reader| {
-        let mut buffer = [0; BUFFER_BYTES];
-        while reader.remaining > 0 {
-            let len = reader.remaining.min(BUFFER_BYTES as u64) as usize;
-            reader.read(&mut buffer[..len])?;
-        }
-        Ok(())
+        verify_payload(reader, regrets.kind)
     })
 }
 
@@ -1138,6 +1207,20 @@ pub(crate) fn verify_segments_with_digest_in(
                     }
                 }
             }
+            RegretView::F32(values) => {
+                let mut buffer = [0; BUFFER_BYTES];
+                for values in values.chunks(BUFFER_BYTES / F32_WIDTH) {
+                    let bytes = &mut buffer[..values.len() * F32_WIDTH];
+                    reader.read(bytes)?;
+                    for (&value, input) in values.iter().zip(bytes.as_chunks::<F32_WIDTH>().0) {
+                        if !value.is_finite() || *input != value.to_bits().to_le_bytes() {
+                            return Err(CodecError::Invalid(
+                                "f32 regret differs from frozen store",
+                            ));
+                        }
+                    }
+                }
+            }
             RegretView::I32 { units, .. } => {
                 let mut buffer = [0; BUFFER_BYTES];
                 for values in units.chunks(BUFFER_BYTES / INTEGER_WIDTH) {
@@ -1212,6 +1295,12 @@ pub struct ConversionStreetDrift {
     pub maximum_absolute_error_chips: f64,
     pub min_units: Option<i32>,
     pub max_units: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_f32_bits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_f32_bits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underflow_to_zero: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -1230,6 +1319,38 @@ pub fn convert_verified_f64_segments(
     limits: ResidentLimits,
     units_per_chip: u32,
 ) -> Result<(ResidentStore, ConversionDrift), CodecError> {
+    convert_verified_f64_segments_to_format(
+        dir,
+        expected_manifest_digest,
+        expected_namespace,
+        limits,
+        RegretFormat::I32 { units_per_chip },
+    )
+}
+
+/// Diagnostic conversion of verified f64 cumulative balances to binary32.
+pub fn convert_verified_f64_segments_to_f32(
+    dir: &Path,
+    expected_manifest_digest: &str,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+) -> Result<(ResidentStore, ConversionDrift), CodecError> {
+    convert_verified_f64_segments_to_format(
+        dir,
+        expected_manifest_digest,
+        expected_namespace,
+        limits,
+        RegretFormat::F32,
+    )
+}
+
+fn convert_verified_f64_segments_to_format(
+    dir: &Path,
+    expected_manifest_digest: &str,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    format: RegretFormat,
+) -> Result<(ResidentStore, ConversionDrift), CodecError> {
     let dir = PinnedDirectory::open(dir)?;
     let (manifest, digest) = read_manifest_in(&dir)?;
     if digest != expected_manifest_digest {
@@ -1243,9 +1364,70 @@ pub fn convert_verified_f64_segments(
             "conversion source geometry or namespace",
         ));
     }
-    let format = RegretFormat::I32 { units_per_chip };
     format.validate()?;
     reconstruct_segments(&dir, &manifest, expected_namespace, limits, format)
+}
+
+fn convert_payload<T>(
+    dir: &PinnedDirectory,
+    manifest: &Manifest,
+    prefixes: &crate::PrefixDictionary,
+    regrets: &mut SegmentReader,
+    payload: &mut [T],
+    drift: &mut ConversionDrift,
+    mut convert: impl FnMut(
+        f64,
+        &crate::LogicalKey,
+        ActionToken,
+        &mut ConversionStreetDrift,
+    ) -> Result<(T, f64), StoreError>,
+) -> Result<(), CodecError> {
+    read_segment(dir, &manifest.segments[1], manifest.generation, |rows| {
+        let mut path = [Edge::Action(0); 244];
+        let mut logical = crate::LogicalKey {
+            path: Vec::new(),
+            actor: 0,
+            street: 0,
+            bucket: 0,
+        };
+        logical
+            .path
+            .try_reserve_exact(path.len())
+            .map_err(|_| StoreError::Allocation)?;
+        for _ in 0..manifest.segments[1].count {
+            let (key, desc, actions) = read_row(rows.bytes()?, manifest.namespace)?;
+            let path = prefixes.expand_into(key.history(), &mut path)?;
+            logical.path.clear();
+            logical.path.extend_from_slice(path);
+            logical.actor = key.actor();
+            logical.street = key.street();
+            logical.bucket = key.bucket();
+            let stats = &mut drift.streets[usize::from(key.street())];
+            stats.rows += 1;
+            let mut source_positive = false;
+            let mut target_positive = false;
+            let extent = payload.len();
+            for (value, &action) in payload[desc.span(extent)?]
+                .iter_mut()
+                .zip(&actions[..desc.width()])
+            {
+                let source = f64::from_bits(u64::from_le_bytes(regrets.bytes()?));
+                let (target, chips) = convert(source, &logical, action, stats)?;
+                let error = (source - chips).abs();
+                stats.slots += 1;
+                stats.changed_values += u64::from(source != chips);
+                stats.positive_support_losses += u64::from(source > 0.0 && chips <= 0.0);
+                stats.positive_support_gains += u64::from(source <= 0.0 && chips > 0.0);
+                stats.sum_absolute_error_chips += error;
+                stats.maximum_absolute_error_chips = stats.maximum_absolute_error_chips.max(error);
+                source_positive |= source > 0.0;
+                target_positive |= chips > 0.0;
+                *value = target;
+            }
+            stats.uniform_fallback_changes += u64::from(source_positive != target_positive);
+        }
+        Ok(())
+    })
 }
 
 fn reconstruct_segments(
@@ -1280,11 +1462,11 @@ fn reconstruct_segments(
             return Err(CodecError::Invalid("segment header differs from manifest"));
         }
     }
-    // Integer checkpoints require checksum and record bounds admission before
+    // Compact checkpoints require checksum and record bounds admission before
     // allocating the arena. The reconstruction then checks full topology and
     // independently verifies checksums again while reading payload records.
     if format != RegretFormat::F64 {
-        verify_integer_preallocation(dir, manifest)?;
+        verify_compact_preallocation(dir, manifest)?;
     }
     let mut store = ResidentStore::new_with_format(expected_namespace, limits, format)?;
     read_segment(dir, &manifest.segments[0], manifest.generation, |reader| {
@@ -1385,65 +1567,80 @@ fn reconstruct_segments(
                 units,
                 units_per_chip,
             } if converting => {
-                read_segment(dir, &manifest.segments[1], manifest.generation, |rows| {
-                    let mut path = [Edge::Action(0); 244];
-                    let mut logical = crate::LogicalKey {
-                        path: Vec::new(),
-                        actor: 0,
-                        street: 0,
-                        bucket: 0,
-                    };
-                    logical
-                        .path
-                        .try_reserve_exact(path.len())
-                        .map_err(|_| StoreError::Allocation)?;
-                    for _ in 0..manifest.segments[1].count {
-                        let (key, desc, actions) = read_row(rows.bytes()?, expected_namespace)?;
-                        let path = store.prefixes.expand_into(key.history(), &mut path)?;
-                        logical.path.clear();
-                        logical.path.extend_from_slice(path);
-                        logical.actor = key.actor();
-                        logical.street = key.street();
-                        logical.bucket = key.bucket();
-                        let stats = &mut conversion_drift.streets[usize::from(key.street())];
-                        stats.rows += 1;
-                        let mut source_positive = false;
-                        let mut target_positive = false;
-                        for (value, &action) in units[desc.span(extent)?]
-                            .iter_mut()
-                            .zip(&actions[..desc.width()])
+                convert_payload(
+                    dir,
+                    manifest,
+                    &store.prefixes,
+                    reader,
+                    &mut units[..extent],
+                    &mut conversion_drift,
+                    |source, key, action, stats| {
+                        let (target, _) = crate::checked_integer_update(
+                            0,
+                            source,
+                            *units_per_chip,
+                            key,
+                            action,
+                            manifest.store_generation,
+                        )?;
+                        stats.min_units =
+                            Some(stats.min_units.map_or(target, |old| old.min(target)));
+                        stats.max_units =
+                            Some(stats.max_units.map_or(target, |old| old.max(target)));
+                        Ok((target, f64::from(target) / f64::from(*units_per_chip)))
+                    },
+                )?;
+            }
+            crate::arena::Payload::F32(payload) if converting => {
+                for stats in &mut conversion_drift.streets {
+                    stats.underflow_to_zero = Some(0);
+                }
+                convert_payload(
+                    dir,
+                    manifest,
+                    &store.prefixes,
+                    reader,
+                    &mut payload[..extent],
+                    &mut conversion_drift,
+                    |source, key, action, stats| {
+                        let target = crate::numeric::checked_f32_conversion(
+                            source,
+                            key,
+                            action,
+                            manifest.store_generation,
+                        )?;
+                        if stats
+                            .min_f32_bits
+                            .is_none_or(|old| target.total_cmp(&f32::from_bits(old)).is_lt())
                         {
-                            let source = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
-                            let (target, _) = crate::checked_integer_update(
-                                0,
-                                source,
-                                *units_per_chip,
-                                &logical,
-                                action,
-                                manifest.store_generation,
-                            )?;
-                            let chips = f64::from(target) / f64::from(*units_per_chip);
-                            let error = (source - chips).abs();
-                            stats.slots += 1;
-                            stats.changed_values += u64::from(source != chips);
-                            stats.positive_support_losses += u64::from(source > 0.0 && target <= 0);
-                            stats.positive_support_gains += u64::from(source <= 0.0 && target > 0);
-                            stats.sum_absolute_error_chips += error;
-                            stats.maximum_absolute_error_chips =
-                                stats.maximum_absolute_error_chips.max(error);
-                            stats.min_units =
-                                Some(stats.min_units.map_or(target, |old| old.min(target)));
-                            stats.max_units =
-                                Some(stats.max_units.map_or(target, |old| old.max(target)));
-                            source_positive |= source > 0.0;
-                            target_positive |= target > 0;
-                            *value = target;
+                            stats.min_f32_bits = Some(target.to_bits());
                         }
-                        stats.uniform_fallback_changes +=
-                            u64::from(source_positive != target_positive);
+                        if stats
+                            .max_f32_bits
+                            .is_none_or(|old| target.total_cmp(&f32::from_bits(old)).is_gt())
+                        {
+                            stats.max_f32_bits = Some(target.to_bits());
+                        }
+                        stats.underflow_to_zero = Some(
+                            stats.underflow_to_zero.unwrap_or(0)
+                                + u64::from(source != 0.0 && target == 0.0),
+                        );
+                        Ok((target, f64::from(target)))
+                    },
+                )?;
+            }
+            crate::arena::Payload::F32(payload) => {
+                let mut buffer = [0; BUFFER_BYTES];
+                for values in payload[..extent].chunks_mut(BUFFER_BYTES / F32_WIDTH) {
+                    let bytes = &mut buffer[..values.len() * F32_WIDTH];
+                    reader.read(bytes)?;
+                    for (value, input) in values.iter_mut().zip(bytes.as_chunks::<F32_WIDTH>().0) {
+                        *value = f32::from_bits(u32::from_le_bytes(*input));
+                        if !value.is_finite() {
+                            return Err(CodecError::Invalid("nonfinite f32 regret"));
+                        }
                     }
-                    Ok(())
-                })?;
+                }
             }
             crate::arena::Payload::I32 { units, .. } => {
                 let mut buffer = [0; BUFFER_BYTES];
@@ -1499,6 +1696,172 @@ mod tests {
         let mut overflow = golden;
         overflow[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(Header::decode(overflow).is_err());
+    }
+
+    #[test]
+    fn f32_conversion_round_trip_and_equal_width_isolation() {
+        let namespace = Namespace {
+            rules: [1; 32],
+            menu: [2; 32],
+            artifact: [3; 32],
+            buckets: [169, 4, 4, 4],
+        };
+        let limits = ResidentLimits::default();
+        let rows: Vec<_> = [
+            [-0.0, -f64::from_bits((1023 - 150) << 52)],
+            [
+                f64::from_bits(0xc1826fd387b50df4),
+                f64::from_bits((1023 - 149) << 52),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, regrets)| LogicalRow {
+            key: LogicalKey {
+                path: vec![],
+                actor: 2,
+                street: 0,
+                bucket: index as u16 + 1,
+            },
+            actions: vec![
+                ActionToken { tag: 0, total: 0 },
+                ActionToken { tag: 2, total: 0 },
+            ],
+            regrets: regrets.to_vec(),
+        })
+        .collect();
+        let source = ResidentStore::import(namespace, limits, &rows, 96, 96).unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_manifest = write_segments(
+            source_dir.path(),
+            &source,
+            1,
+            None,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let source_digest =
+            write_manifest(source_dir.path(), &source_manifest, |_| Ok(())).unwrap();
+        verify_segments(source_dir.path(), &source_manifest, &source).unwrap();
+        drop(source);
+        let (converted, drift) = convert_verified_f64_segments_to_f32(
+            source_dir.path(),
+            &source_digest,
+            namespace,
+            limits,
+        )
+        .unwrap();
+        assert_eq!(converted.next_pass(), 96);
+        assert_eq!(converted.generation(), 96);
+        assert_eq!(drift.streets[0].slots, 4);
+        assert_eq!(drift.streets[0].underflow_to_zero, Some(1));
+        assert_eq!(drift.streets[0].min_f32_bits, Some(0xcc137e9c));
+        assert_eq!(drift.streets[0].max_f32_bits, Some(1));
+        assert_eq!(read_manifest(source_dir.path()).unwrap().1, source_digest);
+        verify_integrity(source_dir.path(), &source_manifest).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = write_segments(
+            dir.path(),
+            &converted,
+            1,
+            None,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(manifest.format, "resident-checkpoint-v3");
+        assert_eq!(manifest.regret_format(), RegretFormat::F32);
+        assert_eq!(manifest.segments[2].kind, F32_KIND);
+        assert_eq!(manifest.segments[2].width, 4);
+        assert_eq!(
+            manifest.segments[2].payload_bytes * 2,
+            source_manifest.segments[2].payload_bytes
+        );
+        let path = dir.path().join(&manifest.segments[2].name);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"RINRES03");
+        let bits: Vec<u32> = bytes[HEADER_BYTES..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bits| u32::from_le_bytes(*bits))
+            .collect();
+        assert_eq!(bits, [0x80000000, 0x80000000, 0xcc137e9c, 1]);
+        verify_segments(dir.path(), &manifest, &converted).unwrap();
+        let restored = restore_segments_with_format(
+            dir.path(),
+            &manifest,
+            namespace,
+            limits,
+            RegretFormat::F32,
+        )
+        .unwrap();
+        assert_eq!(restored.physical_digest(), converted.physical_digest());
+        assert!(restore_segments(dir.path(), &manifest, namespace, limits).is_err());
+        let integer = RegretFormat::I32 { units_per_chip: 1 };
+        assert!(
+            restore_segments_with_format(dir.path(), &manifest, namespace, limits, integer)
+                .is_err()
+        );
+
+        let mut malformed = manifest.clone();
+        malformed.f32_regrets.as_mut().unwrap().rounding = "toward-zero".into();
+        assert!(malformed.validate().is_err());
+        malformed = manifest.clone();
+        malformed.integer_regrets = Some(IntegerRegretMetadata::new(1));
+        assert!(malformed.validate().is_err());
+
+        // Both payload formats occupy four bytes but their type tags are
+        // distinct. A recomputed segment checksum cannot legitimize a swap.
+        let mut swapped = bytes.clone();
+        swapped[..HEADER_BYTES]
+            .copy_from_slice(&Segment::new(2, 4, integer).unwrap().header(1).encode());
+        let mut forged = manifest.clone();
+        forged.segments[2].checksum = blake3::hash(&swapped).to_hex().to_string();
+        std::fs::write(&path, swapped).unwrap();
+        assert!(
+            restore_segments_with_format(dir.path(), &forged, namespace, limits, RegretFormat::F32)
+                .is_err()
+        );
+
+        for nonfinite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut damaged = bytes.clone();
+            damaged[HEADER_BYTES..HEADER_BYTES + 4]
+                .copy_from_slice(&nonfinite.to_bits().to_le_bytes());
+            let mut forged = manifest.clone();
+            forged.segments[2].checksum = blake3::hash(&damaged).to_hex().to_string();
+            std::fs::write(&path, damaged).unwrap();
+            assert!(matches!(
+                verify_integrity(dir.path(), &forged),
+                Err(CodecError::Invalid("nonfinite f32 regret"))
+            ));
+            assert!(matches!(
+                restore_segments_with_format(
+                    dir.path(),
+                    &forged,
+                    namespace,
+                    limits,
+                    RegretFormat::F32
+                ),
+                Err(CodecError::Invalid("nonfinite f32 regret"))
+            ));
+        }
+
+        // Even finite modified values with a correct checksum fail the raw
+        // physical digest check.
+        let mut changed = bytes;
+        changed[HEADER_BYTES] ^= 1;
+        let mut forged = manifest.clone();
+        forged.segments[2].checksum = blake3::hash(&changed).to_hex().to_string();
+        std::fs::write(path, changed).unwrap();
+        assert!(matches!(
+            restore_segments_with_format(dir.path(), &forged, namespace, limits, RegretFormat::F32),
+            Err(CodecError::Invalid("reconstructed physical digest"))
+        ));
     }
 
     #[test]
@@ -1623,6 +1986,24 @@ mod tests {
 
     #[test]
     fn integer_recovery_preserves_current_and_rejects_mixed_parent() {
+        recovery_preserves_current_and_rejects_mixed_parent(
+            RegretFormat::I32 { units_per_chip: 4 },
+            RegretFormat::F64,
+        );
+    }
+
+    #[test]
+    fn f32_recovery_preserves_current_and_rejects_equal_width_parent() {
+        recovery_preserves_current_and_rejects_mixed_parent(
+            RegretFormat::F32,
+            RegretFormat::I32 { units_per_chip: 4 },
+        );
+    }
+
+    fn recovery_preserves_current_and_rejects_mixed_parent(
+        format: RegretFormat,
+        incompatible_format: RegretFormat,
+    ) {
         use crate::{
             publish::{WriterLock, publish, publish_with_boundary},
             restore::recover_with_format,
@@ -1635,7 +2016,6 @@ mod tests {
             buckets: [169, 4, 4, 4],
         };
         let limits = ResidentLimits::default();
-        let format = RegretFormat::I32 { units_per_chip: 4 };
         let mut store = ResidentStore::new_with_format(namespace, limits, format).unwrap();
         let update = crate::Update {
             key: LogicalKey {
@@ -1681,7 +2061,8 @@ mod tests {
         let checkpoints = dir.path().join("checkpoints");
         let pointer = std::fs::read(checkpoints.join("CURRENT")).unwrap();
 
-        let mut incompatible = ResidentStore::new(namespace, limits).unwrap();
+        let mut incompatible =
+            ResidentStore::new_with_format(namespace, limits, incompatible_format).unwrap();
         incompatible
             .commit(
                 incompatible
@@ -1762,7 +2143,7 @@ mod tests {
                 &checkpoints,
                 namespace,
                 limits,
-                RegretFormat::F64,
+                incompatible_format,
                 |_| Ok(()),
                 |store, _| Ok(store)
             ),
