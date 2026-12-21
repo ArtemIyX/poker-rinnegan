@@ -291,6 +291,15 @@ class MixedPrecision(Experiment):
         required = ("mixed_precision_workers", "mixed_precision_docker", "mixed_precision_interchange")
         if receipt.get("passed") is not True or not all(field in receipt for field in required):
             return dict(status="unmeasured", reason="receipt lacks mixed-precision platform evidence")
+        sources = receipt.get("sources", [])
+        expected = source_provenance(v.ROOT)
+        if (not self.candidate_revision or len(sources) != 3 or any(
+                row.get("source_revision") != self.candidate_revision
+                or row.get("workspace_sha256") != expected["source_sha256"]
+                or row.get("lockfile_sha256") != expected["cargo_lock_sha256"]
+                or row.get("mixed_precision_script_sha256") != v.sha256(Path(__file__))
+                for row in sources)):
+            return dict(status="unmeasured", reason="platform result does not bind the candidate source and verification driver")
         return dict(status="ok", receipt=str(self.platform_parity), sha256=v.sha256(self.platform_parity))
 
     def pilot(self):
@@ -309,7 +318,9 @@ class MixedPrecision(Experiment):
         write_json(self.path / "memory-f32-equal-slot.json", memory)
         expanded = self.equal_byte_memory(reference, F32, equal_slot=candidate)
         forecast = expanded.get("forecast") or {}
-        resource_forecast = {"admitted": forecast.get("admitted") is True,
+        resource_forecast = {"status": "ok" if forecast.get("admitted") is True else
+                             "fail" if forecast.get("admitted") is False else "unmeasured",
+                             "admitted": forecast.get("admitted") is True,
                              "limiting_resource": forecast.get("limiting_resource"),
                              "safe_passes": forecast.get("safe_passes"),
                              "same_format_equal_slot_parity": expanded.get("same_format_equal_slot_parity")}
@@ -334,7 +345,9 @@ class MixedPrecision(Experiment):
                     and resource_forecast["admitted"] and choices["status"] == "ok"
                     and comparison["status"] == "ok" and quality.get("admitted") is True
                     and sampling["status"] == "ok")
-        gate = {"status": "ok" if admitted else "fail" if quality.get("status") == "fail" else "open",
+        failed = (memory["status"] == "fail" or expanded.get("equal_byte_payload_verified") is False
+                  or resource_forecast["status"] == "fail" or quality.get("status") == "fail")
+        gate = {"status": "ok" if admitted else "fail" if failed else "open",
                 "admitted": admitted, "quality": quality, "memory": memory, "equal_byte": expanded["status"],
                 "sampling": sampling["status"], "training_choice_trace": choices["status"],
                 "equal_byte_forecast": resource_forecast, "platform": self.platform_gate(),
@@ -377,7 +390,9 @@ class MixedPrecision(Experiment):
             utility = paired_interval(differences) if len(differences) == len(HELD_OUT) else None
             admitted = (utility is not None and utility["lower_95_mbb"] > -5
                         and len(metrics) == len(HELD_OUT) and all(row.get("admitted") for row in metrics.values()))
-            result = dict(status="ok" if admitted else "open", horizon=horizon, admitted=admitted,
+            failed = (any(row.get("status") == "fail" for row in metrics.values()) or
+                      (utility is not None and utility["lower_95_mbb"] <= -5))
+            result = dict(status="ok" if admitted else "fail" if failed else "open", horizon=horizon, admitted=admitted,
                           quality=metrics, utility=utility, sampling_sensitivity=sensitivities)
             write_json(self.path / f"held-out-{horizon}.json", result)
             if not admitted:

@@ -118,6 +118,24 @@ class IeeeOracleTests(unittest.TestCase):
 
 
 class MixedDriverTests(unittest.TestCase):
+    def test_platform_gate_binds_exact_candidate_source(self):
+        with tempfile.TemporaryDirectory() as work:
+            driver = object.__new__(mixed.MixedPrecision)
+            driver.candidate_revision = "a" * 40
+            driver.platform_parity = Path(work) / "parity.json"
+            source = dict(source_revision=driver.candidate_revision, workspace_sha256="source",
+                          lockfile_sha256="lock", mixed_precision_script_sha256="script")
+            receipt = dict(passed=True, mixed_precision_workers={}, mixed_precision_docker={},
+                           mixed_precision_interchange={}, sources=[dict(source) for _ in range(3)])
+            ir.write_json(driver.platform_parity, receipt)
+            with patch.object(mixed, "source_provenance", return_value={
+                    "source_sha256": "source", "cargo_lock_sha256": "lock"}), \
+                    patch.object(mixed.v, "sha256", return_value="script"):
+                self.assertEqual(driver.platform_gate()["status"], "ok")
+                receipt["sources"][1]["workspace_sha256"] = "stale"
+                ir.write_json(driver.platform_parity, receipt)
+                self.assertEqual(driver.platform_gate()["status"], "unmeasured")
+
     def test_f32_key_and_config_isolate_integer_fields(self):
         identity = ir.key("test", ir.F32, 17, 96, 9600, "empty")
         self.assertEqual(identity["format"], "f32")
