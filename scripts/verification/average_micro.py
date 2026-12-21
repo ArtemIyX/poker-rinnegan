@@ -24,6 +24,12 @@ def fixture(root, model, cadence=1):
     return config, root / "runs" / RUN_ID
 
 
+def checkpoint_digests(run):
+    with (run / "events.jsonl").open(encoding="utf-8") as events:
+        return {event["next_pass"]: event["logical_digest"] for line in events
+                if (event := json.loads(line)).get("event") == "checkpoint"}
+
+
 def mode_args(mode, first=96, count=3):
     return () if mode is None else (
         "--average-mode", mode, "--average-first-pass", str(first),
@@ -107,6 +113,11 @@ def main():
             v.require_matching(current["disabled"], current[label], "current-v1 policy")
             averaged[mode] = export(f"{label}-average", run, IDS[mode])
     combined_run = root / "combined" / "runs" / RUN_ID
+    control_boundaries = checkpoint_digests(root / "disabled" / "runs" / RUN_ID)
+    v.require_matching(sorted(control_boundaries), [96, 192, 288], "control sample boundaries")
+    for mode in IDS:
+        v.require_matching(checkpoint_digests(root / mode / "runs" / RUN_ID),
+                           control_boundaries, f"{mode} intermediate learning state")
     for mode in ("preflop-only", "postflop-only"):
         v.require_matching(averaged[mode][1],
                            export(f"combined-as-{mode}", combined_run, IDS[mode])[1],
@@ -138,6 +149,9 @@ def main():
     v.require_matching(averaged["combined"][1],
                        export("shifted-average", shifted, "combined-v1")[1], "shifted save cadence")
     check_window(shifted_state, 3)
+    v.require_matching(checkpoint_digests(run), control_boundaries, "restarted intermediate learning state")
+    v.require_matching(checkpoint_digests(shifted), {p: control_boundaries[p] for p in (96, 288)},
+                       "shifted common learning boundaries")
 
     config, legacy = fixture(root / "legacy", model)
     initial = start("legacy-96", config, None, 96)

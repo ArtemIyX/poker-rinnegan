@@ -162,7 +162,8 @@ def row_digests(path):
 
 def distances(current, candidate):
     data = [{"matched": 0, "missing_current": 0, "missing_candidate": 0, "undefined": 0,
-             "sum_tv": 0., "max_tv": 0.} for _ in range(4)]
+             "sum_tv": 0., "max_tv": 0., "defined_sum_tv": 0., "undefined_sum_tv": 0.}
+            for _ in range(4)]
     for key in current.keys() | candidate.keys():
         left, right = current.get(key), candidate.get(key)
         street = (left or right)[0]
@@ -178,8 +179,12 @@ def distances(current, candidate):
             tv = sum(abs(a - b) for a, b in zip(left[2], right[2], strict=True)) / 2
             row["sum_tv"] += tv
             row["max_tv"] = max(row["max_tv"], tv)
+            row["undefined_sum_tv" if right[3] else "defined_sum_tv"] += tv
     for row in data:
         row["mean_tv"] = row["sum_tv"] / row["matched"] if row["matched"] else None
+        row["defined"] = row["matched"] - row["undefined"]
+        row["defined_mean_tv"] = row["defined_sum_tv"] / row["defined"] if row["defined"] else None
+        row["undefined_mean_tv"] = row["undefined_sum_tv"] / row["undefined"] if row["undefined"] else None
     return data
 
 

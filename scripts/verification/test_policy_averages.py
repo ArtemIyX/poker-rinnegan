@@ -56,6 +56,8 @@ class QualificationTests(unittest.TestCase):
         rows = distances(left, right)
         self.assertEqual(rows[0]["mean_tv"], 0.25)
         self.assertEqual(rows[0]["undefined"], 1)
+        self.assertEqual(rows[0]["undefined_mean_tv"], 0.25)
+        self.assertIsNone(rows[0]["defined_mean_tv"])
         self.assertEqual(rows[1]["missing_candidate"], 1)
         self.assertEqual(rows[2]["missing_current"], 1)
         self.assertIsNone(rows[3]["mean_tv"])
