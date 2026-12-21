@@ -118,6 +118,13 @@ class IeeeOracleTests(unittest.TestCase):
 
 
 class MixedDriverTests(unittest.TestCase):
+    def test_unforced_worker_controls(self):
+        env = dict(RINNEGAN_WORKER_CPUS="0,2", RINNEGAN_WORKER_PROFILE="1",
+                   RINNEGAN_WORKER_PLACEMENT_RECEIPT="1", RINNEGAN_EQUITY_KERNEL="portable",
+                   RINNEGAN_WORKER_DEAL_LOCAL_ONLY="1", RINNEGAN_BUILD_REVISION="pinned")
+        mixed.clear_worker_experiments(env)
+        self.assertEqual(env, {"RINNEGAN_BUILD_REVISION": "pinned"})
+
     def test_platform_gate_binds_exact_candidate_source(self):
         with tempfile.TemporaryDirectory() as work:
             driver = object.__new__(mixed.MixedPrecision)

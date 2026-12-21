@@ -10,7 +10,7 @@ from integer_regrets import (
     CALIBRATION, F32 as F32_TAG, MIB, STARTS, Experiment, IntegerQualification,
     check_state, copy_run, key, manifest_digest, read_json, refusal_status, write_json, v,
 )
-from mixed_precision import archived_trace
+from mixed_precision import archived_trace, clear_worker_experiments
 from mixed_precision_oracle import F32 as IEEE32, F64 as IEEE64, add64, adjacent32, decode, next32, round_ieee, trace_rows
 from resident_recovery import checkpoint_inventory
 from scalability import exact_boundary
@@ -228,6 +228,7 @@ class DiagnosticContinuation(Experiment):
             if not attempt.exists():
                 break
         self.q = IntegerQualification(attempt, executable, model)
+        clear_worker_experiments(self.q.env)
 
     def verify_sources(self):
         for source, inventory in self.immutable.items():

@@ -93,6 +93,13 @@ def compare_choice_epoch(reference, candidate, first):
     return dict(matched_draws=matched, kind="identical")
 
 
+def clear_worker_experiments(environment):
+    for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE",
+                 "RINNEGAN_WORKER_PLACEMENT_RECEIPT", "RINNEGAN_EQUITY_KERNEL",
+                 "RINNEGAN_WORKER_DEAL_LOCAL_ONLY"):
+        environment.pop(name, None)
+
+
 class MixedPrecision(Experiment):
     def __init__(self, path, executable, baseline, model, sources, integer_evidence, platform_parity,
                  baseline_source=None, candidate_revision=None):
@@ -112,9 +119,7 @@ class MixedPrecision(Experiment):
                              "trace_inventory_sha256": TRACE_INVENTORY_SHA256,
                              "trace_inventory": self.trace_inventory,
                          })
-        for name in ("RINNEGAN_WORKER_CPUS", "RINNEGAN_WORKER_PROFILE",
-                     "RINNEGAN_WORKER_PLACEMENT_RECEIPT", "RINNEGAN_EQUITY_KERNEL"):
-            self.q.env.pop(name, None)
+        clear_worker_experiments(self.q.env)
 
     def verify_sources(self):
         super().verify_sources()
