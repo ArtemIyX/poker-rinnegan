@@ -1611,7 +1611,7 @@ def docker(evidence):
         raise RuntimeError("workspace changed during Docker verification")
 
 
-def compare(evidence, windows, linux, container, windows_peer, linux_peer):
+def compare(evidence, windows, linux, container, windows_peer, linux_peer, shared_conversion):
     def read(directory, filename):
         return json.loads((directory / filename).read_text(encoding="utf-8"))
 
@@ -1621,7 +1621,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
             raise RuntimeError(f"incomplete {mode} verification: {directory}")
 
     sources = [read(directory, "source.json") for directory in receipts]
-    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256", "qualification_script_sha256", "job_launcher_sha256"):
+    for key in ("source_revision", "workspace_sha256", "lockfile_sha256", "verification_script_sha256", "recovery_script_sha256", "frozen_script_sha256", "qualification_script_sha256", "job_launcher_sha256", "integer_script_sha256"):
         if any(source[key] != sources[0][key] for source in sources):
             raise RuntimeError(f"platform receipt mismatch in {key}")
 
@@ -1733,8 +1733,37 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         expected = {"boundary": frozen_left["boundaries"]["288"], "policy_sha256": frozen_left["policy_sha256"]}
         require_matching(result, {"96": expected, "192": expected}, f"{label} R1 peer continuation")
         frozen_peer[label] = result
-    integer_cli = read(windows, "phase_19-cli-vectors.json")
-    require_matching(integer_cli, read(linux, "phase_19-cli-vectors.json"), "integer native lifecycle fixtures")
+    integer_cli = read(windows, "phase_19-cli-vectors.json")["integer_native_lifecycle"]
+    linux_cli = read(linux, "phase_19-cli-vectors.json")["integer_native_lifecycle"]
+    # The local conversion fixtures use locally published source manifests.
+    # Their diagnostic identities bind those manifests, including build provenance.
+    require_matching({key: value for key, value in integer_cli.items() if key != "converted_digest"},
+                     {key: value for key, value in linux_cli.items() if key != "converted_digest"},
+                     "integer native lifecycle fixtures")
+    for value in (integer_cli["converted_digest"], linux_cli["converted_digest"]):
+        if not re.fullmatch(r"[a-f0-9]{64}", value):
+            raise RuntimeError("invalid local diagnostic conversion digest")
+    source_manifest_digest = (windows / "frozen-workers" / "boundary-96" / "checkpoints" / "CURRENT").read_text(
+        encoding="utf-8").splitlines()[2]
+    conversion_receipts = {}
+    for platform_name in ("windows", "linux"):
+        conversion = read(shared_conversion, f"{platform_name}.json")
+        restored = read(shared_conversion, f"{platform_name}-zero.json")
+        require_matching(conversion["status"], "ok", "shared-source conversion status")
+        require_matching(restored["status"], "ok", "shared-source restore status")
+        require_matching(conversion["diagnostic_conversion"]["source_manifest_digest"],
+                         source_manifest_digest, "shared immutable source manifest")
+        require_matching(conversion["last_durable_pass"], 96, "shared conversion boundary")
+        require_matching(restored["last_durable_pass"], 96, "shared conversion restore boundary")
+        require_matching(conversion["logical_digest"], restored["logical_digest"], "shared conversion restore digest")
+        conversion_receipts[platform_name] = {
+            "logical_digest": restored["logical_digest"],
+            "native_state_digest": restored["native_state_digest"],
+            "source": source_manifest_digest,
+            "initial_drift": conversion["diagnostic_conversion"]["conversion_drift"],
+        }
+    require_matching(conversion_receipts["windows"], conversion_receipts["linux"], "shared-source conversion parity")
+    integer_cli = {"windows": integer_cli, "linux": linux_cli, "shared_conversion": conversion_receipts}
     integer_left, integer_right = [read(directory / "integer-acceptance", "frozen-workers.json")
                                    for directory in (windows, linux)]
     for field in ("boundaries", "epochs", "policy_sha256", "independent_play", "integer_scale"):
@@ -1814,6 +1843,7 @@ def main():
     parser.add_argument("--docker", type=Path, help="completed Docker receipt")
     parser.add_argument("--windows-peer", type=Path, help="Windows reading Linux native checkpoint receipt")
     parser.add_argument("--linux-peer", type=Path, help="Linux reading Windows native checkpoint receipt")
+    parser.add_argument("--shared-conversion", type=Path, help="both platforms converting the same verified Windows R1 source")
     parser.add_argument("--local12", action="store_true", help="run full local12 artifacts on a card-stage-qualified native host")
     parser.add_argument("--revision", help="committed source revision to embed in each build")
     parser.add_argument("--restricted-reference", type=Path, help="optional independent blueprint-sizing.mjs path")
@@ -1823,11 +1853,11 @@ def main():
     if (args.local12 or args.restricted_reference) and args.mode != "native":
         parser.error("--local12 and --restricted-reference require native mode")
     if args.mode == "compare" and not all((args.windows, args.linux, args.docker,
-                                          args.windows_peer, args.linux_peer)):
-        parser.error("compare requires both native, Docker and cross-read receipts")
+                                          args.windows_peer, args.linux_peer, args.shared_conversion)):
+        parser.error("compare requires both native, Docker, cross-read and shared conversion receipts")
     evidence = Evidence(args.out.resolve())
     if args.mode == "compare":
-        compare(evidence, args.windows, args.linux, args.docker, args.windows_peer, args.linux_peer)
+        compare(evidence, args.windows, args.linux, args.docker, args.windows_peer, args.linux_peer, args.shared_conversion)
     elif args.mode == "native":
         native(evidence, args.local12, args.restricted_reference)
     else:

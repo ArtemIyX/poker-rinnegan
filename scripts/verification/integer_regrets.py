@@ -635,6 +635,11 @@ class Experiment:
             numeric = [r for r in selected if r["status"] == "numeric_refusal"]
             refused = [r for r in selected if r["status"] in ("refused", "incomplete")]
             rejected = bool(numeric) or any(r.get("gate", {}).get("status") == "fail" for r in selected)
+            rejected |= any(
+                gate["utility"]["lower_95_mbb"] <= -5
+                or any(policy["status"] == "fail" for policy in gate["policy"])
+                for gate in gates.values()
+            )
             status = "rejected" if rejected else "bounded experiments" if any(
                 r["identity"]["stage"] == "train" and r["status"] == "ok" for r in selected) else "unmeasured"
             summary["formats"][str(scale)] = dict(status=status, numeric_refusals=len(numeric),
