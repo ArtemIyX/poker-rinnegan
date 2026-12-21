@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -342,6 +343,30 @@ class Scalability:
         return records
 
 
+def compare_worker_profiles(records, reference_name, candidate_name):
+    ratios = []
+    for workers in (16, 32):
+        reference, candidate = [rates([row for row in records if row["variant"] == name
+                                       and row["workers"] == workers])
+                                for name in (reference_name, candidate_name)]
+        if reference is None or candidate is None:
+            return None
+        ratios.append(candidate["median"] / reference["median"])
+    return {"ratios": ratios, "geometric_mean": math.sqrt(math.prod(ratios))}
+
+
+def choose_worker(records, variants):
+    comparisons = [(variant, compare_worker_profiles(records, variants[0].name, variant.name))
+                   for variant in variants]
+    feasible = [(variant, result) for variant, result in comparisons
+                if result and min(result["ratios"]) >= 0.97]
+    if not feasible:
+        raise RuntimeError("no feasible worker variant")
+    best = max(result["geometric_mean"] for _, result in feasible)
+    # Favor the simplest lifetime when the improvement is statistically close.
+    return next(variant for variant, result in feasible if result["geometric_mean"] >= 0.98 * best)
+
+
 def choose_cache(records):
     candidates = []
     for budget in CACHE_BUDGETS:
@@ -502,15 +527,7 @@ def main():
                                  baseline_stages=stages)
                          for name in ("w0", "w1", "w2", "w3"))
         worker_results = experiment.run_group(variants, (STARTS[1],), (16, 32), ("same",), 3, "workers")
-        worker_rates = [(variant, rates([row for row in worker_results
-                                         if row["variant"] == variant.name and row["workers"] == 16]))
-                        for variant in variants]
-        feasible_workers = [(variant, stat["median"]) for variant, stat in worker_rates if stat]
-        if not feasible_workers:
-            raise RuntimeError("no feasible worker variant")
-        best_worker_rate = max(rate for _, rate in feasible_workers)
-        chosen_worker = next(variant.worker for variant, rate in feasible_workers
-                             if rate >= 0.98 * best_worker_rate)
+        chosen_worker = choose_worker(worker_results, variants).worker
         cache_variants = tuple(Variant(f"cache-{budget}", optimized.executable, "w3", budget)
                                for budget in CACHE_BUDGETS)
         cache = experiment.run_group(cache_variants, (STARTS[1],), (16,), ("same",), 3, "cache")
@@ -541,13 +558,30 @@ def main():
                           and row["variant"] in {variant.name for variant in feasible_rechecks}]
         selected_budget, _ = choose_cache(qualified_rows)
         selected = next(variant for variant in feasible_rechecks if variant.cache_mib == selected_budget)
-        optimized = Variant("optimized", optimized.executable, chosen_worker, selected_budget,
-                            baseline_stages=tuple(retained_stages), cache_bytes=selected.cache_bytes)
+        # Compare actual combinations. A cache budget selected with W3 must
+        # never be transferred to a fresh-cache executor without measurement.
+        worker_candidate = Variant("worker-default", optimized.executable, chosen_worker,
+                                   args.cache_mib, tuple(retained_stages))
+        cache_candidate = Variant("worker-cache", optimized.executable, "w3", selected_budget,
+                                  tuple(retained_stages), cache_bytes=selected.cache_bytes)
+        combined = experiment.run_group((worker_candidate, cache_candidate), (STARTS[1],),
+                                        (16, 32), ("same",), 3, "combined")
+        comparison = compare_worker_profiles(combined, worker_candidate.name, cache_candidate.name)
+        if comparison is None:
+            raise RuntimeError("combined worker/cache comparison incomplete")
+        chosen = (cache_candidate if min(comparison["ratios"]) >= 0.97
+                  and comparison["geometric_mean"] > 1.02 else worker_candidate)
+        optimized = Variant("optimized", optimized.executable, chosen.worker, chosen.cache_mib,
+                            tuple(retained_stages), cache_bytes=chosen.cache_bytes)
         q.evidence.write_json("selected-candidate.json", {
-            "worker_variant": optimized.worker, "aggregate_cache_mib": selected_budget,
-            "aggregate_cache_bytes": optimized.cache_bytes if optimized.cache_bytes is not None else selected_budget * MIB,
+            "worker_variant": optimized.worker, "aggregate_cache_mib": optimized.cache_mib,
+            "aggregate_cache_bytes": (optimized.cache_bytes if optimized.cache_bytes is not None else
+                                      optimized.cache_mib * MIB if optimized.cache_mib is not None else None),
             "retained_baseline_stages": retained_stages,
-            "selection": "smallest feasible cache within 2% of the best rechecked 10M median",
+            "selected_w3_cache_mib": selected_budget,
+            "selected_combination": chosen.name, "combined_comparison": comparison,
+            "selection": "smallest W3 cache within 2% of the best rechecked 10M median; "
+                         "then compare two complete worker/cache configurations at 16 and 32 workers",
         })
     if args.phase in ("all", "matrix"):
         experiment.run_group((baseline, optimized), STARTS, WORKERS, ("restart", "same"), 3, "primary")

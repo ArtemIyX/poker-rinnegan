@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scalability import MIB, TIMED, WARMUP, Scalability, Variant, choose_cache, timing_boundaries
+from scalability import MIB, TIMED, WARMUP, Scalability, Variant, choose_cache, choose_worker, timing_boundaries
 
 
 class ScalabilityAcceptance(unittest.TestCase):
@@ -40,6 +40,17 @@ class ScalabilityAcceptance(unittest.TestCase):
                     experiment.resume(variant, "zero", run, 1_000_320, 0, 16)
                 self.assertEqual(command.call_args.args[2],
                                  ["resume", "--run", run, "--additional-epochs", 0])
+
+    def test_worker_selection_considers_both_worker_counts(self):
+        variants = tuple(Variant(name, Path("rinnegan"), name) for name in ("w0", "w1", "w2", "w3"))
+        observations = [
+            dict(status="ok", variant=variant, workers=workers, rate=rate)
+            for variant, rates in (("w0", (100, 100)), ("w1", (100, 110)),
+                                   ("w2", (110, 96)), ("w3", (101, 109)))
+            for workers, rate in zip((16, 32), rates)
+            for _ in range(3)
+        ]
+        self.assertEqual(choose_worker(observations, variants).name, "w1")
 
     def test_smallest_cache_within_two_percent(self):
         observations = [
