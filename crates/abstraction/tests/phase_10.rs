@@ -231,6 +231,49 @@ fn latency(mut values: Vec<u128>) -> Value {
 }
 
 #[test]
+fn cache_lifetime_parity() {
+    let model = model();
+    let temp = tempfile::tempdir().unwrap();
+    let other = build_artifact(
+        &temp.path().join("manifest.json"),
+        ArtifactSpec {
+            seed: SEED + 1,
+            ..SPEC
+        },
+    )
+    .unwrap();
+    assert_ne!(model.identity(), other.identity());
+    let original = hidden_flop(false);
+    let mut cache = AssignmentCache::new(AssignmentCache::slot_bytes() * 4).unwrap();
+    let expected = model.assign(&original).unwrap().bucket;
+    let bytes = cache.stats().bytes;
+    assert!(!cache.assign(&model, &original).unwrap().hit);
+    assert!(cache.assign(&model, &original).unwrap().hit);
+    assert_eq!(cache.stats().deal_hits, 1);
+
+    cache.begin_epoch(true);
+    let result = cache.assign(&model, &original).unwrap();
+    assert!(result.hit);
+    assert_eq!(result.assignment.bucket, expected);
+    assert_eq!(cache.stats().deal_hits, 0);
+    assert_eq!(cache.stats().hits, 1);
+    let different = cache.assign(&other, &original).unwrap();
+    assert!(!different.hit);
+    assert_eq!(
+        different.assignment.bucket,
+        other.assign(&original).unwrap().bucket
+    );
+
+    cache.begin_epoch(false);
+    assert_eq!(cache.stats().bytes, bytes);
+    assert_eq!(cache.stats().hits, 0);
+    let result = cache.assign(&model, &original).unwrap();
+    assert!(!result.hit);
+    assert_eq!(result.assignment.bucket, expected);
+    assert_eq!(cache.stats().misses, 1);
+}
+
+#[test]
 fn cache_parity() {
     let model = model();
     let original = hidden_flop(false);
