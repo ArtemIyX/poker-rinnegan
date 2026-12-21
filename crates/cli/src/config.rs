@@ -9,6 +9,7 @@ use rinnegan_abstraction::{
     artifact::{ArtifactSpec, VerifiedArtifact},
 };
 use rinnegan_game::{RawRules, ValidatedRules};
+use rinnegan_store::{INTEGER_QUANTIZER, INTEGER_ROUNDING, RegretFormat};
 use rinnegan_trainer::{RunIdentity, RunLimits};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -100,12 +101,76 @@ struct RawTraining {
     algorithm: String,
     variant: String,
     regret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    units_per_chip: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rounding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quantizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostic_source: Option<String>,
     policy: String,
     pruning: bool,
     workers: u32,
     logical_chunk: u64,
     epoch_passes: u64,
     stop_after_passes: u64,
+}
+
+impl RawTraining {
+    fn regret_format(&self) -> Result<RegretFormat, ConfigError> {
+        let format = match (
+            self.regret.as_str(),
+            self.units_per_chip,
+            self.rounding.as_deref(),
+            self.quantizer.as_deref(),
+        ) {
+            ("f64", None, None, None) => RegretFormat::F64,
+            ("i32", Some(units_per_chip), Some(INTEGER_ROUNDING), Some(INTEGER_QUANTIZER))
+                if self.variant == "R1"
+                    && matches!(self.epoch_passes, 96 | 384)
+                    && self.logical_chunk == 6 =>
+            {
+                RegretFormat::I32 { units_per_chip }
+            }
+            _ => {
+                return Err(ConfigError::invalid(
+                    "f64 forbids integer quantization fields; i32 requires an explicit supported scale, ties-even rounding, epoch-sum-v1 quantizer, and the 96- or 384-pass R1 schedule",
+                ));
+            }
+        };
+        if let Some(source) = &self.diagnostic_source {
+            if !matches!(format, RegretFormat::I32 { .. })
+                || source.len() != 64
+                || !source
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(ConfigError::invalid(
+                    "diagnostic_source requires i32 and a lowercase 64-digit hexadecimal source manifest digest",
+                ));
+            }
+        }
+        format
+            .validate()
+            .map_err(|error| ConfigError::invalid(error.to_string()))?;
+        Ok(format)
+    }
+}
+
+impl RawConfig {
+    // All certified experiments share the immutable seed-17 card model.
+    // The independently varied training seed controls deal and action streams.
+    fn artifact_seed(&self) -> u64 {
+        if self
+            .resident_geometry
+            .is_some_and(|geometry| geometry.certified)
+        {
+            17
+        } else {
+            self.seed
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -282,6 +347,7 @@ fn card_stage_config(
         u16::try_from(buckets[2])
             .map_err(|_| ConfigError::invalid("invalid river bucket count"))?,
     ];
+    let artifact_seed = config.raw.artifact_seed();
     let manifest_path = output.map_or_else(
         || config.directory.join(config.raw.abstraction.artifact),
         Path::to_path_buf,
@@ -293,7 +359,7 @@ fn card_stage_config(
         full_profile_admitted: full_profile_error.is_none(),
         full_profile_error,
         artifact_spec: rinnegan_abstraction::artifact::ArtifactSpec {
-            seed: config.raw.seed,
+            seed: artifact_seed,
             buckets,
             training_count,
             held_out_count,
@@ -340,6 +406,10 @@ pub(crate) fn resident_training_config(path: &Path) -> Result<TrainingConfig, Co
 impl TrainingConfig {
     pub(crate) fn is_r1(&self) -> bool {
         self.spec.training.variant == "R1"
+    }
+
+    pub(crate) fn regret_format(&self) -> RegretFormat {
+        self.spec.training.regret_format()
     }
 
     pub(crate) fn is_local12(&self) -> bool {
@@ -413,7 +483,7 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         .checked_mul(3)
         .ok_or_else(|| ConfigError::invalid("map reservation overflow"))?;
     let artifact_spec = ArtifactSpec {
-        seed: raw.seed,
+        seed: raw.artifact_seed(),
         buckets: raw.abstraction.buckets.map(|value| value as u16),
         training_count: if local12 { 10_000 } else { 128 },
         held_out_count: if local12 { 2_000 } else { 32 },
@@ -434,7 +504,7 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
     limits.cache_bytes = limits.cache_bytes.min(cache_budget);
     limits.max_slots = limits
         .max_slots
-        .min(bytes(reservations.payload_bytes)? / size_of::<f64>());
+        .min(bytes(reservations.payload_bytes)? / raw.training.regret_format()?.stride());
     if let Some(geometry) = raw.resident_geometry {
         limits.max_slots = geometry.payload_slots;
         limits.max_rows = geometry
@@ -575,12 +645,20 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
 
     let training = &raw.training;
     if training.algorithm != "external-sampling"
-        || training.regret != "f64"
         || training.policy != "current-v1"
         || training.pruning
     {
         return Err(ConfigError::invalid(
             "unsupported reference training settings",
+        ));
+    }
+    let format = training.regret_format()?;
+    if matches!(format, RegretFormat::I32 { .. })
+        && !((raw.profile == "micro" && training.epoch_passes == 96)
+            || (raw.profile == "local12" && raw.resident_geometry.is_some()))
+    {
+        return Err(ConfigError::invalid(
+            "i32 requires micro R1 or local12 R1 with explicit resident geometry",
         ));
     }
     if training.workers == 0
@@ -659,10 +737,10 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
                 || ledger.internal_bytes != 40 * gib
                 || ledger.reservations.as_array() != [16, 10, 4, 2, 2, 2, 2, 2].map(|n| n * gib)
                 || raw.storage.min_free_gib < 50
-                || raw.seed != 17)
+                || !matches!(raw.seed, 17 | 29 | 43 | 71))
         {
             return Err(ConfigError::invalid(
-                "certified local12 requires seed 17, the 40/48 GiB ledger and 50 GiB disk floor",
+                "certified local12 requires a frozen training seed (17, 29, 43 or 71), the 40/48 GiB ledger and 50 GiB disk floor",
             ));
         }
     }
@@ -722,7 +800,9 @@ impl ValidatedConfig {
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
                 learning_fingerprint: None,
-                fingerprint_schema: if raw.resident_geometry.is_some() {
+                fingerprint_schema: if raw.training.regret == "i32" {
+                    5
+                } else if raw.resident_geometry.is_some() {
                     4
                 } else {
                     manifest::FINGERPRINT_SCHEMA
@@ -748,6 +828,10 @@ impl ValidatedConfig {
                     algorithm: raw.training.algorithm,
                     variant: raw.training.variant,
                     regret: raw.training.regret,
+                    units_per_chip: raw.training.units_per_chip,
+                    rounding: raw.training.rounding,
+                    quantizer: raw.training.quantizer,
+                    diagnostic_source: raw.training.diagnostic_source,
                     policy: raw.training.policy,
                     pruning: raw.training.pruning,
                     workers: raw.training.workers,
@@ -840,6 +924,61 @@ mod tests {
             "cca3bd4531ece0cd1c584781920222c3db1bd831adbcbf034a7346384b9b1ce0"
         );
         assert!(legacy.learning_fingerprint.is_none());
+    }
+
+    #[test]
+    fn integer_training_contract_and_identity() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/local12-pilot.toml");
+        let host = HostLimits::new(40 << 30, 48 << 30);
+        let spec = |config: ValidatedConfig| {
+            config
+                .into_spec(
+                    &host,
+                    ArtifactIdentity {
+                        path: "fixture".into(),
+                        status: "verified",
+                        digest: Some("card-model".into()),
+                    },
+                )
+                .unwrap()
+        };
+        let original = spec(prepare(&path).unwrap());
+        let serialized = serde_json::to_value(&original.training).unwrap();
+        assert!(serialized.get("units_per_chip").is_none());
+        assert!(serialized.get("rounding").is_none());
+        assert!(serialized.get("quantizer").is_none());
+
+        let mut previous = original.learning_fingerprint;
+        for scale in [1, 4, 16, 64, 256] {
+            let mut config = prepare(&path).unwrap();
+            let training = &mut config.raw.training;
+            training.regret = "i32".into();
+            assert!(training.regret_format().is_err());
+            training.units_per_chip = Some(scale);
+            training.rounding = Some(INTEGER_ROUNDING.into());
+            training.quantizer = Some(INTEGER_QUANTIZER.into());
+            assert_eq!(
+                training.regret_format().unwrap(),
+                RegretFormat::I32 {
+                    units_per_chip: scale
+                }
+            );
+            training.variant = "R0".into();
+            assert!(training.regret_format().is_err());
+            training.variant = "R1".into();
+            training.units_per_chip = Some(0);
+            assert!(training.regret_format().is_err());
+            training.units_per_chip = Some(scale);
+            training.regret = "f64".into();
+            assert!(training.regret_format().is_err());
+            training.regret = "i32".into();
+
+            let spec = spec(config);
+            assert_eq!(spec.fingerprint_schema, 5);
+            assert!(spec.learning_fingerprint.is_some());
+            assert_ne!(spec.learning_fingerprint, previous);
+            previous = spec.learning_fingerprint;
+        }
     }
 
     #[test]

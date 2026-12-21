@@ -1,5 +1,7 @@
 use rinnegan_cards::ChanceIdentity;
-use rinnegan_store::ActionLayoutKind;
+use rinnegan_store::{
+    ActionLayoutKind, INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING, RegretFormat,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{BudgetLedger, HostLimits};
@@ -84,12 +86,30 @@ pub struct TrainingSpec {
     pub(crate) algorithm: String,
     pub(crate) variant: String,
     pub(crate) regret: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) units_per_chip: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rounding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) quantizer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) diagnostic_source: Option<String>,
     pub(crate) policy: String,
     pub(crate) pruning: bool,
     pub(crate) workers: u32,
     pub(crate) logical_chunk: u64,
     pub(crate) epoch_passes: u64,
     pub(crate) stop_after_passes: u64,
+}
+
+impl TrainingSpec {
+    /// This type is constructed only by validated configuration resolution.
+    pub fn regret_format(&self) -> RegretFormat {
+        match self.units_per_chip {
+            Some(units_per_chip) => RegretFormat::I32 { units_per_chip },
+            None => RegretFormat::F64,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -146,12 +166,16 @@ fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
 
 fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
     let mut hash = Vec::new();
+    let format = spec.training.regret_format();
     if learning {
-        hash.extend_from_slice(b"rinnegan-learning-r1\0");
+        match format {
+            RegretFormat::F64 => hash.extend_from_slice(b"rinnegan-learning-r1\0"),
+            RegretFormat::I32 { .. } => hash.extend_from_slice(b"rinnegan-learning-r1-i32\0"),
+        }
         hash.extend_from_slice(&1u32.to_le_bytes());
         string(
             &mut hash,
-            rinnegan_trainer::epoch::contract(spec.training.epoch_passes)
+            rinnegan_trainer::epoch::contract_for_format(spec.training.epoch_passes, format)
                 .expect("validated R1 schedule"),
         );
     } else {
@@ -187,6 +211,14 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         &training.policy,
     ] {
         string(&mut hash, value);
+    }
+    if let RegretFormat::I32 { units_per_chip } = format {
+        hash.extend_from_slice(&units_per_chip.to_le_bytes());
+        string(&mut hash, INTEGER_ROUNDING);
+        string(&mut hash, INTEGER_QUANTIZER);
+        string(&mut hash, INTEGER_REDUCTION);
+        string(&mut hash, "i32-le");
+        hash.extend_from_slice(&(format.stride() as u32).to_le_bytes());
     }
     hash.extend_from_slice(&[u8::from(training.pruning)]);
     if !learning {
@@ -243,5 +275,9 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         string(&mut hash, value);
     }
     string(&mut hash, &spec.menu_digest);
+    if let Some(source) = &training.diagnostic_source {
+        string(&mut hash, "diagnostic-source-v1");
+        string(&mut hash, source);
+    }
     hash
 }

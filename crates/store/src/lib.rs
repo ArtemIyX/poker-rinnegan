@@ -8,6 +8,7 @@ pub mod codec;
 mod digest_bytes;
 pub mod key;
 mod layout;
+pub mod numeric;
 pub mod prefix;
 pub mod prepare;
 pub mod publish;
@@ -21,6 +22,10 @@ pub use arena::{
 pub use capacity::{Ledger, ResidentLimits};
 pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};
 pub use layout::ActionLayoutKind;
+pub use numeric::{
+    INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING, IntegerRegretError, RegretFormat,
+    checked_integer_update,
+};
 pub use prefix::{Edge, PrefixDictionary, PrefixPlan, ROOT};
 pub use prepare::PreparedBatch;
 pub use shard::{Mixer, ShardIndex};
@@ -40,6 +45,8 @@ pub enum StoreError {
     },
     #[error("resident numeric error: {0}")]
     Numeric(&'static str),
+    #[error(transparent)]
+    Integer(Box<IntegerRegretError>),
     #[error("stale resident preparation")]
     Stale,
     #[error("resident allocation failed")]
