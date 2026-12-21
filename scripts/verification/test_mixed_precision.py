@@ -124,7 +124,8 @@ class MixedDriverTests(unittest.TestCase):
             driver.candidate_revision = "a" * 40
             driver.platform_parity = Path(work) / "parity.json"
             source = dict(source_revision=driver.candidate_revision, workspace_sha256="source",
-                          lockfile_sha256="lock", mixed_precision_script_sha256="script")
+                          lockfile_sha256="lock", verification_script_sha256="script",
+                          recovery_script_sha256="script", frozen_script_sha256="script")
             receipt = dict(passed=True, mixed_precision_workers={}, mixed_precision_docker={},
                            mixed_precision_interchange={}, sources=[dict(source) for _ in range(3)])
             ir.write_json(driver.platform_parity, receipt)

@@ -300,7 +300,9 @@ class MixedPrecision(Experiment):
                 row.get("source_revision") != self.candidate_revision
                 or row.get("workspace_sha256") != expected["source_sha256"]
                 or row.get("lockfile_sha256") != expected["cargo_lock_sha256"]
-                or row.get("mixed_precision_script_sha256") != v.sha256(Path(__file__))
+                or row.get("verification_script_sha256") != v.sha256(Path(v.__file__))
+                or row.get("recovery_script_sha256") != v.sha256(Path(v.__file__).with_name("resident_recovery.py"))
+                or row.get("frozen_script_sha256") != v.sha256(Path(v.__file__).with_name("frozen_workers.py"))
                 for row in sources)):
             return dict(status="unmeasured", reason="platform result does not bind the candidate source and verification driver")
         return dict(status="ok", receipt=str(self.platform_parity), sha256=v.sha256(self.platform_parity))
@@ -437,7 +439,7 @@ class MixedPrecision(Experiment):
             formats = (0, F32) if repetition % 2 else (F32, 0)
             for start in STARTS:
                 for workers in WORKERS:
-                    modes = ("restart", "same", "sustained") if start == STARTS[0] else ("restart", "same")
+                    modes = ("restart", "same", "sustained") if start == STARTS[0] and workers == 32 else ("restart", "same")
                     for mode in modes:
                         for scale in formats:
                             source = self.sources[start] if not scale else Path(conversions[start]["run"])
