@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
     mem::size_of,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::Instant,
 };
@@ -285,6 +285,121 @@ pub struct Manifest {
     pub integer_regrets: Option<IntegerRegretMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f32_regrets: Option<F32RegretMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub average_blobs: Vec<AverageBlob>,
+}
+
+/// Immutable external averaging contribution. The digest covers all bytes,
+/// including its estimator-specific framing and metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AverageBlob {
+    pub digest: String,
+    pub bytes: u64,
+}
+
+pub const AVERAGING_DIRECTORY: &str = "averaging";
+
+impl AverageBlob {
+    pub fn path(&self, run: &Path) -> Result<PathBuf, CodecError> {
+        Ok(run.join(AVERAGING_DIRECTORY).join(self.file_name()?))
+    }
+
+    pub(crate) fn file_name(&self) -> Result<String, CodecError> {
+        if self.bytes == 0 || !digest_valid(&self.digest) {
+            return Err(CodecError::Invalid("average blob identity"));
+        }
+        Ok(format!("{}.bin", self.digest))
+    }
+}
+
+/// Manifest size already bounds the number of serialized references. Apply
+/// the same conservative bound before copying a caller-provided list.
+pub(crate) fn validate_average_blobs(blobs: &[AverageBlob]) -> Result<u64, CodecError> {
+    if blobs.len() > MANIFEST_MAX_BYTES / 80 {
+        return Err(CodecError::Invalid("average blob reference count"));
+    }
+    let mut total = 0u64;
+    for (index, blob) in blobs.iter().enumerate() {
+        blob.file_name()?;
+        if blobs[..index]
+            .iter()
+            .any(|other| other.digest == blob.digest)
+        {
+            return Err(CodecError::Invalid("duplicate average blob identity"));
+        }
+        total = total
+            .checked_add(blob.bytes)
+            .ok_or(CodecError::Invalid("average blob total bytes overflow"))?;
+    }
+    Ok(total)
+}
+
+pub(crate) fn average_blob_identity(mut file: &File) -> Result<AverageBlob, CodecError> {
+    let bytes = file.metadata()?.len();
+    if bytes == 0 {
+        return Err(CodecError::Invalid("empty average blob"));
+    }
+    let mut remaining = bytes;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0; BUFFER_BYTES];
+    while remaining != 0 {
+        let count = remaining.min(BUFFER_BYTES as u64) as usize;
+        file.read_exact(&mut buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    let mut extra = [0; 1];
+    if file.read(&mut extra)? != 0 || file.metadata()?.len() != bytes {
+        return Err(CodecError::Invalid("average blob extent changed"));
+    }
+    Ok(AverageBlob {
+        digest: hasher.finalize().to_hex().to_string(),
+        bytes,
+    })
+}
+
+pub(crate) fn verify_average_blobs_in(
+    run: &PinnedDirectory,
+    blobs: &[AverageBlob],
+) -> Result<(), CodecError> {
+    validate_average_blobs(blobs)?;
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let directory = run.open_child_dir(OsStr::new(AVERAGING_DIRECTORY))?;
+    for blob in blobs {
+        let file = directory.open_file(OsStr::new(&blob.file_name()?))?;
+        if file.metadata()?.len() != blob.bytes || average_blob_identity(&file)? != *blob {
+            return Err(CodecError::Invalid("average blob length or digest"));
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_average_blobs(run: &Path, blobs: &[AverageBlob]) -> Result<(), CodecError> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    verify_average_blobs_in(&PinnedDirectory::open(run)?, blobs)
+}
+
+fn verify_generation_average_blobs(dir: &Path, manifest: &Manifest) -> Result<(), CodecError> {
+    if manifest.average_blobs.is_empty() {
+        return Ok(());
+    }
+    let run = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(CodecError::Invalid("averaged checkpoint run path"))?;
+    verify_average_blobs(
+        if run.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            run
+        },
+        &manifest.average_blobs,
+    )
 }
 
 fn digest_valid(digest: &str) -> bool {
@@ -321,8 +436,14 @@ impl Manifest {
             }
             (Some(_), Some(_)) => false,
         };
+        let valid_minor = if self.average_blobs.is_empty() {
+            self.minor == 0
+        } else {
+            self.regret_format() == RegretFormat::F64 && self.minor == 1
+        };
+        validate_average_blobs(&self.average_blobs)?;
         if !valid_format
-            || self.minor != 0
+            || !valid_minor
             || self.byte_order != "little-endian"
             || self.validation != "sealed"
             || self.generation == 0
@@ -911,6 +1032,7 @@ pub(crate) fn write_segments_in(
         segments,
         integer_regrets,
         f32_regrets,
+        average_blobs: Vec::new(),
     };
     manifest.validate()?;
     timings.io_nanos = history_io
@@ -994,6 +1116,8 @@ pub(crate) fn read_manifest_in(dir: &PinnedDirectory) -> Result<(Manifest, Strin
 }
 
 pub fn verify_integrity(dir: &Path, manifest: &Manifest) -> Result<(), CodecError> {
+    manifest.validate()?;
+    verify_generation_average_blobs(dir, manifest)?;
     verify_integrity_in(&PinnedDirectory::open(dir)?, manifest)
 }
 
@@ -1082,6 +1206,8 @@ pub fn verify_segments(
     manifest: &Manifest,
     store: &ResidentStore,
 ) -> Result<(), CodecError> {
+    manifest.validate()?;
+    verify_generation_average_blobs(dir, manifest)?;
     verify_segments_in(&PinnedDirectory::open(dir)?, manifest, store)
 }
 
@@ -1254,6 +1380,8 @@ pub fn restore_segments_with_format(
     limits: ResidentLimits,
     format: RegretFormat,
 ) -> Result<ResidentStore, CodecError> {
+    manifest.validate()?;
+    verify_generation_average_blobs(dir, manifest)?;
     restore_segments_in(
         &PinnedDirectory::open(dir)?,
         manifest,
@@ -1358,6 +1486,11 @@ fn convert_verified_f64_segments_to_format(
     }
     if manifest.regret_format() != RegretFormat::F64 {
         return Err(CodecError::Incompatible("conversion source must be f64"));
+    }
+    if !manifest.average_blobs.is_empty() {
+        return Err(CodecError::Incompatible(
+            "conversion source includes averaging contributions",
+        ));
     }
     if manifest.namespace != expected_namespace || manifest.limits != limits {
         return Err(CodecError::Incompatible(

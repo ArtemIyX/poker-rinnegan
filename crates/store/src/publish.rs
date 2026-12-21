@@ -14,8 +14,10 @@ use serde::Serialize;
 use crate::{
     ResidentStore,
     codec::{
-        CodecError, ParentIdentity, PinnedDirectory, baseline_persistence, forecast_bytes,
-        verify_integrity_in, verify_segments_with_digest_in, write_manifest_in, write_segments_in,
+        AVERAGING_DIRECTORY, AverageBlob, CodecError, ParentIdentity, PinnedDirectory,
+        average_blob_identity, baseline_persistence, forecast_bytes, validate_average_blobs,
+        verify_average_blobs_in, verify_integrity_in, verify_segments_with_digest_in,
+        write_manifest_in, write_segments_in,
     },
 };
 
@@ -112,6 +114,22 @@ pub struct PublishReceipt {
     pub physical_digest: String,
     pub directory_sync_supported: bool,
     pub cleanup_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub average_inventory: Option<AverageInventory>,
+}
+
+/// Immutable blobs are retained independently of generation pruning. The
+/// unreferenced-by-current total includes valid fallback dependencies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AverageInventory {
+    pub referenced_bytes: u64,
+    pub sealed_bytes: u64,
+    pub sealed_files: u64,
+    pub staged_bytes: u64,
+    pub staged_files: u64,
+    pub other_bytes: u64,
+    pub other_files: u64,
+    pub sealed_bytes_not_in_current: u64,
 }
 
 fn elapsed(started: Instant) -> u64 {
@@ -178,6 +196,156 @@ fn unique_name(prefix: &str) -> String {
     format!("{prefix}-{}-{elapsed}-{serial}", std::process::id())
 }
 
+const AVERAGE_STAGE_PREFIX: &str = ".stage-average";
+
+fn average_directory(lock: &WriterLock, create: bool) -> Result<PinnedDirectory, CodecError> {
+    let name = OsStr::new(AVERAGING_DIRECTORY);
+    match lock.directory.open_child_dir(name) {
+        Ok(directory) => Ok(directory),
+        Err(CodecError::Io(error)) if create && error.kind() == io::ErrorKind::NotFound => {
+            lock.directory.create_child_dir(name)?;
+            lock.directory.sync()?;
+            lock.directory.open_child_dir(name)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn require_writer(lock: &WriterLock) -> Result<(), CodecError> {
+    if !lock.exclusive || lock.file.is_none() {
+        return Err(CodecError::Invalid(
+            "publication requires exclusive run ownership",
+        ));
+    }
+    Ok(())
+}
+
+/// Allocate a private, nonexistent staging pathname. The estimator opens it
+/// with create-new, owns its bounded writes and sync, and calls seal only on
+/// a complete contribution.
+pub fn average_stage_path(lock: &WriterLock) -> Result<PathBuf, CodecError> {
+    require_writer(lock)?;
+    average_directory(lock, true)?;
+    Ok(lock
+        .run
+        .join(AVERAGING_DIRECTORY)
+        .join(unique_name(AVERAGE_STAGE_PREFIX)))
+}
+
+/// Seal a single complete contribution under its BLAKE3 identity. Existing
+/// exact contents can be reused after interruption; a mismatched blob is
+/// never overwritten. The checkpoint manifest remains the commit point.
+pub fn seal_average_blob(
+    lock: &WriterLock,
+    staged: &Path,
+    min_free_bytes: u64,
+    mut free_space: impl FnMut(&Path) -> io::Result<u64>,
+) -> Result<AverageBlob, CodecError> {
+    require_writer(lock)?;
+    let root = lock.run.join(AVERAGING_DIRECTORY);
+    if staged.parent() != Some(root.as_path()) {
+        return Err(CodecError::Invalid("average stage path"));
+    }
+    let stage_name = staged
+        .file_name()
+        .filter(|name| {
+            name.to_str()
+                .is_some_and(|name| name.starts_with(AVERAGE_STAGE_PREFIX))
+        })
+        .ok_or(CodecError::Invalid("average stage name"))?;
+    let directory = average_directory(lock, false)?;
+    check_floor(free_space(&root)?, min_free_bytes)?;
+    let file = directory.open_file_write(stage_name)?;
+    environment_boundary("before-average-blob-sync")?;
+    file.sync_all()?;
+    environment_boundary("after-average-blob-sync")?;
+    let blob = average_blob_identity(&file)?;
+    drop(file);
+    let sealed_name = blob.file_name()?;
+    let sealed_name = OsStr::new(&sealed_name);
+    match directory.open_file(sealed_name) {
+        Ok(existing) => {
+            if average_blob_identity(&existing)? != blob {
+                return Err(CodecError::Invalid("existing average blob differs"));
+            }
+            drop(existing);
+            directory.unlink_file(stage_name)?;
+        }
+        Err(CodecError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            environment_boundary("before-average-blob-rename")?;
+            directory.rename_generation_noreplace(stage_name, sealed_name)?;
+            environment_boundary("after-average-blob-rename")?;
+        }
+        Err(error) => return Err(error),
+    }
+    environment_boundary("before-average-directory-sync")?;
+    directory.sync()?;
+    environment_boundary("after-average-directory-sync")?;
+    check_floor(free_space(&root)?, min_free_bytes)?;
+    Ok(blob)
+}
+
+/// Count current references and physical averaging files without building a
+/// generation-sized inventory. Files not in the current manifest remain on
+/// disk to protect fallback generations and interrupted publications.
+pub fn average_inventory(
+    run: &Path,
+    blobs: &[AverageBlob],
+) -> Result<AverageInventory, CodecError> {
+    let run = PinnedDirectory::open(run)?;
+    average_inventory_in(&run, blobs)
+}
+
+fn average_inventory_in(
+    run: &PinnedDirectory,
+    blobs: &[AverageBlob],
+) -> Result<AverageInventory, CodecError> {
+    let mut inventory = AverageInventory {
+        referenced_bytes: validate_average_blobs(blobs)?,
+        ..AverageInventory::default()
+    };
+    let directory = match run.open_child_dir(OsStr::new(AVERAGING_DIRECTORY)) {
+        Ok(directory) => directory,
+        Err(CodecError::Io(error))
+            if blobs.is_empty() && error.kind() == io::ErrorKind::NotFound =>
+        {
+            return Ok(inventory);
+        }
+        Err(error) => return Err(error),
+    };
+    directory.for_each_entry(|entry| {
+        let file = directory.open_file(entry)?;
+        let bytes = file.metadata()?.len();
+        let name = entry.to_str().unwrap_or_default();
+        let (byte_count, file_count) = if name.strip_suffix(".bin").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            (&mut inventory.sealed_bytes, &mut inventory.sealed_files)
+        } else if name.starts_with(AVERAGE_STAGE_PREFIX) {
+            (&mut inventory.staged_bytes, &mut inventory.staged_files)
+        } else {
+            (&mut inventory.other_bytes, &mut inventory.other_files)
+        };
+        *byte_count = byte_count
+            .checked_add(bytes)
+            .ok_or(CodecError::Invalid("average inventory bytes overflow"))?;
+        *file_count = file_count
+            .checked_add(1)
+            .ok_or(CodecError::Invalid("average inventory files overflow"))?;
+        Ok(())
+    })?;
+    inventory.sealed_bytes_not_in_current = inventory
+        .sealed_bytes
+        .checked_sub(inventory.referenced_bytes)
+        .ok_or(CodecError::Invalid(
+            "average inventory below referenced extent",
+        ))?;
+    Ok(inventory)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn publish(
     lock: &WriterLock,
@@ -202,6 +370,33 @@ pub fn publish(
     )
 }
 
+/// Publish one complete generation with its immutable average contributions.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with_average_blobs(
+    lock: &WriterLock,
+    store: &ResidentStore,
+    trainer: serde_json::Value,
+    logical_digest: String,
+    parent: Option<ParentIdentity>,
+    keep_generations: usize,
+    min_free_bytes: u64,
+    free_space: impl FnMut(&Path) -> io::Result<u64>,
+    blobs: &[AverageBlob],
+) -> Result<PublishReceipt, CodecError> {
+    publish_with_boundary_and_average_blobs(
+        lock,
+        store,
+        trainer,
+        logical_digest,
+        parent,
+        keep_generations,
+        min_free_bytes,
+        free_space,
+        blobs,
+        environment_boundary,
+    )
+}
+
 /// Explicit boundary injection keeps deterministic unit tests separate from
 /// external process interruption tests.
 #[allow(clippy::too_many_arguments)]
@@ -213,14 +408,43 @@ pub fn publish_with_boundary(
     parent: Option<ParentIdentity>,
     keep_generations: usize,
     min_free_bytes: u64,
+    free_space: impl FnMut(&Path) -> io::Result<u64>,
+    boundary: impl FnMut(&str) -> Result<(), CodecError>,
+) -> Result<PublishReceipt, CodecError> {
+    publish_with_boundary_and_average_blobs(
+        lock,
+        store,
+        trainer,
+        logical_digest,
+        parent,
+        keep_generations,
+        min_free_bytes,
+        free_space,
+        &[],
+        boundary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with_boundary_and_average_blobs(
+    lock: &WriterLock,
+    store: &ResidentStore,
+    trainer: serde_json::Value,
+    logical_digest: String,
+    parent: Option<ParentIdentity>,
+    keep_generations: usize,
+    min_free_bytes: u64,
     mut free_space: impl FnMut(&Path) -> io::Result<u64>,
+    blobs: &[AverageBlob],
     mut boundary: impl FnMut(&str) -> Result<(), CodecError>,
 ) -> Result<PublishReceipt, CodecError> {
     let started = Instant::now();
     let sync_nanos = Cell::new(0u64);
-    if !lock.exclusive || lock.file.is_none() {
-        return Err(CodecError::Invalid(
-            "publication requires exclusive run ownership",
+    require_writer(lock)?;
+    validate_average_blobs(blobs)?;
+    if !blobs.is_empty() && store.regret_format() != crate::RegretFormat::F64 {
+        return Err(CodecError::Incompatible(
+            "averaging requires f64 regret storage",
         ));
     }
     if keep_generations < 2 {
@@ -260,6 +484,11 @@ pub fn publish_with_boundary(
     }
 
     let parent_verify_started = Instant::now();
+    if !blobs.is_empty() {
+        boundary("before-average-blob-verification")?;
+        verify_average_blobs_in(&lock.directory, blobs)?;
+        boundary("after-average-blob-verification")?;
+    }
     if let Some(previous) = &parent {
         let (parent_dir, manifest, digest) = read_generation_in(&directory, previous.generation)?;
         if previous.manifest_digest != digest || manifest.next_pass > store.next_pass() {
@@ -268,6 +497,13 @@ pub fn publish_with_boundary(
             ));
         }
         verify_integrity_in(&parent_dir, &manifest)?;
+        // Parent blobs also remain complete. Shared immutable references have
+        // just been verified together with the proposed generation.
+        for blob in &manifest.average_blobs {
+            if !blobs.contains(blob) {
+                verify_average_blobs_in(&lock.directory, std::slice::from_ref(blob))?;
+            }
+        }
         if manifest.regret_format() != store.regret_format() {
             return Err(CodecError::Incompatible("checkpoint parent regret format"));
         }
@@ -305,7 +541,7 @@ pub fn publish_with_boundary(
     };
     let segment_started = Instant::now();
     let segment_sync_before = sync_nanos.get();
-    let (manifest, segment_timings) = write_segments_in(
+    let (mut manifest, segment_timings) = write_segments_in(
         &stage,
         store,
         generation,
@@ -319,6 +555,10 @@ pub fn publish_with_boundary(
     let segment_encoding_nanos = segment_write_nanos
         .saturating_sub(segment_sync_nanos)
         .saturating_sub(segment_timings.io_nanos);
+    if !blobs.is_empty() {
+        manifest.minor = 1;
+        manifest.average_blobs = blobs.to_vec();
+    }
     let manifest_digest = write_manifest_in(&stage, &manifest, &mut boundary)?;
     let generation_bytes = generation_bytes(&stage)?;
     check_floor(free_space(&checkpoints)?, min_free_bytes)?;
@@ -374,6 +614,7 @@ pub fn publish_with_boundary(
     // through the reader with bounded streaming buffers.
     let written_digest = (!baseline_persistence()).then_some(manifest.physical_digest.as_str());
     verify_segments_with_digest_in(&completed, &reopened, store, written_digest)?;
+    verify_average_blobs_in(&lock.directory, &reopened.average_blobs)?;
     let verify_nanos = elapsed(verify_started);
 
     let bytes_written = generation_bytes
@@ -385,7 +626,13 @@ pub fn publish_with_boundary(
         boundary("after-verification")?;
         boundary("before-retention")?;
         boundary("during-retention")?;
-        retain(&directory, parent, keep_generations, &mut boundary)?;
+        retain(
+            &directory,
+            &lock.directory,
+            parent,
+            keep_generations,
+            &mut boundary,
+        )?;
         boundary("after-retention")?;
         let sync_started = Instant::now();
         let result = directory.sync();
@@ -395,6 +642,24 @@ pub fn publish_with_boundary(
     let retention_nanos = elapsed(retention_started);
     let retention_sync_nanos = sync_nanos.get().saturating_sub(retention_sync_before);
     let mut cleanup_warning = cleanup.err().map(|error| error.to_string());
+    let average_inventory = if blobs.is_empty() {
+        None
+    } else {
+        match average_inventory_in(&lock.directory, blobs) {
+            Ok(inventory) => Some(inventory),
+            Err(error) => {
+                let message =
+                    format!("measure averaging file inventory after verification: {error}");
+                if let Some(warning) = &mut cleanup_warning {
+                    warning.push_str("; ");
+                    warning.push_str(&message);
+                } else {
+                    cleanup_warning = Some(message);
+                }
+                None
+            }
+        }
+    };
     let free_after = match free_space(&checkpoints) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
@@ -430,6 +695,7 @@ pub fn publish_with_boundary(
         physical_digest: manifest.physical_digest,
         directory_sync_supported: cfg!(unix),
         cleanup_warning,
+        average_inventory,
     })
 }
 
@@ -462,6 +728,7 @@ fn generation_bytes(directory: &PinnedDirectory) -> Result<u64, CodecError> {
 /// or unreferenced generations are evidence, so never prune them automatically.
 fn retain(
     pinned: &PinnedDirectory,
+    run: &PinnedDirectory,
     mut parent: Option<ParentIdentity>,
     keep_generations: usize,
     boundary: &mut impl FnMut(&str) -> Result<(), CodecError>,
@@ -480,7 +747,9 @@ fn retain(
             // also stops traversal so the evidence survives.
             _ => break,
         };
-        if verify_integrity_in(&directory, &manifest).is_err() {
+        if verify_integrity_in(&directory, &manifest).is_err()
+            || verify_average_blobs_in(run, &manifest.average_blobs).is_err()
+        {
             break;
         }
         parent = manifest.parent.clone();

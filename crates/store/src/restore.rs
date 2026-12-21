@@ -7,7 +7,7 @@ use crate::{
     Namespace, RegretFormat, ResidentLimits, ResidentStore, StoreError,
     codec::{
         CodecError, Manifest, ParentIdentity, PinnedDirectory, read_manifest_in,
-        restore_segments_in, verify_integrity_in,
+        restore_segments_in, verify_average_blobs, verify_integrity_in,
     },
     publish::{POINTER_MAX_BYTES, pointer_version},
 };
@@ -188,12 +188,17 @@ fn terminal(error: &CodecError) -> bool {
 /// Parent generations are self-contained and may have been pruned. If an
 /// intact parent remains, check that it has exactly the declared identity.
 /// A damaged parent does not make an otherwise complete child unusable.
-fn validate_parent(checkpoints: &PinnedDirectory, manifest: &Manifest) -> Result<(), CodecError> {
+fn validate_parent(
+    checkpoints: &PinnedDirectory,
+    run: &Path,
+    manifest: &Manifest,
+) -> Result<(), CodecError> {
     if let Some(parent) = &manifest.parent
         && let Ok((directory, actual, digest)) = read_generation_in(checkpoints, parent.generation)
         && actual.generation == parent.generation
         && (digest != parent.manifest_digest || actual.regret_format() != manifest.regret_format())
         && verify_integrity_in(&directory, &actual).is_ok()
+        && verify_average_blobs(run, &actual.average_blobs).is_ok()
     {
         if actual.regret_format() != manifest.regret_format() {
             return Err(CodecError::Invalid(
@@ -210,6 +215,7 @@ fn validate_parent(checkpoints: &PinnedDirectory, manifest: &Manifest) -> Result
 #[allow(clippy::too_many_arguments)]
 fn candidate<T>(
     checkpoints: &PinnedDirectory,
+    run: &Path,
     generation: u64,
     pointer_digest: Option<&str>,
     expected_namespace: Namespace,
@@ -225,7 +231,10 @@ fn candidate<T>(
         return Err(CodecError::Invalid("CURRENT manifest digest mismatch"));
     }
     *known_pass = Some(manifest.next_pass);
-    validate_parent(checkpoints, &manifest)?;
+    validate_parent(checkpoints, run, &manifest)?;
+    // A generation with missing or corrupted averaging data is incomplete.
+    // Verify every reference before allocating or activating its training arena.
+    verify_average_blobs(run, &manifest.average_blobs)?;
     // Distinguish a complete but incompatible checkpoint from a damaged
     // candidate. A valid requested identity mismatch cannot trigger rollback.
     let compatibility = if manifest.namespace != expected_namespace {
@@ -294,6 +303,10 @@ pub fn recover_with_format<T>(
     }
     let started = Instant::now();
     let mut timings = RestoreTimings::default();
+    let run = checkpoints
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let checkpoints = PinnedDirectory::open(checkpoints)?;
     let mut rejected = Vec::new();
     let mut rejected_total = 0;
@@ -306,6 +319,7 @@ pub fn recover_with_format<T>(
             pointer_generation = Some(pointer.generation);
             match candidate(
                 &checkpoints,
+                run,
                 pointer.generation,
                 Some(&pointer.manifest_digest),
                 expected_namespace,
@@ -363,6 +377,7 @@ pub fn recover_with_format<T>(
             let mut candidate_pass = None;
             match candidate(
                 &checkpoints,
+                run,
                 generation,
                 None,
                 expected_namespace,

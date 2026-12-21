@@ -120,6 +120,18 @@ mod platform {
             checked_file(File::from(fd))
         }
 
+        pub(crate) fn open_file_write(&self, name: &OsStr) -> Result<File, CodecError> {
+            child_name(name)?;
+            let fd = openat(
+                &self.directory,
+                name,
+                FILE_FLAGS | OFlags::RDWR,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            checked_file(File::from(fd))
+        }
+
         pub(crate) fn open_lock_file(&self, name: &OsStr) -> Result<(File, bool), CodecError> {
             child_name(name)?;
             let result = openat(
@@ -325,6 +337,16 @@ mod platform {
         pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, CodecError> {
             child_name(name)?;
             checked_file(Self::file_options().read(true).open(self.path.join(name))?)
+        }
+
+        pub(crate) fn open_file_write(&self, name: &OsStr) -> Result<File, CodecError> {
+            child_name(name)?;
+            checked_file(
+                Self::file_options()
+                    .read(true)
+                    .write(true)
+                    .open(self.path.join(name))?,
+            )
         }
 
         pub(crate) fn open_lock_file(&self, name: &OsStr) -> Result<(File, bool), CodecError> {
