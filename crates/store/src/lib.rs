@@ -16,8 +16,8 @@ pub mod restore;
 pub mod shard;
 
 pub use arena::{
-    ActionToken, Descriptor, FrozenStoreView, LogicalKey, LogicalRow, Namespace, ProbeStats,
-    ResidentStore, StoreReport, Update,
+    ActionToken, Descriptor, FrozenStoreView, IntegerEpochStats, IntegerRangeDiagnostics,
+    LogicalKey, LogicalRow, Namespace, ProbeStats, RegretView, ResidentStore, StoreReport, Update,
 };
 pub use capacity::{Ledger, ResidentLimits};
 pub use key::{HistoryId, MAX_HISTORY_ID, PackedKey};
@@ -27,7 +27,7 @@ pub use numeric::{
     checked_integer_update,
 };
 pub use prefix::{Edge, PrefixDictionary, PrefixPlan, ROOT};
-pub use prepare::PreparedBatch;
+pub use prepare::{AggregateTrace, PreparedBatch};
 pub use shard::{Mixer, ShardIndex};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

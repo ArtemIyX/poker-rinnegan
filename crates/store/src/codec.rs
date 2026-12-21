@@ -12,7 +12,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionToken, Descriptor, Edge, Namespace, PackedKey, ResidentLimits, ResidentStore, StoreError,
+    ActionToken, Descriptor, Edge, INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING,
+    Namespace, PackedKey, RegretFormat, RegretView, ResidentLimits, ResidentStore, StoreError,
     arena::MAX_WIDTH,
     capacity::{add, check, product},
     prefix::PrefixNode,
@@ -29,6 +30,8 @@ const HISTORY_WIDTH: usize = 18;
 const ROW_WIDTH: usize = 16 + MAX_WIDTH * 9;
 const REGRET_WIDTH: usize = 8;
 const WIDTHS: [usize; 3] = [HISTORY_WIDTH, ROW_WIDTH, REGRET_WIDTH];
+const INTEGER_WIDTH: usize = 4;
+const INTEGER_MAGIC: [u8; 8] = *b"RINRES02";
 const NAMES: [&str; 3] = ["history-0000.bin", "rows-0000.bin", "regrets-0000.bin"];
 const LABELS: [&str; 3] = ["history", "rows", "regrets"];
 
@@ -76,8 +79,14 @@ pub struct Header {
 impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0; HEADER_BYTES];
-        bytes[..8].copy_from_slice(&MAGIC);
-        bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+        let integer = self.kind == 3 && self.width == INTEGER_WIDTH as u32;
+        let (magic, version) = if integer {
+            (INTEGER_MAGIC, 2u16)
+        } else {
+            (MAGIC, 1u16)
+        };
+        bytes[..8].copy_from_slice(&magic);
+        bytes[8..10].copy_from_slice(&version.to_le_bytes());
         bytes[12..14].copy_from_slice(&self.kind.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.generation.to_le_bytes());
         bytes[24..28].copy_from_slice(&self.shard.to_le_bytes());
@@ -88,10 +97,11 @@ impl Header {
     }
 
     pub fn decode(bytes: [u8; HEADER_BYTES]) -> Result<Self, CodecError> {
-        if bytes[..8] != MAGIC {
+        let integer = bytes[..8] == INTEGER_MAGIC;
+        if !integer && bytes[..8] != MAGIC {
             return Err(CodecError::Invalid("resident segment magic"));
         }
-        if bytes[8..12] != [1, 0, 0, 0] {
+        if bytes[8..12] != [if integer { 2 } else { 1 }, 0, 0, 0] {
             return Err(CodecError::Invalid("unsupported segment version"));
         }
         if bytes[14..16] != [0, 0] || bytes[48..].iter().any(|&byte| byte != 0) {
@@ -111,9 +121,15 @@ impl Header {
             .map(usize::from)
             .filter(|&index| index < WIDTHS.len())
             .ok_or(CodecError::Invalid("segment kind"))?;
+        let width = if integer {
+            INTEGER_WIDTH
+        } else {
+            WIDTHS[index]
+        };
         if header.generation == 0
             || header.shard != 0
-            || header.width != WIDTHS[index] as u32
+            || (integer && index != 2)
+            || header.width != width as u32
             || header.count.checked_mul(u64::from(header.width)) != Some(header.payload_bytes)
             || header
                 .payload_bytes
@@ -163,8 +179,12 @@ impl Segment {
         }
     }
 
-    fn new(index: usize, count: usize) -> Result<Self, CodecError> {
-        let width = WIDTHS[index] as u32;
+    fn new(index: usize, count: usize, format: RegretFormat) -> Result<Self, CodecError> {
+        let width = if index == 2 {
+            format.stride()
+        } else {
+            WIDTHS[index]
+        } as u32;
         let count = u64::try_from(count).map_err(|_| CodecError::Invalid("segment count"))?;
         let payload_bytes = count
             .checked_mul(u64::from(width))
@@ -181,6 +201,30 @@ impl Segment {
                 .ok_or(CodecError::Invalid("segment file length overflow"))?,
             checksum: String::new(),
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegerRegretMetadata {
+    pub units_per_chip: u32,
+    pub width: u8,
+    pub signed: bool,
+    pub rounding: String,
+    pub quantizer: String,
+    pub reduction: String,
+}
+
+impl IntegerRegretMetadata {
+    fn new(units_per_chip: u32) -> Self {
+        Self {
+            units_per_chip,
+            width: INTEGER_WIDTH as u8,
+            signed: true,
+            rounding: INTEGER_ROUNDING.to_owned(),
+            quantizer: INTEGER_QUANTIZER.to_owned(),
+            reduction: INTEGER_REDUCTION.to_owned(),
+        }
     }
 }
 
@@ -203,6 +247,8 @@ pub struct Manifest {
     pub physical_digest: String,
     pub trainer: serde_json::Value,
     pub segments: [Segment; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_regrets: Option<IntegerRegretMetadata>,
 }
 
 fn digest_valid(digest: &str) -> bool {
@@ -213,9 +259,26 @@ fn digest_valid(digest: &str) -> bool {
 }
 
 impl Manifest {
+    pub fn regret_format(&self) -> RegretFormat {
+        match &self.integer_regrets {
+            None => RegretFormat::F64,
+            Some(metadata) => RegretFormat::I32 {
+                units_per_chip: metadata.units_per_chip,
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CodecError> {
-        if self.format != "resident-checkpoint-v1"
-            || self.major != 1
+        let valid_format = match &self.integer_regrets {
+            None => self.format == "resident-checkpoint-v1" && self.major == 1,
+            Some(metadata) => {
+                self.format == "resident-checkpoint-v2"
+                    && self.major == 2
+                    && *metadata == IntegerRegretMetadata::new(metadata.units_per_chip)
+                    && self.regret_format().validate().is_ok()
+            }
+        };
+        if !valid_format
             || self.minor != 0
             || self.byte_order != "little-endian"
             || self.validation != "sealed"
@@ -252,6 +315,16 @@ impl Manifest {
                 || !digest_valid(&segment.checksum)
             {
                 return Err(CodecError::Invalid("segment name, kind or checksum"));
+            }
+            let expected_width = if index == 2 {
+                self.regret_format().stride()
+            } else {
+                WIDTHS[index]
+            };
+            if segment.width != expected_width as u32 {
+                return Err(CodecError::Invalid(
+                    "segment width differs from regret format",
+                ));
             }
             Header::decode(segment.header(self.generation).encode())?;
             if segment.payload_bytes.checked_add(HEADER_BYTES as u64) != Some(segment.file_bytes) {
@@ -433,9 +506,9 @@ fn read_segment<T>(
 
 fn segments_for(store: &ResidentStore) -> Result<[Segment; 3], CodecError> {
     Ok([
-        Segment::new(0, store.prefix_count())?,
-        Segment::new(1, store.row_count())?,
-        Segment::new(2, store.payload_slots())?,
+        Segment::new(0, store.prefix_count(), store.regret_format())?,
+        Segment::new(1, store.row_count(), store.regret_format())?,
+        Segment::new(2, store.payload_slots(), store.regret_format())?,
     ])
 }
 
@@ -708,34 +781,59 @@ pub(crate) fn write_segments_in(
         2,
         &mut boundary,
         |writer| {
-            if baseline_persistence() {
-                for &regret in &store.payload[..store.used] {
-                    if !regret.is_finite() {
-                        return Err(StoreError::Numeric("resident regret").into());
-                    }
-                    writer.bytes(&regret.to_bits().to_le_bytes())?;
-                }
-            } else {
-                let mut buffer = [0; BUFFER_BYTES];
-                for values in store.payload[..store.used].chunks(BUFFER_BYTES / REGRET_WIDTH) {
-                    let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
-                    for (&value, output) in
-                        values.iter().zip(bytes.as_chunks_mut::<REGRET_WIDTH>().0)
-                    {
-                        if !value.is_finite() {
-                            return Err(StoreError::Numeric("resident regret").into());
+            match store.payload.view(0..store.used) {
+                RegretView::F64(values) => {
+                    if baseline_persistence() {
+                        for &regret in values {
+                            if !regret.is_finite() {
+                                return Err(StoreError::Numeric("resident regret").into());
+                            }
+                            writer.bytes(&regret.to_bits().to_le_bytes())?;
                         }
-                        output.copy_from_slice(&value.to_bits().to_le_bytes());
+                    } else {
+                        let mut buffer = [0; BUFFER_BYTES];
+                        for values in values.chunks(BUFFER_BYTES / REGRET_WIDTH) {
+                            let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                            for (&value, output) in
+                                values.iter().zip(bytes.as_chunks_mut::<REGRET_WIDTH>().0)
+                            {
+                                if !value.is_finite() {
+                                    return Err(StoreError::Numeric("resident regret").into());
+                                }
+                                output.copy_from_slice(&value.to_bits().to_le_bytes());
+                            }
+                            writer.bytes(bytes)?;
+                        }
                     }
-                    writer.bytes(bytes)?;
+                }
+                RegretView::I32 { units, .. } => {
+                    let mut buffer = [0; BUFFER_BYTES];
+                    for values in units.chunks(BUFFER_BYTES / INTEGER_WIDTH) {
+                        let bytes = &mut buffer[..values.len() * INTEGER_WIDTH];
+                        for (&value, output) in
+                            values.iter().zip(bytes.as_chunks_mut::<INTEGER_WIDTH>().0)
+                        {
+                            output.copy_from_slice(&value.to_le_bytes());
+                        }
+                        writer.bytes(bytes)?;
+                    }
                 }
             }
             Ok(())
         },
     )?;
+    let integer_regrets = match store.regret_format() {
+        RegretFormat::F64 => None,
+        RegretFormat::I32 { units_per_chip } => Some(IntegerRegretMetadata::new(units_per_chip)),
+    };
+    let (format, major) = if integer_regrets.is_some() {
+        ("resident-checkpoint-v2", 2)
+    } else {
+        ("resident-checkpoint-v1", 1)
+    };
     let manifest = Manifest {
-        format: "resident-checkpoint-v1".to_owned(),
-        major: 1,
+        format: format.to_owned(),
+        major,
         minor: 0,
         byte_order: "little-endian".to_owned(),
         validation: "sealed".to_owned(),
@@ -752,6 +850,7 @@ pub(crate) fn write_segments_in(
         physical_digest: store.physical_digest(),
         trainer,
         segments,
+        integer_regrets,
     };
     manifest.validate()?;
     timings.io_nanos = history_io
@@ -856,6 +955,59 @@ pub(crate) fn verify_integrity_in(
     Ok(())
 }
 
+/// Bound integer record geometry and validate all checksums before reserving
+/// the resident slabs. Full prefix topology and exact-key uniqueness are
+/// independently checked while reconstructing the dictionary and index.
+fn verify_integer_preallocation(
+    dir: &PinnedDirectory,
+    manifest: &Manifest,
+) -> Result<(), CodecError> {
+    let [history, rows, regrets] = &manifest.segments;
+    read_segment(dir, history, manifest.generation, |reader| {
+        for expected in 1..=history.count {
+            let (id, node) = read_prefix(reader.bytes()?)?;
+            let valid_node = if id == crate::ROOT {
+                node.parent == 0 && node.edge == Edge::Street(0)
+            } else {
+                node.parent != 0
+                    && node.parent < id
+                    && match node.edge {
+                        Edge::Action(action) => usize::from(action) < MAX_WIDTH,
+                        Edge::Street(street) => (1..=3).contains(&street),
+                    }
+            };
+            if id != expected || !valid_node {
+                return Err(CodecError::Invalid("prefix record bounds"));
+            }
+        }
+        Ok(())
+    })?;
+    let extent = usize::try_from(regrets.count)
+        .map_err(|_| CodecError::Invalid("payload count overflow"))?;
+    read_segment(dir, rows, manifest.generation, |reader| {
+        let mut cursor = 0;
+        for _ in 0..rows.count {
+            let (key, descriptor, _) = read_row(reader.bytes()?, manifest.namespace)?;
+            if descriptor.offset() != cursor || key.history() > history.count {
+                return Err(CodecError::Invalid("row record bounds"));
+            }
+            cursor = descriptor.span(extent)?.end;
+        }
+        if cursor != extent {
+            return Err(CodecError::Invalid("payload extent differs from row spans"));
+        }
+        Ok(())
+    })?;
+    read_segment(dir, regrets, manifest.generation, |reader| {
+        let mut buffer = [0; BUFFER_BYTES];
+        while reader.remaining > 0 {
+            let len = reader.remaining.min(BUFFER_BYTES as u64) as usize;
+            reader.read(&mut buffer[..len])?;
+        }
+        Ok(())
+    })
+}
+
 pub fn verify_segments(
     dir: &Path,
     manifest: &Manifest,
@@ -892,6 +1044,7 @@ pub(crate) fn verify_segments_with_digest_in(
     };
     if manifest.namespace != store.namespace
         || manifest.limits != store.limits
+        || manifest.regret_format() != store.regret_format()
         || manifest.store_generation != store.generation
         || manifest.next_pass != store.next_pass
         || manifest.physical_digest != digest
@@ -900,7 +1053,7 @@ pub(crate) fn verify_segments_with_digest_in(
     }
     let expected = segments_for(store)?;
     for (expected, actual) in expected.iter().zip(&manifest.segments) {
-        if expected.count != actual.count {
+        if expected.count != actual.count || expected.width != actual.width {
             return Err(CodecError::Invalid(
                 "segment count differs from frozen store",
             ));
@@ -960,20 +1113,40 @@ pub(crate) fn verify_segments_with_digest_in(
         Ok(())
     })?;
     read_segment(dir, &manifest.segments[2], manifest.generation, |reader| {
-        if written_digest.is_none() {
-            for &value in &store.payload[..store.used] {
-                if reader.bytes::<REGRET_WIDTH>()? != value.to_bits().to_le_bytes() {
-                    return Err(CodecError::Invalid("regret differs from frozen store"));
+        match store.payload.view(0..store.used) {
+            RegretView::F64(values) => {
+                if written_digest.is_none() {
+                    for &value in values {
+                        if reader.bytes::<REGRET_WIDTH>()? != value.to_bits().to_le_bytes() {
+                            return Err(CodecError::Invalid("regret differs from frozen store"));
+                        }
+                    }
+                } else {
+                    let mut buffer = [0; BUFFER_BYTES];
+                    for values in values.chunks(BUFFER_BYTES / REGRET_WIDTH) {
+                        let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                        reader.read(bytes)?;
+                        for (&value, input) in
+                            values.iter().zip(bytes.as_chunks::<REGRET_WIDTH>().0)
+                        {
+                            if *input != value.to_bits().to_le_bytes() {
+                                return Err(CodecError::Invalid(
+                                    "regret differs from frozen store",
+                                ));
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            let mut buffer = [0; BUFFER_BYTES];
-            for values in store.payload[..store.used].chunks(BUFFER_BYTES / REGRET_WIDTH) {
-                let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
-                reader.read(bytes)?;
-                for (&value, input) in values.iter().zip(bytes.as_chunks::<REGRET_WIDTH>().0) {
-                    if *input != value.to_bits().to_le_bytes() {
-                        return Err(CodecError::Invalid("regret differs from frozen store"));
+            RegretView::I32 { units, .. } => {
+                let mut buffer = [0; BUFFER_BYTES];
+                for values in units.chunks(BUFFER_BYTES / INTEGER_WIDTH) {
+                    let bytes = &mut buffer[..values.len() * INTEGER_WIDTH];
+                    reader.read(bytes)?;
+                    for (&value, input) in values.iter().zip(bytes.as_chunks::<INTEGER_WIDTH>().0) {
+                        if *input != value.to_le_bytes() {
+                            return Err(CodecError::Invalid("regret differs from frozen store"));
+                        }
                     }
                 }
             }
@@ -988,11 +1161,22 @@ pub fn restore_segments(
     expected_namespace: Namespace,
     limits: ResidentLimits,
 ) -> Result<ResidentStore, CodecError> {
+    restore_segments_with_format(dir, manifest, expected_namespace, limits, RegretFormat::F64)
+}
+
+pub fn restore_segments_with_format(
+    dir: &Path,
+    manifest: &Manifest,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    format: RegretFormat,
+) -> Result<ResidentStore, CodecError> {
     restore_segments_in(
         &PinnedDirectory::open(dir)?,
         manifest,
         expected_namespace,
         limits,
+        format,
     )
 }
 
@@ -1001,6 +1185,7 @@ pub(crate) fn restore_segments_in(
     manifest: &Manifest,
     expected_namespace: Namespace,
     limits: ResidentLimits,
+    format: RegretFormat,
 ) -> Result<ResidentStore, CodecError> {
     manifest.validate()?;
     if manifest.namespace != expected_namespace {
@@ -1009,6 +1194,69 @@ pub(crate) fn restore_segments_in(
     if manifest.limits != limits {
         return Err(CodecError::Incompatible("resident capacities"));
     }
+    if manifest.regret_format() != format {
+        return Err(CodecError::Incompatible("resident regret format"));
+    }
+    reconstruct_segments(dir, manifest, expected_namespace, limits, format).map(|(store, _)| store)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct ConversionStreetDrift {
+    pub rows: u64,
+    pub slots: u64,
+    pub changed_values: u64,
+    pub positive_support_losses: u64,
+    pub positive_support_gains: u64,
+    pub uniform_fallback_changes: u64,
+    pub sum_absolute_error_chips: f64,
+    pub maximum_absolute_error_chips: f64,
+    pub min_units: Option<i32>,
+    pub max_units: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ConversionDrift {
+    pub streets: [ConversionStreetDrift; 4],
+}
+
+/// Conversion is a diagnostic second streaming pass over a manifest whose full
+/// physical and logical state the caller already verified. The exact manifest
+/// digest binds that verification to the files being reopened here. Drop the
+/// source arena before calling to retain a single admitted resident payload.
+pub fn convert_verified_f64_segments(
+    dir: &Path,
+    expected_manifest_digest: &str,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    units_per_chip: u32,
+) -> Result<(ResidentStore, ConversionDrift), CodecError> {
+    let dir = PinnedDirectory::open(dir)?;
+    let (manifest, digest) = read_manifest_in(&dir)?;
+    if digest != expected_manifest_digest {
+        return Err(CodecError::Invalid("conversion source manifest digest"));
+    }
+    if manifest.regret_format() != RegretFormat::F64 {
+        return Err(CodecError::Incompatible("conversion source must be f64"));
+    }
+    if manifest.namespace != expected_namespace || manifest.limits != limits {
+        return Err(CodecError::Incompatible(
+            "conversion source geometry or namespace",
+        ));
+    }
+    let format = RegretFormat::I32 { units_per_chip };
+    format.validate()?;
+    reconstruct_segments(&dir, &manifest, expected_namespace, limits, format)
+}
+
+fn reconstruct_segments(
+    dir: &PinnedDirectory,
+    manifest: &Manifest,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    format: RegretFormat,
+) -> Result<(ResidentStore, ConversionDrift), CodecError> {
+    let converting = manifest.regret_format() != format;
+    let mut conversion_drift = ConversionDrift::default();
     // A forged claim cannot increase allocation ceilings beyond the requested limits.
     check(
         "other",
@@ -1032,7 +1280,13 @@ pub(crate) fn restore_segments_in(
             return Err(CodecError::Invalid("segment header differs from manifest"));
         }
     }
-    let mut store = ResidentStore::new(expected_namespace, limits)?;
+    // Integer checkpoints require checksum and record bounds admission before
+    // allocating the arena. The reconstruction then checks full topology and
+    // independently verifies checksums again while reading payload records.
+    if format != RegretFormat::F64 {
+        verify_integer_preallocation(dir, manifest)?;
+    }
+    let mut store = ResidentStore::new_with_format(expected_namespace, limits, format)?;
     read_segment(dir, &manifest.segments[0], manifest.generation, |reader| {
         for expected in 1..=manifest.segments[0].count {
             let (id, node) = read_prefix(reader.bytes()?)?;
@@ -1102,22 +1356,104 @@ pub(crate) fn restore_segments_in(
         Ok(())
     })?;
     read_segment(dir, &manifest.segments[2], manifest.generation, |reader| {
-        if baseline_persistence() {
-            for value in &mut store.payload[..extent] {
-                *value = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
-                if !value.is_finite() {
-                    return Err(CodecError::Invalid("nonfinite regret"));
+        match &mut store.payload {
+            crate::arena::Payload::F64(payload) => {
+                if baseline_persistence() {
+                    for value in &mut payload[..extent] {
+                        *value = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
+                        if !value.is_finite() {
+                            return Err(CodecError::Invalid("nonfinite regret"));
+                        }
+                    }
+                } else {
+                    let mut buffer = [0; BUFFER_BYTES];
+                    for values in payload[..extent].chunks_mut(BUFFER_BYTES / REGRET_WIDTH) {
+                        let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
+                        reader.read(bytes)?;
+                        for (value, input) in
+                            values.iter_mut().zip(bytes.as_chunks::<REGRET_WIDTH>().0)
+                        {
+                            *value = f64::from_bits(u64::from_le_bytes(*input));
+                            if !value.is_finite() {
+                                return Err(CodecError::Invalid("nonfinite regret"));
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            let mut buffer = [0; BUFFER_BYTES];
-            for values in store.payload[..extent].chunks_mut(BUFFER_BYTES / REGRET_WIDTH) {
-                let bytes = &mut buffer[..values.len() * REGRET_WIDTH];
-                reader.read(bytes)?;
-                for (value, input) in values.iter_mut().zip(bytes.as_chunks::<REGRET_WIDTH>().0) {
-                    *value = f64::from_bits(u64::from_le_bytes(*input));
-                    if !value.is_finite() {
-                        return Err(CodecError::Invalid("nonfinite regret"));
+            crate::arena::Payload::I32 {
+                units,
+                units_per_chip,
+            } if converting => {
+                read_segment(dir, &manifest.segments[1], manifest.generation, |rows| {
+                    let mut path = [Edge::Action(0); 244];
+                    let mut logical = crate::LogicalKey {
+                        path: Vec::new(),
+                        actor: 0,
+                        street: 0,
+                        bucket: 0,
+                    };
+                    logical
+                        .path
+                        .try_reserve_exact(path.len())
+                        .map_err(|_| StoreError::Allocation)?;
+                    for _ in 0..manifest.segments[1].count {
+                        let (key, desc, actions) = read_row(rows.bytes()?, expected_namespace)?;
+                        let path = store.prefixes.expand_into(key.history(), &mut path)?;
+                        logical.path.clear();
+                        logical.path.extend_from_slice(path);
+                        logical.actor = key.actor();
+                        logical.street = key.street();
+                        logical.bucket = key.bucket();
+                        let stats = &mut conversion_drift.streets[usize::from(key.street())];
+                        stats.rows += 1;
+                        let mut source_positive = false;
+                        let mut target_positive = false;
+                        for (value, &action) in units[desc.span(extent)?]
+                            .iter_mut()
+                            .zip(&actions[..desc.width()])
+                        {
+                            let source = f64::from_bits(u64::from_le_bytes(reader.bytes()?));
+                            let (target, _) = crate::checked_integer_update(
+                                0,
+                                source,
+                                *units_per_chip,
+                                &logical,
+                                action,
+                                manifest.store_generation,
+                            )?;
+                            let chips = f64::from(target) / f64::from(*units_per_chip);
+                            let error = (source - chips).abs();
+                            stats.slots += 1;
+                            stats.changed_values += u64::from(source != chips);
+                            stats.positive_support_losses += u64::from(source > 0.0 && target <= 0);
+                            stats.positive_support_gains += u64::from(source <= 0.0 && target > 0);
+                            stats.sum_absolute_error_chips += error;
+                            stats.maximum_absolute_error_chips =
+                                stats.maximum_absolute_error_chips.max(error);
+                            stats.min_units =
+                                Some(stats.min_units.map_or(target, |old| old.min(target)));
+                            stats.max_units =
+                                Some(stats.max_units.map_or(target, |old| old.max(target)));
+                            source_positive |= source > 0.0;
+                            target_positive |= target > 0;
+                            *value = target;
+                        }
+                        stats.uniform_fallback_changes +=
+                            u64::from(source_positive != target_positive);
+                    }
+                    Ok(())
+                })?;
+            }
+            crate::arena::Payload::I32 { units, .. } => {
+                let mut buffer = [0; BUFFER_BYTES];
+                for values in units[..extent].chunks_mut(BUFFER_BYTES / INTEGER_WIDTH) {
+                    let bytes = &mut buffer[..values.len() * INTEGER_WIDTH];
+                    reader.read(bytes)?;
+                    for (value, input) in
+                        values.iter_mut().zip(bytes.as_chunks::<INTEGER_WIDTH>().0)
+                    {
+                        *value = i32::from_le_bytes(*input);
                     }
                 }
             }
@@ -1127,10 +1463,10 @@ pub(crate) fn restore_segments_in(
     store.used = extent;
     store.generation = manifest.store_generation;
     store.next_pass = manifest.next_pass;
-    if store.physical_digest() != manifest.physical_digest {
+    if !converting && store.physical_digest() != manifest.physical_digest {
         return Err(CodecError::Invalid("reconstructed physical digest"));
     }
-    Ok(store)
+    Ok((store, conversion_drift))
 }
 
 #[cfg(test)]
@@ -1163,6 +1499,299 @@ mod tests {
         let mut overflow = golden;
         overflow[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(Header::decode(overflow).is_err());
+    }
+
+    #[test]
+    fn integer_conversion_round_trip_and_format_refusals() {
+        let namespace = Namespace {
+            rules: [1; 32],
+            menu: [2; 32],
+            artifact: [3; 32],
+            buckets: [169, 4, 4, 4],
+        };
+        let limits = ResidentLimits::default();
+        let source = ResidentStore::import(
+            namespace,
+            limits,
+            &[LogicalRow {
+                key: LogicalKey {
+                    path: vec![],
+                    actor: 2,
+                    street: 0,
+                    bucket: 1,
+                },
+                actions: vec![
+                    ActionToken { tag: 0, total: 0 },
+                    ActionToken { tag: 2, total: 0 },
+                ],
+                regrets: vec![-1.5, 0.5],
+            }],
+            96,
+            96,
+        )
+        .unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_manifest = write_segments(
+            source_dir.path(),
+            &source,
+            1,
+            None,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let source_digest =
+            write_manifest(source_dir.path(), &source_manifest, |_| Ok(())).unwrap();
+        verify_segments(source_dir.path(), &source_manifest, &source).unwrap();
+        drop(source);
+        let (converted, drift) =
+            convert_verified_f64_segments(source_dir.path(), &source_digest, namespace, limits, 1)
+                .unwrap();
+        assert_eq!(converted.next_pass(), 96);
+        assert_eq!(converted.generation(), 96);
+        assert_eq!(drift.streets[0].slots, 2);
+        assert_eq!(drift.streets[0].changed_values, 2);
+        assert_eq!(drift.streets[0].maximum_absolute_error_chips, 0.5);
+        assert_eq!(drift.streets[0].positive_support_losses, 1);
+        assert_eq!(drift.streets[0].uniform_fallback_changes, 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = write_segments(
+            dir.path(),
+            &converted,
+            1,
+            None,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(manifest.format, "resident-checkpoint-v2");
+        assert_eq!(manifest.segments[2].width, 4);
+        assert_eq!(
+            manifest.segments[2].payload_bytes * 2,
+            source_manifest.segments[2].payload_bytes
+        );
+        let bytes = std::fs::read(dir.path().join(&manifest.segments[2].name)).unwrap();
+        assert_eq!(&bytes[..8], b"RINRES02");
+        assert_eq!(&bytes[HEADER_BYTES..], &[254, 255, 255, 255, 0, 0, 0, 0]);
+        verify_segments(dir.path(), &manifest, &converted).unwrap();
+        let format = RegretFormat::I32 { units_per_chip: 1 };
+        let restored =
+            restore_segments_with_format(dir.path(), &manifest, namespace, limits, format).unwrap();
+        assert_eq!(restored.physical_digest(), converted.physical_digest());
+        assert!(restore_segments(dir.path(), &manifest, namespace, limits).is_err());
+        assert!(
+            restore_segments_with_format(
+                dir.path(),
+                &manifest,
+                namespace,
+                limits,
+                RegretFormat::I32 { units_per_chip: 4 },
+            )
+            .is_err()
+        );
+        let mut wrong_scale = manifest.clone();
+        wrong_scale.integer_regrets.as_mut().unwrap().units_per_chip = 4;
+        assert!(verify_segments(dir.path(), &wrong_scale, &converted).is_err());
+
+        let mut corrupt = bytes.clone();
+        corrupt[HEADER_BYTES] ^= 1;
+        std::fs::write(dir.path().join(&manifest.segments[2].name), &corrupt).unwrap();
+        assert!(
+            restore_segments_with_format(dir.path(), &manifest, namespace, limits, format).is_err()
+        );
+        let mut forged = manifest.clone();
+        forged.segments[2].checksum = blake3::hash(&corrupt).to_hex().to_string();
+        assert!(
+            restore_segments_with_format(dir.path(), &forged, namespace, limits, format).is_err()
+        );
+
+        let mut malformed = manifest.clone();
+        let mut segment = Segment::new(2, 2, RegretFormat::F64).unwrap();
+        let mut malformed_bytes = segment.header(1).encode().to_vec();
+        malformed_bytes.resize(segment.file_bytes as usize, 0);
+        segment.checksum = blake3::hash(&malformed_bytes).to_hex().to_string();
+        malformed.segments[2] = segment;
+        std::fs::write(dir.path().join(&manifest.segments[2].name), malformed_bytes).unwrap();
+        assert!(
+            restore_segments_with_format(dir.path(), &malformed, namespace, limits, format)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn integer_recovery_preserves_current_and_rejects_mixed_parent() {
+        use crate::{
+            publish::{WriterLock, publish, publish_with_boundary},
+            restore::recover_with_format,
+        };
+
+        let namespace = Namespace {
+            rules: [1; 32],
+            menu: [2; 32],
+            artifact: [3; 32],
+            buckets: [169, 4, 4, 4],
+        };
+        let limits = ResidentLimits::default();
+        let format = RegretFormat::I32 { units_per_chip: 4 };
+        let mut store = ResidentStore::new_with_format(namespace, limits, format).unwrap();
+        let update = crate::Update {
+            key: LogicalKey {
+                path: vec![],
+                actor: 2,
+                street: 0,
+                bucket: 1,
+            },
+            actions: vec![
+                ActionToken { tag: 0, total: 0 },
+                ActionToken { tag: 2, total: 0 },
+            ],
+            deltas: vec![0.5, -1.5],
+        };
+        store
+            .commit(
+                store
+                    .prepare_epoch(
+                        std::slice::from_ref(&update),
+                        0,
+                        0,
+                        96,
+                        crate::ProbeStats::default(),
+                        0,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let lock = WriterLock::acquire(dir.path()).unwrap();
+        let first = publish(
+            &lock,
+            &store,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            None,
+            2,
+            0,
+            |_| Ok(u64::MAX),
+        )
+        .unwrap();
+        let first_digest = store.physical_digest();
+        let checkpoints = dir.path().join("checkpoints");
+        let pointer = std::fs::read(checkpoints.join("CURRENT")).unwrap();
+
+        let mut incompatible = ResidentStore::new(namespace, limits).unwrap();
+        incompatible
+            .commit(
+                incompatible
+                    .prepare_epoch(
+                        std::slice::from_ref(&update),
+                        0,
+                        0,
+                        96,
+                        crate::ProbeStats::default(),
+                        0,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            publish(
+                &lock,
+                &incompatible,
+                serde_json::Value::Null,
+                "0".repeat(64),
+                Some(first.identity.clone()),
+                2,
+                0,
+                |_| Ok(u64::MAX)
+            ),
+            Err(CodecError::Incompatible("checkpoint parent regret format"))
+        ));
+        assert_eq!(std::fs::read(checkpoints.join("CURRENT")).unwrap(), pointer);
+
+        store
+            .commit(
+                store
+                    .prepare_epoch(
+                        &[update],
+                        store.generation(),
+                        store.next_pass(),
+                        96,
+                        crate::ProbeStats::default(),
+                        0,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let interrupted = publish_with_boundary(
+            &lock,
+            &store,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            Some(first.identity.clone()),
+            2,
+            0,
+            |_| Ok(u64::MAX),
+            |boundary| {
+                if boundary == "before-pointer-replace" {
+                    return Err(CodecError::Interrupted {
+                        boundary: boundary.into(),
+                    });
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(interrupted, Err(CodecError::Interrupted { .. })));
+        drop(lock);
+        let recovered = recover_with_format(
+            &checkpoints,
+            namespace,
+            limits,
+            format,
+            |_| Ok(()),
+            |store, _| Ok(store),
+        )
+        .unwrap();
+        assert_eq!(recovered.receipt.identity, first.identity);
+        assert_eq!(recovered.value.physical_digest(), first_digest);
+        drop(recovered);
+        assert!(matches!(
+            recover_with_format(
+                &checkpoints,
+                namespace,
+                limits,
+                RegretFormat::F64,
+                |_| Ok(()),
+                |store, _| Ok(store)
+            ),
+            Err(CodecError::Incompatible("resident regret format"))
+        ));
+        let lock = WriterLock::acquire(dir.path()).unwrap();
+        let latest = publish(
+            &lock,
+            &store,
+            serde_json::Value::Null,
+            "0".repeat(64),
+            Some(first.identity),
+            2,
+            0,
+            |_| Ok(u64::MAX),
+        )
+        .unwrap();
+        drop(lock);
+        let recovered = recover_with_format(
+            &checkpoints,
+            namespace,
+            limits,
+            format,
+            |_| Ok(()),
+            |store, _| Ok(store),
+        )
+        .unwrap();
+        assert_eq!(latest.identity, recovered.receipt.identity);
+        assert_eq!(store.physical_digest(), recovered.value.physical_digest());
     }
 
     #[test]

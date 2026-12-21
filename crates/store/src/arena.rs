@@ -11,7 +11,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    Edge, PackedKey, PrefixDictionary, ShardIndex, StoreError,
+    Edge, PackedKey, PrefixDictionary, RegretFormat, ShardIndex, StoreError,
     capacity::{Ledger, ResidentLimits, add, check, product},
     layout::{LayoutGrowth, LayoutStorage, StagedLayout},
     prefix::PrefixNode,
@@ -225,6 +225,51 @@ impl ProbeStats {
 /// Fixed-size exact action metadata per index slot, separately priced in index budget.
 pub(crate) type ActionLayout = [ActionToken; MAX_WIDTH];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IntegerEpochStats {
+    pub max_multiplicity: usize,
+    pub max_increment_magnitude: u64,
+}
+
+/// Signed range observations over all initialized values on a street.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IntegerRangeDiagnostics {
+    pub minimum_units: Option<i32>,
+    pub maximum_units: Option<i32>,
+    pub negative_headroom: Option<i64>,
+    pub positive_headroom: Option<i64>,
+    pub values_at_or_above_50_75_90_95: [u64; 4],
+}
+
+impl IntegerRangeDiagnostics {
+    fn record(&mut self, value: i32) -> Result<(), StoreError> {
+        let minimum = self.minimum_units.map_or(value, |old| old.min(value));
+        let maximum = self.maximum_units.map_or(value, |old| old.max(value));
+        self.minimum_units = Some(minimum);
+        self.maximum_units = Some(maximum);
+        self.negative_headroom = Some(i64::from(minimum) - i64::from(i32::MIN));
+        self.positive_headroom = Some(i64::from(i32::MAX) - i64::from(maximum));
+        let range = if value < 0 {
+            -i64::from(i32::MIN)
+        } else {
+            i64::from(i32::MAX)
+        };
+        let magnitude = i64::from(value).abs();
+        for (count, percent) in self
+            .values_at_or_above_50_75_90_95
+            .iter_mut()
+            .zip([50, 75, 90, 95])
+        {
+            if magnitude * 100 >= range * percent {
+                *count = count
+                    .checked_add(1)
+                    .ok_or(StoreError::Numeric("integer range count"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StoreReport {
     pub generation: u64,
@@ -246,6 +291,148 @@ pub struct StoreReport {
     pub live: Ledger,
     pub peak_merge: usize,
     pub physical_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integer_epoch: Option<[IntegerEpochStats; 4]>,
+}
+
+/// A borrowed row in its native format. Integer units are decoded only on demand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RegretView<'a> {
+    F64(&'a [f64]),
+    I32 {
+        units: &'a [i32],
+        units_per_chip: u32,
+    },
+}
+
+impl<'a> RegretView<'a> {
+    pub fn len(self) -> usize {
+        match self {
+            Self::F64(values) => values.len(),
+            Self::I32 { units, .. } => units.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn to_vec(self) -> Vec<f64> {
+        match self {
+            Self::F64(values) => values.to_vec(),
+            Self::I32 {
+                units,
+                units_per_chip,
+            } => units
+                .iter()
+                .map(|&unit| f64::from(unit) / f64::from(units_per_chip))
+                .collect(),
+        }
+    }
+
+    fn slice(self, span: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::F64(values) => Self::F64(&values[span]),
+            Self::I32 {
+                units,
+                units_per_chip,
+            } => Self::I32 {
+                units: &units[span],
+                units_per_chip,
+            },
+        }
+    }
+
+    fn as_f64(self) -> Result<&'a [f64], StoreError> {
+        match self {
+            Self::F64(values) => Ok(values),
+            Self::I32 { .. } => Err(StoreError::Invalid(
+                "integer regret row requires typed read",
+            )),
+        }
+    }
+
+    fn decoded<'b>(self, buffer: &'b mut [f64; MAX_WIDTH]) -> &'b [f64]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::F64(values) => values,
+            Self::I32 {
+                units,
+                units_per_chip,
+            } => {
+                for (value, &unit) in buffer.iter_mut().zip(units) {
+                    *value = f64::from(unit) / f64::from(units_per_chip);
+                }
+                &buffer[..units.len()]
+            }
+        }
+    }
+}
+
+pub(crate) enum Payload {
+    F64(Vec<f64>),
+    I32 {
+        units: Vec<i32>,
+        units_per_chip: u32,
+    },
+}
+
+impl Payload {
+    fn new(format: RegretFormat, slots: usize) -> Result<Self, StoreError> {
+        Ok(match format {
+            RegretFormat::F64 => Self::F64(filled(slots, 0.0)?),
+            RegretFormat::I32 { units_per_chip } => Self::I32 {
+                units: filled(slots, 0)?,
+                units_per_chip,
+            },
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::F64(values) => values.len(),
+            Self::I32 { units, .. } => units.len(),
+        }
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::F64(values) => values.capacity(),
+            Self::I32 { units, .. } => units.capacity(),
+        }
+    }
+
+    pub(crate) const fn format(&self) -> RegretFormat {
+        match self {
+            Self::F64(_) => RegretFormat::F64,
+            Self::I32 { units_per_chip, .. } => RegretFormat::I32 {
+                units_per_chip: *units_per_chip,
+            },
+        }
+    }
+
+    pub(crate) fn view(&self, span: std::ops::Range<usize>) -> RegretView<'_> {
+        match self {
+            Self::F64(values) => RegretView::F64(&values[span]),
+            Self::I32 {
+                units,
+                units_per_chip,
+            } => RegretView::I32 {
+                units: &units[span],
+                units_per_chip: *units_per_chip,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn f64_mut(&mut self) -> &mut [f64] {
+        match self {
+            Self::F64(values) => values,
+            Self::I32 { .. } => panic!("test requires f64"),
+        }
+    }
 }
 
 /// Thread-safe read access to one committed store generation. The view borrows
@@ -258,7 +445,7 @@ pub struct FrozenStoreView<'a> {
     prefixes: &'a PrefixDictionary,
     index: &'a ShardIndex,
     layouts: &'a LayoutStorage,
-    payload: &'a [f64],
+    payload: RegretView<'a>,
 }
 
 impl<'a> FrozenStoreView<'a> {
@@ -304,6 +491,17 @@ impl<'a> FrozenStoreView<'a> {
         actions: &[ActionToken],
         stats: &mut ProbeStats,
     ) -> Result<Option<&'a [f64]>, StoreError> {
+        self.read_typed(key, actions, stats)?
+            .map(RegretView::as_f64)
+            .transpose()
+    }
+
+    pub fn read_typed(
+        &self,
+        key: &LogicalKey,
+        actions: &[ActionToken],
+        stats: &mut ProbeStats,
+    ) -> Result<Option<RegretView<'a>>, StoreError> {
         self.validate_key(key)?;
         ActionToken::validate(actions)?;
         let Some(history) = self.prefixes.lookup_path(&key.path)? else {
@@ -313,9 +511,10 @@ impl<'a> FrozenStoreView<'a> {
         let packed = PackedKey::pack(history, key.bucket, key.actor, key.street, self.buckets)?;
         let probe = self.index.probe(packed, &[]);
         let result = match probe.outcome {
-            ProbeOutcome::Hit { slot, descriptor } => {
-                Some(&self.payload[self.existing_span(probe.shard, slot, descriptor, actions)?])
-            }
+            ProbeOutcome::Hit { slot, descriptor } => Some(
+                self.payload
+                    .slice(self.existing_span(probe.shard, slot, descriptor, actions)?),
+            ),
             ProbeOutcome::Vacant { .. } => None,
             ProbeOutcome::Exhausted => {
                 return Err(StoreError::Invalid("resident probe cycle exhausted"));
@@ -339,7 +538,7 @@ pub struct ResidentStore {
     pub(crate) prefixes: PrefixDictionary,
     pub(crate) index: ShardIndex,
     pub(crate) layouts: LayoutStorage,
-    pub(crate) payload: Vec<f64>,
+    pub(crate) payload: Payload,
     pub(crate) used: usize,
     pub(crate) rows: usize,
     pub(crate) generation: u64,
@@ -348,6 +547,7 @@ pub struct ResidentStore {
     pub(crate) preparation: Arc<AtomicBool>,
     pub(crate) stats: Cell<ProbeStats>,
     pub(crate) peak_merge: usize,
+    pub(crate) integer_epoch: Option<[IntegerEpochStats; 4]>,
     allocated: Ledger,
 }
 
@@ -378,10 +578,15 @@ fn filled<T: Copy>(count: usize, value: T) -> Result<Vec<T>, StoreError> {
 impl ResidentLimits {
     /// Charge conservative initial fixed-array geometry before allocating any slab.
     pub fn required_allocations(self) -> Result<Ledger, StoreError> {
+        self.required_allocations_for(RegretFormat::F64)
+    }
+
+    pub fn required_allocations_for(self, format: RegretFormat) -> Result<Ledger, StoreError> {
         self.validate()?;
+        format.validate()?;
         let limits = self;
         let slots = product(limits.shard_count, limits.slots_per_shard)?;
-        let payload_bytes = product(limits.payload_slots, size_of::<f64>())?;
+        let payload_bytes = product(limits.payload_slots, format.stride())?;
         let index_bytes = add(
             add(
                 add(
@@ -415,8 +620,18 @@ impl ResidentLimits {
 
 impl ResidentStore {
     pub fn new(namespace: Namespace, limits: ResidentLimits) -> Result<Self, StoreError> {
+        Self::new_with_format(namespace, limits, RegretFormat::F64)
+    }
+
+    pub fn new_with_format(
+        namespace: Namespace,
+        limits: ResidentLimits,
+        format: RegretFormat,
+    ) -> Result<Self, StoreError> {
         namespace.validate()?;
-        limits.ledger.check(limits.required_allocations()?)?;
+        limits
+            .ledger
+            .check(limits.required_allocations_for(format)?)?;
         let slots = product(limits.shard_count, limits.slots_per_shard)?;
         let prefixes = PrefixDictionary::new(
             limits.prefix_nodes,
@@ -426,9 +641,9 @@ impl ResidentStore {
         )?;
         let index = ShardIndex::new(limits.shard_count, limits.slots_per_shard, limits.mixer)?;
         let layouts = LayoutStorage::new(limits.action_layout, slots, limits.payload_slots)?;
-        let payload = filled(limits.payload_slots, 0.0)?;
+        let payload = Payload::new(format, limits.payload_slots)?;
         let allocated = Ledger {
-            payload: product(payload.capacity(), size_of::<f64>())?,
+            payload: product(payload.capacity(), format.stride())?,
             index: add(index.allocated_bytes(), layouts.allocated_bytes())?,
             history: prefixes.allocated_bytes(),
             other: OTHER_METADATA,
@@ -453,8 +668,18 @@ impl ResidentStore {
             preparation: Arc::new(AtomicBool::new(false)),
             stats: Cell::new(ProbeStats::default()),
             peak_merge: 0,
+            integer_epoch: None,
             allocated,
         })
+    }
+
+    pub const fn regret_format(&self) -> RegretFormat {
+        self.payload.format()
+    }
+
+    /// Maximum aggregate multiplicity and increment magnitude from the last committed epoch.
+    pub const fn integer_epoch_stats(&self) -> Option<[IntegerEpochStats; 4]> {
+        self.integer_epoch
     }
 
     pub const fn generation(&self) -> u64 {
@@ -538,7 +763,7 @@ impl ResidentStore {
             prefixes: &self.prefixes,
             index: &self.index,
             layouts: &self.layouts,
-            payload: &self.payload[..self.used],
+            payload: self.payload.view(0..self.used),
         }
     }
 
@@ -564,6 +789,17 @@ impl ResidentStore {
     ) -> Result<Option<&[f64]>, StoreError> {
         let mut stats = self.stats.get();
         let result = self.frozen_view().read(key, actions, &mut stats)?;
+        self.stats.set(stats);
+        Ok(result)
+    }
+
+    pub fn read_typed(
+        &self,
+        key: &LogicalKey,
+        actions: &[ActionToken],
+    ) -> Result<Option<RegretView<'_>>, StoreError> {
+        let mut stats = self.stats.get();
+        let result = self.frozen_view().read_typed(key, actions, &mut stats)?;
         self.stats.set(stats);
         Ok(result)
     }
@@ -606,7 +842,17 @@ impl ResidentStore {
     /// exhaustive probing if the directory exceeds the merge scratch budget.
     pub fn visit_canonical<E: From<StoreError>>(
         &self,
-        visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.visit_canonical_typed(|path, key, actions, regrets| {
+            let mut buffer = [0.0; MAX_WIDTH];
+            visit(path, key, actions, regrets.decoded(&mut buffer))
+        })
+    }
+
+    pub fn visit_canonical_typed<E: From<StoreError>>(
+        &self,
+        visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], RegretView<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let scratch = self.canonical_scratch_bound()?;
         if self.preparation.load(Ordering::Acquire) {
@@ -627,13 +873,16 @@ impl ResidentStore {
     /// Comparison oracle using exhaustive actor/bucket probes at each prefix.
     pub fn visit_canonical_oracle<E: From<StoreError>>(
         &self,
-        visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
     ) -> Result<(), E> {
         check("merge", CANONICAL_STACK_BYTES, self.limits.ledger.merge)?;
         if self.preparation.load(Ordering::Acquire) {
             return Err(StoreError::Stale.into());
         }
-        self.visit_canonical_impl(None, visit)
+        self.visit_canonical_impl(None, |path, key, actions, regrets| {
+            let mut buffer = [0.0; MAX_WIDTH];
+            visit(path, key, actions, regrets.decoded(&mut buffer))
+        })
     }
 
     fn canonical_directory(&self) -> Result<CanonicalDirectory, StoreError> {
@@ -687,7 +936,7 @@ impl ResidentStore {
     fn visit_canonical_impl<E: From<StoreError>>(
         &self,
         directory: Option<&CanonicalDirectory>,
-        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+        mut visit: impl FnMut(&[Edge], PackedKey, &[ActionToken], RegretView<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut path = [Edge::Action(0); 244];
         let mut ids = [1u64; 245];
@@ -807,15 +1056,16 @@ impl ResidentStore {
         key: PackedKey,
         flat: usize,
         descriptor: u64,
-        visit: &mut impl FnMut(&[Edge], PackedKey, &[ActionToken], &[f64]) -> Result<(), E>,
+        visit: &mut impl FnMut(&[Edge], PackedKey, &[ActionToken], RegretView<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let desc = Descriptor::decode(descriptor)?;
         let span = desc.span(self.used)?;
         let layout = self.layout_at(flat, desc)?;
         let actions = &layout[..desc.width()];
         ActionToken::validate(actions)?;
-        let regrets = &self.payload[span];
-        if regrets.iter().any(|value| !value.is_finite()) {
+        let regrets = self.payload.view(span);
+        if matches!(regrets, RegretView::F64(values) if values.iter().any(|value| !value.is_finite()))
+        {
             return Err(StoreError::Numeric("resident regret").into());
         }
         visit(path, key, actions, regrets)
@@ -851,7 +1101,7 @@ impl ResidentStore {
             result.push(LogicalRow {
                 key,
                 actions,
-                regrets: self.payload[span].to_vec(),
+                regrets: self.payload.view(span).to_vec(),
             });
         }
         spans.sort_unstable_by_key(|span| span.start);
@@ -906,7 +1156,41 @@ impl ResidentStore {
             pass_count,
             worker_stats,
             input_bytes,
+            0,
         )
+    }
+
+    /// Retain the complete reduced epoch only within an explicitly admitted byte bound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_epoch_traced(
+        &self,
+        updates: &[Update],
+        expected_generation: u64,
+        expected_pass: u64,
+        pass_count: u64,
+        worker_stats: ProbeStats,
+        input_bytes: usize,
+        trace_limit_bytes: usize,
+    ) -> Result<PreparedBatch, StoreError> {
+        crate::prepare::prepare_epoch(
+            self,
+            updates,
+            expected_generation,
+            expected_pass,
+            pass_count,
+            worker_stats,
+            input_bytes,
+            trace_limit_bytes,
+        )
+    }
+
+    /// Release committed records to the caller. Consume and drop them before the next
+    /// preparation, or include their retained bytes in the following input budget.
+    pub fn commit_traced(
+        &mut self,
+        batch: PreparedBatch,
+    ) -> Result<Vec<crate::AggregateTrace>, StoreError> {
+        crate::prepare::commit_traced(self, batch)
     }
 
     pub fn commit(&mut self, batch: PreparedBatch) -> Result<(), StoreError> {
@@ -975,7 +1259,15 @@ impl ResidentStore {
     /// Canonical physical-state digest independent of probe accounting.
     pub fn physical_digest(&self) -> String {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"resident-store-physical-v1\0");
+        match self.regret_format() {
+            RegretFormat::F64 => {
+                hash.update(b"resident-store-physical-v1\0");
+            }
+            RegretFormat::I32 { units_per_chip } => {
+                hash.update(b"resident-store-physical-i32-v1\0");
+                hash.update(&units_per_chip.to_le_bytes());
+            }
+        }
         for value in [
             self.generation,
             self.next_pass,
@@ -1018,13 +1310,34 @@ impl ResidentStore {
             hash.update(&record);
         }
         crate::digest_bytes::zeros(&mut hash, zero_slots, RECORD_BYTES);
-        crate::digest_bytes::words(
-            &mut hash,
-            self.payload[..self.used]
-                .iter()
-                .map(|regret| regret.to_bits()),
-        );
+        match self.payload.view(0..self.used) {
+            RegretView::F64(regrets) => {
+                crate::digest_bytes::words(&mut hash, regrets.iter().map(|regret| regret.to_bits()))
+            }
+            RegretView::I32 { units, .. } => crate::digest_bytes::signed_words(&mut hash, units),
+        }
         hash.finalize().to_hex().to_string()
+    }
+
+    /// Full live range scan, explicitly separate from the constant-size epoch receipt.
+    pub fn integer_range_diagnostics(
+        &self,
+    ) -> Result<Option<[IntegerRangeDiagnostics; 4]>, StoreError> {
+        if self.regret_format() == RegretFormat::F64 {
+            return Ok(None);
+        }
+        let mut streets = [IntegerRangeDiagnostics::default(); 4];
+        for entry in self.index.slots().iter().filter(|entry| entry.key != 0) {
+            let key = PackedKey::decode(entry.key, self.namespace.buckets)?;
+            let span = Descriptor::decode(entry.descriptor)?.span(self.used)?;
+            let RegretView::I32 { units, .. } = self.payload.view(span) else {
+                unreachable!("integer format")
+            };
+            for &unit in units {
+                streets[usize::from(key.street())].record(unit)?;
+            }
+        }
+        Ok(Some(streets))
     }
 
     pub fn report(&self) -> StoreReport {
@@ -1062,7 +1375,7 @@ impl ResidentStore {
             reserved: self.limits.ledger,
             allocated: self.allocated,
             live: Ledger {
-                payload: self.used * size_of::<f64>(),
+                payload: self.used * self.regret_format().stride(),
                 index: size_of::<ShardIndex>()
                     + self.limits.shard_count * size_of::<usize>()
                     + self.rows * size_of::<IndexSlot>()
@@ -1076,6 +1389,7 @@ impl ResidentStore {
             },
             peak_merge: self.peak_merge,
             physical_digest: String::new(),
+            integer_epoch: self.integer_epoch,
         }
     }
 }
@@ -1179,7 +1493,7 @@ mod tests {
                 hash.update(&token.total.to_le_bytes());
             }
         }
-        for regret in &store.payload[..store.used] {
+        for regret in store.payload.view(0..store.used).as_f64().unwrap() {
             hash.update(&regret.to_bits().to_le_bytes());
         }
         hash.finalize().to_hex().to_string()
@@ -1197,7 +1511,11 @@ mod tests {
                 path.to_vec(),
                 key.raw(),
                 actions.to_vec(),
-                regrets.iter().map(|value| value.to_bits()).collect(),
+                regrets
+                    .as_f64()?
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect(),
             ));
             Ok(())
         })?;
@@ -1247,7 +1565,7 @@ mod tests {
                 for batch in changes.chunks(32) {
                     apply(&mut store, batch);
                 }
-                store.payload[0] = -0.0;
+                store.payload.f64_mut()[0] = -0.0;
                 let directory = store.canonical_directory().unwrap();
                 let reference = canonical_rows(&store, None).unwrap();
                 assert_eq!(canonical_rows(&store, Some(&directory)).unwrap(), reference);
@@ -1328,10 +1646,10 @@ mod tests {
         assert!(canonical_rows(&store, Some(&directory)).is_err());
         assert!(canonical_rows(&store, None).is_err());
         store.index.publish(position(flat, original));
-        store.payload[0] = f64::NAN;
+        store.payload.f64_mut()[0] = f64::NAN;
         assert!(canonical_rows(&store, Some(&directory)).is_err());
         assert!(canonical_rows(&store, None).is_err());
-        store.payload[0] = 1.0;
+        store.payload.f64_mut()[0] = 1.0;
 
         // A physically misplaced or duplicate slot is never accepted just
         // because its packed key and descriptor look valid.
@@ -1377,8 +1695,8 @@ mod tests {
                 apply(&mut store, batch);
             }
             // Exercise exact f64 bits including a nonfinite corrupted value.
-            store.payload[0] = -0.0;
-            store.payload[1] = f64::from_bits(0x7ff8_0000_0000_0001);
+            store.payload.f64_mut()[0] = -0.0;
+            store.payload.f64_mut()[1] = f64::from_bits(0x7ff8_0000_0000_0001);
             assert_eq!(store.physical_digest(), scalar_physical_digest(&store));
             let flat = store
                 .index

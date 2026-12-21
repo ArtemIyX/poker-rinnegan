@@ -15,11 +15,22 @@ pub(crate) fn zeros(hash: &mut blake3::Hasher, mut records: usize, width: usize)
 /// Preserve the original little-endian bit stream while amortizing updates
 /// over occupied regret values.
 pub(crate) fn words(hash: &mut blake3::Hasher, words: impl Iterator<Item = u64>) {
+    hash_words(hash, words.map(u64::to_le_bytes));
+}
+
+pub(crate) fn signed_words(hash: &mut blake3::Hasher, words: &[i32]) {
+    hash_words(hash, words.iter().map(|word| word.to_le_bytes()));
+}
+
+fn hash_words<const WIDTH: usize>(
+    hash: &mut blake3::Hasher,
+    words: impl Iterator<Item = [u8; WIDTH]>,
+) {
     let mut buffer = [0; 4096];
     let mut used = 0;
     for word in words {
-        buffer[used..used + 8].copy_from_slice(&word.to_le_bytes());
-        used += 8;
+        buffer[used..used + WIDTH].copy_from_slice(&word);
+        used += WIDTH;
         if used == buffer.len() {
             hash.update(&buffer);
             used = 0;

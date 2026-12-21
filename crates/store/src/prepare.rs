@@ -7,10 +7,13 @@ use std::{
     },
 };
 
+use serde::Serialize;
+
 use crate::{
-    PackedKey, PrefixPlan, StoreError,
-    arena::{ActionToken, Descriptor, MAX_WIDTH, ProbeStats, ResidentStore},
+    IntegerEpochStats, LogicalKey, PackedKey, PrefixPlan, RegretFormat, StoreError,
+    arena::{ActionToken, Descriptor, MAX_WIDTH, Payload, ProbeStats, RegretView, ResidentStore},
     capacity::{add, check, product},
+    checked_integer_update,
     layout::{LayoutGrowth, StagedLayout},
     shard::{IndexSlot, Placement, ProbeOutcome},
 };
@@ -24,12 +27,47 @@ struct Ordered {
     visit: usize,
 }
 
-struct Write {
+struct Write<T> {
     offset: usize,
     width: usize,
-    values: [f64; MAX_WIDTH],
+    values: [T; MAX_WIDTH],
     layout: StagedLayout,
     placement: Option<Placement>,
+}
+
+enum PreparedWrites {
+    F64(Vec<Write<f64>>),
+    I32(Vec<Write<i32>>),
+}
+
+impl PreparedWrites {
+    fn element_bytes(format: RegretFormat) -> usize {
+        match format {
+            RegretFormat::F64 => size_of::<Write<f64>>(),
+            RegretFormat::I32 { .. } => size_of::<Write<i32>>(),
+        }
+    }
+
+    fn new(format: RegretFormat, count: usize) -> Result<Self, StoreError> {
+        fn reserve<T>(count: usize) -> Result<Vec<Write<T>>, StoreError> {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(count)
+                .map_err(|_| StoreError::Allocation)?;
+            Ok(values)
+        }
+        Ok(match format {
+            RegretFormat::F64 => Self::F64(reserve(count)?),
+            RegretFormat::I32 { .. } => Self::I32(reserve(count)?),
+        })
+    }
+
+    fn allocated_bytes(&self) -> Result<usize, StoreError> {
+        match self {
+            Self::F64(writes) => product(writes.capacity(), size_of::<Write<f64>>()),
+            Self::I32(writes) => product(writes.capacity(), size_of::<Write<i32>>()),
+        }
+    }
 }
 
 /// Exclusive merge reservation. Dropping a refused, abandoned or consumed
@@ -50,6 +88,18 @@ impl Drop for Reservation {
     }
 }
 
+/// One reduced epoch contribution vector. Records are released only after commit.
+#[derive(Clone, Debug, Serialize)]
+pub struct AggregateTrace {
+    pub key: LogicalKey,
+    pub actions: Vec<ActionToken>,
+    pub aggregate_bits: Vec<u64>,
+    pub multiplicity: usize,
+    pub generation: u64,
+    pub next_pass: u64,
+    pub pass_count: u64,
+}
+
 /// Private complete write set; callers cannot alter reserved locations or counters.
 pub struct PreparedBatch {
     instance: u64,
@@ -58,8 +108,10 @@ pub struct PreparedBatch {
     generation_after: u64,
     pass_after: u64,
     prefixes: PrefixPlan,
-    writes: Vec<Write>,
+    writes: PreparedWrites,
     layout_growth: LayoutGrowth,
+    trace: Vec<AggregateTrace>,
+    integer_epoch: Option<[IntegerEpochStats; 4]>,
     next_slot: usize,
     rows_after: usize,
     new_rows: [u64; 4],
@@ -104,6 +156,7 @@ pub(crate) fn prepare(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_epoch(
     store: &ResidentStore,
     updates: &[Update],
@@ -112,6 +165,7 @@ pub(crate) fn prepare_epoch(
     pass_count: u64,
     worker_stats: ProbeStats,
     input_bytes: usize,
+    trace_limit_bytes: usize,
 ) -> Result<PreparedBatch, StoreError> {
     if pass_count == 0 {
         return Err(StoreError::Invalid("empty epoch"));
@@ -136,6 +190,7 @@ pub(crate) fn prepare_epoch(
             pass_count,
             worker_stats,
             input_bytes,
+            trace_limit_bytes,
         },
     )
 }
@@ -148,24 +203,28 @@ enum Preparation {
         pass_count: u64,
         worker_stats: ProbeStats,
         input_bytes: usize,
+        trace_limit_bytes: usize,
     },
 }
 
 /// In the adjacent-pair tree an odd final element is carried forward.
 /// Each complete left subtree has a power of two leaves. Splitting at
 /// that boundary reproduces the tree without temporary summation storage.
+fn adjacent_pair_sum(ordered: &[Ordered], updates: &[Update], action: usize) -> f64 {
+    if ordered.len() == 1 {
+        return updates[ordered[0].visit].deltas[action];
+    }
+    let split = 1 << (ordered.len() - 1).ilog2();
+    let (left, right) = ordered.split_at(split);
+    adjacent_pair_sum(left, updates, action) + adjacent_pair_sum(right, updates, action)
+}
+
 fn adjacent_pair_tree(
     ordered: &[Ordered],
     updates: &[Update],
     action: usize,
 ) -> Result<f64, StoreError> {
-    if ordered.len() == 1 {
-        return Ok(updates[ordered[0].visit].deltas[action]);
-    }
-    let split = 1 << (ordered.len() - 1).ilog2();
-    let (left, right) = ordered.split_at(split);
-    let sum =
-        adjacent_pair_tree(left, updates, action)? + adjacent_pair_tree(right, updates, action)?;
+    let sum = adjacent_pair_sum(ordered, updates, action);
     if !sum.is_finite() {
         return Err(StoreError::Numeric("reduced regret"));
     }
@@ -179,16 +238,31 @@ fn prepare_batch(
     expected_pass: u64,
     preparation: Preparation,
 ) -> Result<PreparedBatch, StoreError> {
-    let (absolute, epoch, pass_count, initial_stats, input_bytes) = match preparation {
-        Preparation::Pass { absolute } => (absolute, false, 1, ProbeStats::default(), 0),
-        Preparation::Epoch {
-            pass_count,
-            worker_stats,
-            input_bytes,
-        } => (false, true, pass_count, worker_stats, input_bytes),
-    };
+    let (absolute, epoch, pass_count, initial_stats, input_bytes, trace_limit_bytes) =
+        match preparation {
+            Preparation::Pass { absolute } => (absolute, false, 1, ProbeStats::default(), 0, 0),
+            Preparation::Epoch {
+                pass_count,
+                worker_stats,
+                input_bytes,
+                trace_limit_bytes,
+            } => (
+                false,
+                true,
+                pass_count,
+                worker_stats,
+                input_bytes,
+                trace_limit_bytes,
+            ),
+        };
     if expected_generation != store.generation || expected_pass != store.next_pass {
         return Err(StoreError::Stale);
+    }
+    let format = store.regret_format();
+    if !epoch && !absolute && format != RegretFormat::F64 {
+        return Err(StoreError::Invalid(
+            "integer regret requires epoch preparation",
+        ));
     }
     let reservation = Reservation::acquire(&store.preparation)?;
     let generation_after = expected_generation
@@ -201,7 +275,7 @@ fn prepare_batch(
     let unit = size_of::<&[crate::Edge]>()
         + size_of::<Ordered>()
         + size_of::<Placement>()
-        + size_of::<Write>();
+        + PreparedWrites::element_bytes(format);
     let base = add(
         add(product(count, unit)?, size_of::<PreparedBatch>())?,
         input_bytes,
@@ -215,7 +289,7 @@ fn prepare_batch(
         store.validate_key(&change.key)?;
         ActionToken::validate(&change.actions)?;
         if change.actions.len() != change.deltas.len()
-            || change.deltas.iter().any(|value| !value.is_finite())
+            || (format == RegretFormat::F64 && change.deltas.iter().any(|value| !value.is_finite()))
         {
             return Err(StoreError::Numeric("invalid staged delta"));
         }
@@ -229,16 +303,13 @@ fn prepare_batch(
     reserved
         .try_reserve_exact(count)
         .map_err(|_| StoreError::Allocation)?;
-    let mut writes = Vec::new();
-    writes
-        .try_reserve_exact(count)
-        .map_err(|_| StoreError::Allocation)?;
+    let mut writes = PreparedWrites::new(format, count)?;
     let mut fixed = add(size_of::<PreparedBatch>(), input_bytes)?;
     for bytes in [
         product(paths.capacity(), size_of::<&[crate::Edge]>())?,
         product(ordered.capacity(), size_of::<Ordered>())?,
         product(reserved.capacity(), size_of::<Placement>())?,
-        product(writes.capacity(), size_of::<Write>())?,
+        writes.allocated_bytes()?,
     ] {
         fixed = add(fixed, bytes)?;
     }
@@ -246,7 +317,7 @@ fn prepare_batch(
     let prefixes = store
         .prefixes
         .prepare_paths(&paths, store.limits.ledger.merge - fixed)?;
-    let scratch = add(fixed, prefixes.allocation_bytes())?;
+    let mut scratch = add(fixed, prefixes.allocation_bytes())?;
     check("merge", scratch, store.limits.ledger.merge)?;
     for (visit, (change, &history)) in updates.iter().zip(prefixes.ids()).enumerate() {
         let key = PackedKey::pack(
@@ -263,10 +334,30 @@ fn prepare_batch(
         });
     }
     ordered.sort_unstable_by_key(|item| (item.shard, item.key.raw(), item.visit));
+    let mut trace = Vec::new();
+    let mut trace_bytes = 0;
+    if trace_limit_bytes != 0 && !ordered.is_empty() {
+        let distinct = 1 + ordered
+            .windows(2)
+            .filter(|pair| pair[0].key != pair[1].key)
+            .count();
+        let requested = product(distinct, size_of::<AggregateTrace>())?;
+        check("numeric trace", requested, trace_limit_bytes)?;
+        check("merge", add(scratch, requested)?, store.limits.ledger.merge)?;
+        trace
+            .try_reserve_exact(distinct)
+            .map_err(|_| StoreError::Allocation)?;
+        trace_bytes = product(trace.capacity(), size_of::<AggregateTrace>())?;
+        scratch = add(scratch, trace_bytes)?;
+        check("numeric trace", trace_bytes, trace_limit_bytes)?;
+        check("merge", scratch, store.limits.ledger.merge)?;
+    }
     let mut cursor = 0;
     let mut next_slot = store.used;
     let mut new_rows = [0u64; 4];
     let mut stats = initial_stats;
+    let mut integer_epoch =
+        (format != RegretFormat::F64).then_some([IntegerEpochStats::default(); 4]);
     while cursor < ordered.len() {
         let start = cursor;
         let item = ordered[start];
@@ -297,8 +388,69 @@ fn prepare_batch(
         }
         if epoch {
             for (action, value) in values[..width].iter_mut().enumerate() {
-                *value = adjacent_pair_tree(&ordered[start..cursor], updates, action)?;
+                *value = match format {
+                    RegretFormat::F64 => {
+                        adjacent_pair_tree(&ordered[start..cursor], updates, action)?
+                    }
+                    RegretFormat::I32 { .. } => {
+                        adjacent_pair_sum(&ordered[start..cursor], updates, action)
+                    }
+                };
             }
+        }
+        if trace_limit_bytes != 0 {
+            let requested = add(
+                product(first.key.path.len(), size_of::<crate::Edge>())?,
+                add(
+                    product(width, size_of::<ActionToken>())?,
+                    product(width, size_of::<u64>())?,
+                )?,
+            )?;
+            check(
+                "numeric trace",
+                add(trace_bytes, requested)?,
+                trace_limit_bytes,
+            )?;
+            check("merge", add(scratch, requested)?, store.limits.ledger.merge)?;
+            let mut path = Vec::new();
+            path.try_reserve_exact(first.key.path.len())
+                .map_err(|_| StoreError::Allocation)?;
+            path.extend_from_slice(&first.key.path);
+            let mut traced_actions = Vec::new();
+            traced_actions
+                .try_reserve_exact(width)
+                .map_err(|_| StoreError::Allocation)?;
+            traced_actions.extend_from_slice(actions);
+            let mut aggregate_bits = Vec::new();
+            aggregate_bits
+                .try_reserve_exact(width)
+                .map_err(|_| StoreError::Allocation)?;
+            aggregate_bits.extend(values[..width].iter().map(|value| value.to_bits()));
+            let actual = add(
+                product(path.capacity(), size_of::<crate::Edge>())?,
+                add(
+                    product(traced_actions.capacity(), size_of::<ActionToken>())?,
+                    product(aggregate_bits.capacity(), size_of::<u64>())?,
+                )?,
+            )?;
+            trace_bytes = add(trace_bytes, actual)?;
+            scratch = add(scratch, actual)?;
+            check("numeric trace", trace_bytes, trace_limit_bytes)?;
+            check("merge", scratch, store.limits.ledger.merge)?;
+            trace.push(AggregateTrace {
+                key: LogicalKey {
+                    path,
+                    actor: first.key.actor,
+                    street: first.key.street,
+                    bucket: first.key.bucket,
+                },
+                actions: traced_actions,
+                aggregate_bits,
+                multiplicity: cursor - start,
+                generation: generation_after,
+                next_pass: expected_pass,
+                pass_count,
+            });
         }
         let probe = store.index.probe(key, &reserved);
         let hit = matches!(probe.outcome, ProbeOutcome::Hit { .. });
@@ -309,22 +461,9 @@ fn prepare_batch(
                     return Err(StoreError::Invalid("import requires fresh rows"));
                 }
                 let span = store.existing_span(probe.shard, slot, descriptor, actions)?;
-                let offset = span.start;
-                for (value, old) in values[..width].iter_mut().zip(&store.payload[span]) {
-                    *value += *old;
-                    if !value.is_finite() {
-                        return Err(StoreError::Numeric("cumulative regret"));
-                    }
-                }
-                (offset, None)
+                (span.start, None)
             }
             ProbeOutcome::Vacant { slot } => {
-                if epoch {
-                    // Uninitialized rows have previous regret +0 for every action.
-                    for value in &mut values[..width] {
-                        *value += 0.0;
-                    }
-                }
                 store.index.check_insert(probe.shard, &reserved)?;
                 let offset = next_slot;
                 next_slot = next_slot
@@ -357,13 +496,68 @@ fn prepare_batch(
             }
         };
         let layout = StagedLayout::new(store.limits.action_layout, actions)?;
-        writes.push(Write {
-            offset,
-            width,
-            values,
-            layout,
-            placement,
-        });
+        match &mut writes {
+            PreparedWrites::F64(writes) => {
+                if hit {
+                    let RegretView::F64(old) = store.payload.view(offset..offset + width) else {
+                        unreachable!("prepared format")
+                    };
+                    for (value, old) in values[..width].iter_mut().zip(old) {
+                        *value += *old;
+                        if !value.is_finite() {
+                            return Err(StoreError::Numeric("cumulative regret"));
+                        }
+                    }
+                } else if epoch {
+                    // Preserve the f64 signed-zero behavior of a vacant row.
+                    for value in &mut values[..width] {
+                        *value += 0.0;
+                    }
+                }
+                writes.push(Write {
+                    offset,
+                    width,
+                    values,
+                    layout,
+                    placement,
+                });
+            }
+            PreparedWrites::I32(writes) => {
+                let RegretView::I32 {
+                    units,
+                    units_per_chip,
+                } = store.payload.view(offset..offset + width)
+                else {
+                    unreachable!("prepared format")
+                };
+                let mut final_values = [0; MAX_WIDTH];
+                let street_stats =
+                    &mut integer_epoch.as_mut().expect("integer format")[usize::from(key.street())];
+                street_stats.max_multiplicity = street_stats.max_multiplicity.max(cursor - start);
+                for action in 0..width {
+                    let prior = if hit { units[action] } else { 0 };
+                    let (value, increment) = checked_integer_update(
+                        prior,
+                        values[action],
+                        units_per_chip,
+                        &first.key,
+                        actions[action],
+                        generation_after,
+                    )?;
+                    final_values[action] = value;
+                    street_stats.max_increment_magnitude = street_stats
+                        .max_increment_magnitude
+                        .max(increment.unsigned_abs());
+                }
+                writes.push(Write {
+                    offset,
+                    width,
+                    values: final_values,
+                    layout,
+                    placement,
+                });
+            }
+        }
     }
     let rows_after = store
         .rows
@@ -384,6 +578,8 @@ fn prepare_batch(
         prefixes,
         writes,
         layout_growth,
+        trace,
+        integer_epoch,
         next_slot,
         rows_after,
         new_rows,
@@ -394,6 +590,13 @@ fn prepare_batch(
 }
 
 pub(crate) fn commit(store: &mut ResidentStore, batch: PreparedBatch) -> Result<(), StoreError> {
+    commit_traced(store, batch).map(|_| ())
+}
+
+pub(crate) fn commit_traced(
+    store: &mut ResidentStore,
+    batch: PreparedBatch,
+) -> Result<Vec<AggregateTrace>, StoreError> {
     if batch.instance != store.instance
         || batch.generation != store.generation
         || batch.pass != store.next_pass
@@ -406,14 +609,26 @@ pub(crate) fn commit(store: &mut ResidentStore, batch: PreparedBatch) -> Result<
     // The exclusive store borrow and private write set make intermediate states invisible.
     store.prefixes.publish(batch.prefixes);
     store.publish_layout_growth(batch.layout_growth);
-    for write in batch.writes {
-        store.payload[write.offset..write.offset + write.width]
-            .copy_from_slice(&write.values[..write.width]);
-        if let Some(placement) = write.placement {
-            let flat = store.flat_slot(placement.shard, placement.slot);
-            let desc = Descriptor::decode(placement.entry.descriptor).expect("prepared descriptor");
-            store.layouts.publish(flat, desc, write.layout);
-            store.index.publish(placement);
+    match batch.writes {
+        PreparedWrites::F64(writes) => {
+            for write in writes {
+                let Payload::F64(payload) = &mut store.payload else {
+                    unreachable!("prepared format")
+                };
+                payload[write.offset..write.offset + write.width]
+                    .copy_from_slice(&write.values[..write.width]);
+                publish_placement(store, write.placement, write.layout);
+            }
+        }
+        PreparedWrites::I32(writes) => {
+            for write in writes {
+                let Payload::I32 { units, .. } = &mut store.payload else {
+                    unreachable!("prepared format")
+                };
+                units[write.offset..write.offset + write.width]
+                    .copy_from_slice(&write.values[..write.width]);
+                publish_placement(store, write.placement, write.layout);
+            }
         }
     }
     store.used = batch.next_slot;
@@ -422,13 +637,27 @@ pub(crate) fn commit(store: &mut ResidentStore, batch: PreparedBatch) -> Result<
     store.next_pass = batch.pass_after;
     store.peak_merge = store.peak_merge.max(batch.scratch);
     store.stats.set(stats);
-    Ok(())
+    store.integer_epoch = batch.integer_epoch;
+    Ok(batch.trace)
+}
+
+fn publish_placement(
+    store: &mut ResidentStore,
+    placement: Option<Placement>,
+    layout: StagedLayout,
+) {
+    if let Some(placement) = placement {
+        let flat = store.flat_slot(placement.shard, placement.slot);
+        let desc = Descriptor::decode(placement.entry.descriptor).expect("prepared descriptor");
+        store.layouts.publish(flat, desc, layout);
+        store.index.publish(placement);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LogicalKey, ROOT};
+    use crate::ROOT;
 
     fn reduce(literals: &[f64]) -> Result<f64, StoreError> {
         let packed = PackedKey::pack(ROOT, 0, 0, 0, [169, 4, 4, 4]).unwrap();

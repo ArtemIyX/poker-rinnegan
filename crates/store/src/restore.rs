@@ -4,7 +4,7 @@ use std::{ffi::OsStr, io::Read, path::Path, time::Instant};
 use serde::Serialize;
 
 use crate::{
-    Namespace, ResidentLimits, ResidentStore, StoreError,
+    Namespace, RegretFormat, ResidentLimits, ResidentStore, StoreError,
     codec::{
         CodecError, Manifest, ParentIdentity, PinnedDirectory, read_manifest_in,
         restore_segments_in, verify_integrity_in,
@@ -192,10 +192,17 @@ fn validate_parent(checkpoints: &PinnedDirectory, manifest: &Manifest) -> Result
     if let Some(parent) = &manifest.parent
         && let Ok((directory, actual, digest)) = read_generation_in(checkpoints, parent.generation)
         && actual.generation == parent.generation
-        && digest != parent.manifest_digest
+        && (digest != parent.manifest_digest || actual.regret_format() != manifest.regret_format())
         && verify_integrity_in(&directory, &actual).is_ok()
     {
-        return Err(CodecError::Invalid("checkpoint parent digest mismatch"));
+        if actual.regret_format() != manifest.regret_format() {
+            return Err(CodecError::Invalid(
+                "checkpoint parent regret format mismatch",
+            ));
+        }
+        if digest != parent.manifest_digest {
+            return Err(CodecError::Invalid("checkpoint parent digest mismatch"));
+        }
     }
     Ok(())
 }
@@ -207,6 +214,7 @@ fn candidate<T>(
     pointer_digest: Option<&str>,
     expected_namespace: Namespace,
     limits: ResidentLimits,
+    format: RegretFormat,
     validate_metadata: &mut impl FnMut(&Manifest) -> Result<(), CodecError>,
     validate_state: &mut impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
     known_pass: &mut Option<u64>,
@@ -224,6 +232,8 @@ fn candidate<T>(
         Err(CodecError::Incompatible("resident namespace"))
     } else if manifest.limits != limits {
         Err(CodecError::Incompatible("resident capacities"))
+    } else if manifest.regret_format() != format {
+        Err(CodecError::Incompatible("resident regret format"))
     } else {
         validate_metadata(&manifest)
     };
@@ -234,7 +244,7 @@ fn candidate<T>(
         return Err(error);
     }
     let started = Instant::now();
-    let store = restore_segments_in(&directory, &manifest, expected_namespace, limits);
+    let store = restore_segments_in(&directory, &manifest, expected_namespace, limits, format);
     timings.decode_and_verify_segments_nanos += started.elapsed().as_nanos();
     let store = store?;
     let started = Instant::now();
@@ -256,6 +266,24 @@ pub fn recover<T>(
     checkpoints: &Path,
     expected_namespace: Namespace,
     limits: ResidentLimits,
+    validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
+    validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
+) -> Result<Recovery<T>, CodecError> {
+    recover_with_format(
+        checkpoints,
+        expected_namespace,
+        limits,
+        RegretFormat::F64,
+        validate_metadata,
+        validate_state,
+    )
+}
+
+pub fn recover_with_format<T>(
+    checkpoints: &Path,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    format: RegretFormat,
     mut validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
     mut validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
 ) -> Result<Recovery<T>, CodecError> {
@@ -277,6 +305,7 @@ pub fn recover<T>(
                 Some(&pointer.manifest_digest),
                 expected_namespace,
                 limits,
+                format,
                 &mut validate_metadata,
                 &mut validate_state,
                 &mut pointer_pass,
@@ -333,6 +362,7 @@ pub fn recover<T>(
                 None,
                 expected_namespace,
                 limits,
+                format,
                 &mut validate_metadata,
                 &mut validate_state,
                 &mut candidate_pass,

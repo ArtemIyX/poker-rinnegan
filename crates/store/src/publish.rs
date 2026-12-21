@@ -268,6 +268,9 @@ pub fn publish_with_boundary(
             ));
         }
         verify_integrity_in(&parent_dir, &manifest)?;
+        if manifest.regret_format() != store.regret_format() {
+            return Err(CodecError::Incompatible("checkpoint parent regret format"));
+        }
     } else if highest_generation_in(&directory, u64::MAX)?.is_some() {
         return Err(CodecError::Invalid(
             "existing run requires a verified checkpoint parent",
