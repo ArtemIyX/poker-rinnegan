@@ -1,0 +1,43 @@
+"""Focused timing and selection acceptance for Milestone 11.5."""
+import unittest
+
+from scalability import MIB, TIMED, WARMUP, choose_cache, timing_boundaries
+
+
+class ScalabilityAcceptance(unittest.TestCase):
+    def test_timing_boundaries(self):
+        def phase(epochs, active, digest, checkpoint, other):
+            return dict(epochs=epochs, active_epoch_nanos=active,
+                        logical_digest_nanos=digest, checkpoint_nanos=checkpoint,
+                        other_nanos=other, elapsed_nanos=active + digest + checkpoint + other,
+                        worker_traversal_micros=100_000_000)
+        warmup = phase(WARMUP, 10, 4, 0, 1)
+        timed = phase(TIMED, 100, 8, 20, 2)
+        profile = dict(startup_nanos=1, admission_nanos=2, restore_nanos=30,
+                       pre_training_nanos=4, warmup_nanos=15, timed_nanos=130,
+                       executor_teardown_nanos=1, finish_nanos=7, finish_physical_report_nanos=3,
+                       elapsed_nanos=190)
+        report = dict(profile=profile, warmup=warmup, timed=timed)
+        result = timing_boundaries(report, "same", 200 / 1e9)
+        self.assertAlmostEqual(result["active_seconds"], 100 / 1e9)
+        self.assertAlmostEqual(result["persistence_seconds"], 64 / 1e9)
+        self.assertAlmostEqual(result["unexplained_command_seconds"], 10 / 1e9)
+        timed["other_nanos"] += 1
+        with self.assertRaises(RuntimeError):
+            timing_boundaries(report, "same", 200 / 1e9)
+
+    def test_smallest_cache_within_two_percent(self):
+        observations = [
+            dict(status="ok", rate=rate, cache_mib=budget, cache_granted_bytes=charged * MIB)
+            for budget, charged, rate in ((0, 0, 89), (32, 32, 97),
+                                          (128, 128, 98.5), (512, 512, 100),
+                                          (1024, 1024, 99.5), (None, 64, 98.2))
+            for _ in range(3)
+        ]
+        self.assertEqual(choose_cache(observations), (None, 98.2))
+        observations[-1]["status"] = "failed"
+        self.assertEqual(choose_cache(observations), (128, 98.5))
+
+
+if __name__ == "__main__":
+    unittest.main()

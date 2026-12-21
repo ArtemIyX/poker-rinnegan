@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     config::{TrainingConfig, read_bounded, resident_training_config},
-    training::{self, CHECKPOINTS, LifecycleError, SNAPSHOT},
+    training::{self, CHECKPOINTS, LifecycleError, ResumeProfile, SNAPSHOT},
 };
 use rinnegan_store::{
     codec::{CodecError as NativeError, Manifest, ParentIdentity},
@@ -11,8 +11,9 @@ use rinnegan_store::{
     restore::{self, Recovery},
 };
 use rinnegan_trainer::{
+    epoch::{EpochExecutor, EpochReport, WorkerVariant},
     policy::{PolicyError, export_resident_policy},
-    resident::{RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace_with_buckets},
+    resident::{DigestTimings, RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace_with_buckets},
 };
 use std::io::Write;
 
@@ -261,7 +262,7 @@ fn recover_run(
     directory: &Path,
     config: &TrainingConfig,
     limits: ResidentLimits,
-) -> Result<Recovery<ResidentRun>, ResidentFailure> {
+) -> Result<Recovery<(ResidentRun, DigestTimings)>, ResidentFailure> {
     restore::recover(
         &directory.join(CHECKPOINTS),
         namespace_with_buckets(config.identity, config.buckets())
@@ -276,7 +277,7 @@ fn recover_run(
             .map_err(checkpoint_state_error)
         },
         |store, manifest| {
-            let run = ResidentRun::from_checkpoint_with_profile(
+            let (run, timings) = ResidentRun::from_checkpoint_with_profile_timed(
                 store,
                 state_metadata(manifest, config)?,
                 config.identity,
@@ -294,7 +295,7 @@ fn recover_run(
                     "resident checkpoint training variant",
                 ));
             }
-            Ok(run)
+            Ok((run, timings))
         },
     )
     .map_err(|error| native_failure(error, Boundary::default()))
@@ -377,11 +378,15 @@ pub(super) fn start(
             boundary,
         ));
     }
+    let startup_nanos = started.elapsed().as_nanos();
+    let admission_started = Instant::now();
     let limits = make_limits(&config, options, boundary)?;
     other_allowance(limits, boundary)?;
     let workers = config.spec.training.workers;
     let mut peak = Peak::new(&config, boundary)?;
     admit_workers(&config, limits, workers, boundary, &mut peak)?;
+    peak.profile.startup_nanos = startup_nanos;
+    peak.profile.admission_nanos = admission_started.elapsed().as_nanos();
     // Snapshot input components are bounded and copied before the resident
     // store is allocated. Drop the original model before reopening the copy.
     let snapshot_cards = checked_sum(&[config.model.model_bytes(), 2 << 20], boundary)?;
@@ -470,6 +475,7 @@ pub(crate) fn resume(
     additional_epochs: u64,
     override_workers: Option<u32>,
     override_cadence: Option<u64>,
+    profile: ResumeProfile,
 ) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let lock = if additional_epochs == 0 {
@@ -481,7 +487,23 @@ pub(crate) fn resume(
     let boundary = Boundary::default();
     let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
+    let startup_nanos = started.elapsed().as_nanos();
+    let admission_started = Instant::now();
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    if profile.requested() && (!config.is_r1() || additional_epochs == 0) {
+        return Err(invalid(
+            "profiling overrides require mutable R1 continuation",
+            boundary,
+        ));
+    }
+    if (profile.warmup_epochs != 0 && profile.warmup_epochs >= additional_epochs)
+        || (profile.warmup_digest && profile.warmup_epochs == 0)
+    {
+        return Err(invalid(
+            "warmup requires a nonempty timed interval",
+            boundary,
+        ));
+    }
     other_allowance(limits, boundary)?;
     if override_workers.is_some() && (!config.is_r1() || additional_epochs == 0) {
         return Err(invalid(
@@ -499,7 +521,9 @@ pub(crate) fn resume(
     }
     let workers = override_workers.unwrap_or(config.spec.training.workers);
     let mut peak = Peak::new(&config, boundary)?;
+    peak.resume_profile = profile;
     peak.configured_workers = workers;
+    peak.profile.startup_nanos = startup_nanos;
     if let Some(cadence) = override_cadence {
         peak.checkpoint_every_epochs = cadence;
     }
@@ -507,8 +531,12 @@ pub(crate) fn resume(
         admit_workers(&config, limits, workers, boundary, &mut peak)?;
     }
     peak.sample_host("before-restore", boundary)?;
+    peak.profile.admission_nanos = admission_started.elapsed().as_nanos();
+    let restore_started = Instant::now();
     let recovered = recover_run(directory, &config, limits)?;
-    let run = recovered.value;
+    peak.profile.restore_nanos = restore_started.elapsed().as_nanos();
+    let (run, digest_timings) = recovered.value;
+    peak.profile.restore_digest = digest_timings;
     let parent = recovered.receipt.identity.clone();
     let receipt = serde_json::to_value(recovered.receipt)
         .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
@@ -577,6 +605,106 @@ struct Peak {
     host_sample: Option<crate::monitor::HostSample>,
     forecast: Option<crate::forecast::Forecast>,
     capacity_diagnostic_only: bool,
+    profile: InvocationTiming,
+    resume_profile: ResumeProfile,
+    cache_bytes_per_worker: usize,
+    checkpoint_retained_cache_bytes: usize,
+    checkpoint_retained_stack_bytes: usize,
+    warmup_logical_digest: Option<String>,
+}
+
+/// Separate coordinator wall time from aggregate worker timings, which overlap.
+#[derive(Default, serde::Serialize)]
+struct PhaseTiming {
+    epochs: u64,
+    passes: u64,
+    elapsed_nanos: u128,
+    active_epoch_nanos: u128,
+    logical_digest_nanos: u128,
+    canonical_digest_nanos: u128,
+    checkpoint_nanos: u128,
+    checkpoint_segment_write_nanos: u64,
+    checkpoint_segment_encoding_nanos: u64,
+    checkpoint_segment_io_nanos: u64,
+    checkpoint_segment_sync_nanos: u64,
+    checkpoint_segment_offset_order_nanos: u64,
+    checkpoint_segment_offset_windows: u64,
+    checkpoint_parent_verify_nanos: u64,
+    checkpoint_retention_nanos: u64,
+    checkpoint_retention_sync_nanos: u64,
+    checkpoint_sync_nanos: u64,
+    checkpoint_verify_nanos: u64,
+    dispatch_micros: u64,
+    executor_init_micros: u64,
+    reduction_only_micros: u64,
+    prepare_micros: u64,
+    atomic_commit_micros: u64,
+    worker_init_micros: u64,
+    queue_wait_micros: u64,
+    worker_traversal_micros: u64,
+    assignment_micros: u64,
+    lookup_micros: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_evictions: u64,
+    deal_cache_hits: u64,
+    worker_startups: u64,
+    cache_allocations: u64,
+    slowest_chunk_micros: u64,
+}
+
+impl PhaseTiming {
+    fn add_epoch(&mut self, report: &EpochReport) {
+        self.dispatch_micros += report.traversal_micros;
+        self.executor_init_micros += report.executor_init_micros;
+        self.reduction_only_micros += report.reduction_only_micros;
+        self.prepare_micros += report.prepare_micros;
+        self.atomic_commit_micros += report.atomic_commit_micros;
+        self.worker_init_micros += report.worker_init_micros;
+        self.queue_wait_micros += report.queue_wait_micros;
+        self.worker_traversal_micros += report.worker_traversal_micros;
+        self.assignment_micros += report.assignment_micros;
+        self.lookup_micros += report.lookup_micros;
+        self.cache_hits += report.cache_hits;
+        self.cache_misses += report.cache_misses;
+        self.cache_evictions += report.cache_evictions;
+        self.deal_cache_hits += report.deal_cache_hits;
+        self.worker_startups += report.worker_startups as u64;
+        self.cache_allocations += report.cache_allocations as u64;
+        self.slowest_chunk_micros = self.slowest_chunk_micros.max(report.slowest_chunk_micros);
+    }
+
+    fn receipt(&self) -> Value {
+        let mut receipt = json!(self);
+        receipt["other_nanos"] = json!(
+            self.elapsed_nanos
+                - self.active_epoch_nanos
+                - self.logical_digest_nanos
+                - self.checkpoint_nanos
+        );
+        receipt
+    }
+}
+
+#[derive(Default)]
+struct InvocationTiming {
+    startup_nanos: u128,
+    admission_nanos: u128,
+    restore_nanos: u128,
+    restore_digest: DigestTimings,
+    executor_teardown_nanos: u128,
+    warmup: PhaseTiming,
+    timed: PhaseTiming,
+}
+
+impl InvocationTiming {
+    fn phase(&mut self, warming: bool) -> &mut PhaseTiming {
+        if warming {
+            &mut self.warmup
+        } else {
+            &mut self.timed
+        }
+    }
 }
 
 impl Peak {
@@ -1100,8 +1228,12 @@ fn admit_workers(
     let chunks = rinnegan_trainer::epoch::logical_chunks(config.spec.training.epoch_passes)
         .map_err(|error| ResidentFailure::trainer(error, boundary))?;
     let active = (workers as usize).min(chunks);
+    peak.cache_bytes_per_worker = peak
+        .resume_profile
+        .aggregate_cache_bytes
+        .map_or(config.limits.cache_bytes, |budget| budget / active);
     let cards_per_worker = checked_sum(
-        &[config.limits.cache_bytes, config.model.scratch_bytes()],
+        &[peak.cache_bytes_per_worker, config.model.scratch_bytes()],
         boundary,
     )?;
     let cards = checked_sum(
@@ -1182,19 +1314,43 @@ fn execute(
             peak.forecast = Some(forecast);
         }
     }
+    let warmup_end = first_pass + peak.resume_profile.warmup_epochs * run.epoch_passes();
+    let mut executor = if config.is_r1() {
+        let chunks = rinnegan_trainer::epoch::logical_chunks(run.epoch_passes())
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        Some(
+            EpochExecutor::new(
+                peak.resume_profile
+                    .worker_variant
+                    .unwrap_or(WorkerVariant::W0),
+                (workers as usize).min(chunks),
+                peak.resume_profile.aggregate_cache_bytes,
+            )
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?,
+        )
+    } else {
+        None
+    };
     while run.next_pass() < target {
+        let epoch_started = Instant::now();
+        let warming = run.next_pass() < warmup_end;
         peak.sample_host("epoch", boundary)?;
         let pass = run.next_pass();
         boundary.attempted_pass = Some(pass);
-        let step_report = if config.is_r1() {
+        let active_started = Instant::now();
+        let step_report = if let Some(executor) = &mut executor {
             let report = run
-                .run_epoch(&config.rules, &config.model, workers as usize)
+                .run_epoch_with_executor(&config.rules, &config.model, workers as usize, executor)
                 .map_err(|error| {
                     let mut failure = ResidentFailure::trainer(error, boundary);
                     failure.receipt["attempted_epoch"] =
                         json!(pass / config.spec.training.epoch_passes);
                     failure
                 })?;
+            let active_nanos = active_started.elapsed().as_nanos();
+            let phase = peak.profile.phase(warming);
+            phase.active_epoch_nanos += active_nanos;
+            phase.add_epoch(&report);
             boundary.committed = run.next_pass();
             boundary.attempted_pass = None;
             peak.workers = peak.workers.max(report.peak_scratch_bytes);
@@ -1220,6 +1376,8 @@ fn execute(
                 "traversal_micros": report.traversal_micros,
                 "commit_micros": report.commit_micros,
                 "slowest_chunk_micros": report.slowest_chunk_micros,
+                "chunk_micros": report.chunk_micros,
+                "executor_init_micros": report.executor_init_micros,
                 "cache_hits": report.cache_hits,
                 "cache_misses": report.cache_misses,
                 "cache_evictions": report.cache_evictions,
@@ -1229,6 +1387,14 @@ fn execute(
                 "peak_scratch_bytes": report.peak_scratch_bytes,
                 "merge_bytes": report.merge_bytes,
                 "card_bytes": report.card_bytes,
+                "worker_init_micros": report.worker_init_micros,
+                "queue_wait_micros": report.queue_wait_micros,
+                "worker_traversal_micros": report.worker_traversal_micros,
+                "reduction_only_micros": report.reduction_only_micros,
+                "prepare_micros": report.prepare_micros,
+                "atomic_commit_micros": report.atomic_commit_micros,
+                "worker_startups": report.worker_startups,
+                "cache_allocations": report.cache_allocations,
             })
         } else {
             let mut cache = AssignmentCache::new(config.limits.cache_bytes)
@@ -1248,6 +1414,7 @@ fn execute(
                 .run_pass(&config.rules, &config.model, &mut cache, pass < 6)
                 .map_err(|error| ResidentFailure::trainer(error, boundary))?;
             drop(cache);
+            peak.profile.phase(warming).active_epoch_nanos += active_started.elapsed().as_nanos();
             boundary.committed = run.next_pass();
             boundary.attempted_pass = None;
             peak.workers = peak.workers.max(report.peak_scratch_bytes);
@@ -1297,10 +1464,20 @@ fn execute(
                 peak.forecast = Some(forecast);
             }
         }
-        if !local12 || scheduled || stop.is_some() {
-            logical = run
-                .logical_digest()
+        let warmup_digest =
+            warming && run.next_pass() == warmup_end && peak.resume_profile.warmup_digest;
+        if !local12 || scheduled || stop.is_some() || warmup_digest {
+            let digest_started = Instant::now();
+            let (digest, timings) = run
+                .logical_digest_timed()
                 .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+            logical = digest;
+            let phase = peak.profile.phase(warming);
+            phase.logical_digest_nanos += digest_started.elapsed().as_nanos();
+            phase.canonical_digest_nanos += timings.canonical_nanos;
+            if warmup_digest {
+                peak.warmup_logical_digest = Some(logical.clone());
+            }
             if !local12 {
                 let mut diagnostic = state_report(&run, &logical);
                 diagnostic["report"] = step_report;
@@ -1312,6 +1489,14 @@ fn execute(
             }
         }
         if scheduled || stop.is_some() {
+            if let Some(executor) = &executor {
+                peak.checkpoint_retained_stack_bytes = peak
+                    .checkpoint_retained_stack_bytes
+                    .max(executor.retained_stack_bytes());
+                peak.checkpoint_retained_cache_bytes = peak
+                    .checkpoint_retained_cache_bytes
+                    .max(executor.retained_cache_bytes());
+            }
             peak.sample_host("before-checkpoint", boundary)?;
             peak.merge = peak.merge.max(
                 rinnegan_store::codec::segment_scratch_bound(run.store())
@@ -1343,6 +1528,19 @@ fn execute(
             parent = Some(receipt.identity.clone());
             boundary.durable = Some(run.next_pass());
             let checkpoint_nanos = checkpoint_started.elapsed().as_nanos();
+            let phase = peak.profile.phase(warming);
+            phase.checkpoint_nanos += checkpoint_nanos;
+            phase.checkpoint_segment_write_nanos += receipt.segment_write_nanos;
+            phase.checkpoint_segment_encoding_nanos += receipt.segment_encoding_nanos;
+            phase.checkpoint_segment_io_nanos += receipt.segment_io_nanos;
+            phase.checkpoint_segment_sync_nanos += receipt.segment_sync_nanos;
+            phase.checkpoint_segment_offset_order_nanos += receipt.segment_offset_order_nanos;
+            phase.checkpoint_segment_offset_windows += receipt.segment_offset_windows;
+            phase.checkpoint_parent_verify_nanos += receipt.parent_verify_nanos;
+            phase.checkpoint_retention_nanos += receipt.retention_nanos;
+            phase.checkpoint_retention_sync_nanos += receipt.retention_sync_nanos;
+            phase.checkpoint_sync_nanos += receipt.sync_nanos;
+            phase.checkpoint_verify_nanos += receipt.verify_nanos;
             peak.checkpoint_nanos = peak
                 .checkpoint_nanos
                 .checked_add(checkpoint_nanos)
@@ -1372,7 +1570,14 @@ fn execute(
                 return Err(forecast_refusal(&forecast, boundary));
             }
         }
+        let phase = peak.profile.phase(warming);
+        phase.epochs += 1;
+        phase.passes += run.next_pass() - pass;
+        phase.elapsed_nanos += epoch_started.elapsed().as_nanos();
     }
+    let teardown_started = Instant::now();
+    drop(executor);
+    peak.profile.executor_teardown_nanos = teardown_started.elapsed().as_nanos();
     let (recovery, restore_nanos) = recovery.map_or((None, None), |(receipt, nanos)| {
         (Some(receipt), Some(nanos))
     });
@@ -1412,7 +1617,24 @@ fn finish_report(
         durable: parent.as_ref().map(|_| run.next_pass()),
         attempted_pass: None,
     };
-    let store = run.metrics();
+    let finish_started = Instant::now();
+    let store = if std::env::var("RINNEGAN_M11_5_BASELINE_PERSISTENCE").as_deref() != Ok("1") {
+        if let Some(receipt) = saved
+            .as_ref()
+            .filter(|receipt| receipt.next_pass == run.next_pass())
+        {
+            // No epoch can commit between the final save and this report. Use
+            // only the independently verified physical digest of that save.
+            let mut store = run.metrics_light();
+            store.physical_digest.clone_from(&receipt.physical_digest);
+            store
+        } else {
+            run.metrics()
+        }
+    } else {
+        run.metrics()
+    };
+    let physical_report_nanos = finish_started.elapsed().as_nanos();
     let peak_charge = Ledger {
         cards: peak.cards.max(config.model.model_bytes()),
         workers: peak.workers.max(store.allocated.workers),
@@ -1458,9 +1680,22 @@ fn finish_report(
         "elapsed_nanos": started.elapsed().as_nanos().to_string(),
         "restore_nanos": restore_nanos,
     });
+    report["timings"]["warmup"] = peak.profile.warmup.receipt();
+    report["timings"]["timed"] = peak.profile.timed.receipt();
+    report["warmup_logical_digest"] = json!(peak.warmup_logical_digest);
     if config.is_r1() {
         report["reservations"] = json!(limits.ledger);
         report["configured_workers"] = json!(peak.configured_workers);
+        report["worker_variant"] = json!(format!(
+            "{:?}",
+            peak.resume_profile
+                .worker_variant
+                .unwrap_or(WorkerVariant::W0)
+        ));
+        report["cache_bytes_per_worker"] = json!(peak.cache_bytes_per_worker);
+        report["aggregate_cache_bytes"] = json!(peak.cache_bytes_per_worker * peak.active_workers);
+        report["checkpoint_retained_cache_bytes"] = json!(peak.checkpoint_retained_cache_bytes);
+        report["checkpoint_retained_stack_bytes"] = json!(peak.checkpoint_retained_stack_bytes);
         report["spawned_workers"] = json!(peak.active_workers);
         report["active_workers"] = json!(peak.peak_active_workers);
         report["max_queue_depth"] = json!(peak.max_queue_depth);
@@ -1492,6 +1727,29 @@ fn finish_report(
             );
         }
     }
+    let finish_nanos = finish_started.elapsed().as_nanos();
+    let elapsed = started.elapsed().as_nanos();
+    let pre_training_nanos = elapsed
+        - peak.profile.startup_nanos
+        - peak.profile.admission_nanos
+        - peak.profile.restore_nanos
+        - peak.profile.warmup.elapsed_nanos
+        - peak.profile.timed.elapsed_nanos
+        - peak.profile.executor_teardown_nanos
+        - finish_nanos;
+    report["timings"]["profile"] = json!({
+        "elapsed_nanos": elapsed,
+        "restore_digest": peak.profile.restore_digest,
+        "startup_nanos": peak.profile.startup_nanos,
+        "admission_nanos": peak.profile.admission_nanos,
+        "restore_nanos": peak.profile.restore_nanos,
+        "pre_training_nanos": pre_training_nanos,
+        "warmup_nanos": peak.profile.warmup.elapsed_nanos,
+        "timed_nanos": peak.profile.timed.elapsed_nanos,
+        "executor_teardown_nanos": peak.profile.executor_teardown_nanos,
+        "finish_nanos": finish_nanos,
+        "finish_physical_report_nanos": physical_report_nanos,
+    });
     Ok(report)
 }
 
@@ -1506,7 +1764,7 @@ pub(crate) fn export(directory: &Path, output: Option<&Path>) -> Result<Value, R
     let mut peak = Peak::new(&config, boundary)?;
     peak.sample_host("before-restore-for-export", boundary)?;
     let recovered = recover_run(directory, &config, limits)?;
-    let run = recovered.value;
+    let (run, _) = recovered.value;
     let boundary = Boundary {
         committed: run.next_pass(),
         durable: Some(run.next_pass()),
@@ -1640,6 +1898,24 @@ fn process_peak() -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timing_boundaries() {
+        let phase = super::PhaseTiming {
+            epochs: 100,
+            passes: 38_400,
+            elapsed_nanos: 1000,
+            active_epoch_nanos: 500,
+            logical_digest_nanos: 200,
+            checkpoint_nanos: 250,
+            worker_traversal_micros: 4_000,
+            ..Default::default()
+        };
+        let receipt = phase.receipt();
+        assert_eq!(receipt["other_nanos"], 50);
+        assert_eq!(receipt["passes"], 38_400);
+        assert_eq!(receipt["worker_traversal_micros"], 4_000);
+    }
+
     use super::*;
     use crate::forecast::{Resource, Sample};
 

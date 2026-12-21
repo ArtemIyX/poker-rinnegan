@@ -78,6 +78,18 @@ enum Command {
         /// Override checkpoint cadence for this mutable local12 invocation.
         #[arg(long)]
         checkpoint_every_epochs: Option<u64>,
+        /// Warmup epochs within additional-epochs, excluded from timed training.
+        #[arg(long, default_value_t = 0)]
+        warmup_epochs: u64,
+        /// Record the logical digest at the warmup boundary.
+        #[arg(long, requires = "warmup_epochs")]
+        warmup_digest: bool,
+        /// Select the worker and assignment-cache lifetime experiment.
+        #[arg(long, value_parser = ["w0", "w1", "w2", "w3"])]
+        worker_variant: Option<String>,
+        /// Override aggregate assignment-cache bytes (zero bypasses the cache).
+        #[arg(long)]
+        aggregate_cache_bytes: Option<usize>,
     },
     /// Export the current policy from a committed checkpoint.
     Export {
@@ -225,12 +237,32 @@ fn main() -> ExitCode {
             additional_epochs,
             workers,
             checkpoint_every_epochs,
-        } => write_lifecycle(rinnegan_cli::training::resume_with_options(
-            &run,
-            additional_epochs,
-            workers,
-            checkpoint_every_epochs,
-        )),
+            warmup_epochs,
+            warmup_digest,
+            worker_variant,
+            aggregate_cache_bytes,
+        } => {
+            use rinnegan_trainer::epoch::WorkerVariant;
+            let worker_variant = worker_variant.as_deref().map(|variant| match variant {
+                "w0" => WorkerVariant::W0,
+                "w1" => WorkerVariant::W1,
+                "w2" => WorkerVariant::W2,
+                "w3" => WorkerVariant::W3,
+                _ => unreachable!("validated worker variant"),
+            });
+            write_lifecycle(rinnegan_cli::training::resume_profiled(
+                &run,
+                additional_epochs,
+                workers,
+                checkpoint_every_epochs,
+                rinnegan_cli::training::ResumeProfile {
+                    warmup_epochs,
+                    warmup_digest,
+                    worker_variant,
+                    aggregate_cache_bytes,
+                },
+            ))
+        }
         Command::Export {
             run,
             policy,

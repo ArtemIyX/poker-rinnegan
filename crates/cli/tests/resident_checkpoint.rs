@@ -441,7 +441,54 @@ fn r1_native_epoch_resume_and_policy_identity() {
     );
     assert_eq!(final_split["next_pass"], 288);
     assert_eq!(final_split["configured_workers"], 16);
-    let control = ok(root, &["resident", "--config", serial, "--checkpoint"]);
+    let control_first = ok(
+        root,
+        &[
+            "resident",
+            "--config",
+            serial,
+            "--checkpoint",
+            "--until-pass",
+            "96",
+        ],
+    );
+    assert_eq!(control_first["logical_digest"], first["logical_digest"]);
+    let control = ok(
+        root,
+        &[
+            "resume",
+            "--run",
+            "runs/micro-r1-one",
+            "--additional-epochs",
+            "2",
+            "--warmup-epochs",
+            "1",
+            "--warmup-digest",
+            "--worker-variant",
+            "w3",
+            "--aggregate-cache-bytes",
+            "0",
+        ],
+    );
+    assert_eq!(control["warmup_logical_digest"], second["logical_digest"]);
+    assert_eq!(control["timings"]["warmup"]["passes"], 96);
+    assert_eq!(control["timings"]["timed"]["passes"], 96);
+    assert_eq!(control["aggregate_cache_bytes"], 0);
+    let profile = &control["timings"]["profile"];
+    let disjoint: u64 = [
+        "startup_nanos",
+        "admission_nanos",
+        "restore_nanos",
+        "pre_training_nanos",
+        "warmup_nanos",
+        "timed_nanos",
+        "executor_teardown_nanos",
+        "finish_nanos",
+    ]
+    .iter()
+    .map(|name| profile[name].as_u64().unwrap())
+    .sum();
+    assert_eq!(profile["elapsed_nanos"], disjoint);
     assert_ne!(
         control["experiment_fingerprint"],
         final_split["experiment_fingerprint"]

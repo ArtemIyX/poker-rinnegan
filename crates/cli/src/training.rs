@@ -360,13 +360,53 @@ pub fn resume_with_options(
     workers: Option<u32>,
     checkpoint_every_epochs: Option<u64>,
 ) -> Result<Value, LifecycleError> {
+    resume_profiled(
+        directory,
+        additional_epochs,
+        workers,
+        checkpoint_every_epochs,
+        ResumeProfile::default(),
+    )
+}
+
+/// Invocation-only profiling choices. None changes the checkpoint's learning identity.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ResumeProfile {
+    pub warmup_epochs: u64,
+    pub warmup_digest: bool,
+    pub worker_variant: Option<rinnegan_trainer::epoch::WorkerVariant>,
+    pub aggregate_cache_bytes: Option<usize>,
+}
+
+impl ResumeProfile {
+    pub(crate) fn requested(self) -> bool {
+        self.warmup_epochs != 0
+            || self.warmup_digest
+            || self.worker_variant.is_some()
+            || self.aggregate_cache_bytes.is_some()
+    }
+}
+
+pub fn resume_profiled(
+    directory: &Path,
+    additional_epochs: u64,
+    workers: Option<u32>,
+    checkpoint_every_epochs: Option<u64>,
+    profile: ResumeProfile,
+) -> Result<Value, LifecycleError> {
     if crate::resident::native::is_native(directory)? {
         return Ok(crate::resident::native::resume(
             directory,
             additional_epochs,
             workers,
             checkpoint_every_epochs,
+            profile,
         )?);
+    }
+    if profile.requested() {
+        return Err(
+            ConfigError::invalid("profiling overrides require mutable R1 continuation").into(),
+        );
     }
     if checkpoint_every_epochs.is_some() {
         return Err(ConfigError::invalid(
