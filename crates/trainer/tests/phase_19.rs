@@ -1,6 +1,6 @@
 use rinnegan_store::{
-    ActionToken, Edge, LogicalKey, Namespace, ProbeStats, RegretFormat, RegretView, ResidentLimits,
-    ResidentStore, Update,
+    ActionToken, Edge, LogicalKey, Mixer, Namespace, ProbeStats, RegretFormat, RegretView,
+    ResidentLimits, ResidentStore, StoreError, Update,
 };
 
 fn store(format: RegretFormat) -> ResidentStore {
@@ -11,7 +11,10 @@ fn store(format: RegretFormat) -> ResidentStore {
             artifact: [3; 32],
             buckets: [169, 4, 4, 4],
         },
-        ResidentLimits::default(),
+        ResidentLimits {
+            mixer: Mixer::Constant,
+            ..ResidentLimits::default()
+        },
         format,
     )
     .unwrap()
@@ -82,6 +85,20 @@ fn round_once() {
     assert_eq!(store.row_count(), 3);
     epoch(&mut store, &[update(0, [0.5, -0.5])]);
     assert_eq!(units(&store, 0), [2, -2]);
+    let mut small = integer_store(1);
+    epoch(
+        &mut small,
+        &[
+            update(0, [0.4, -0.4]),
+            update(0, [0.4, -0.4]),
+            update(1, [0.4, -0.4]),
+        ],
+    );
+    epoch(&mut small, &[update(1, [0.4, -0.4])]);
+    assert_eq!(units(&small, 0), [1, -1]);
+    assert_eq!(units(&small, 1), [0, 0]);
+    assert_eq!(small.row_count(), 2);
+
     println!(
         "PHASE19_ROUND_ONCE={}",
         serde_json::json!({"units":[units(&store,0),units(&store,1),units(&store,2)], "rows":store.row_count()})
@@ -93,7 +110,7 @@ fn overflow() {
     let mut store = integer_store(1);
     epoch(
         &mut store,
-        &[update(0, [f64::from(i32::MAX), f64::from(i32::MIN)])],
+        &[update(1, [f64::from(i32::MAX), f64::from(i32::MIN)])],
     );
     for delta in [
         [1.0, 0.0],
@@ -103,18 +120,22 @@ fn overflow() {
     ] {
         let before = store.physical_digest();
         let boundary = (store.generation(), store.next_pass(), store.row_count());
-        assert!(
-            store
-                .prepare_epoch(
-                    &[update(1, [10.0, 20.0]), update(0, delta)],
-                    boundary.0,
-                    boundary.1,
-                    96,
-                    ProbeStats::default(),
-                    0,
-                )
-                .is_err()
+        // Constant mixer places both rows in one shard. The lower bucket
+        // is prepared first; the second row must refuse the entire write set.
+        let result = store.prepare_epoch(
+            &[update(0, [10.0, 20.0]), update(1, delta)],
+            boundary.0,
+            boundary.1,
+            96,
+            ProbeStats::default(),
+            0,
         );
+        let Err(StoreError::Integer(context)) = result else {
+            panic!("expected structured integer refusal");
+        };
+        assert_eq!(context.key.bucket, 1);
+        assert_eq!(context.units_per_chip, 1);
+        assert_eq!(context.attempted_generation, boundary.0 + 1);
         assert_eq!(store.physical_digest(), before);
         assert_eq!(
             (store.generation(), store.next_pass(), store.row_count()),
@@ -124,12 +145,12 @@ fn overflow() {
     // Both increments exceed i32, but the final widened sums fit exactly.
     epoch(
         &mut store,
-        &[update(0, [-4_294_967_295.0, 4_294_967_295.0])],
+        &[update(1, [-4_294_967_295.0, 4_294_967_295.0])],
     );
-    assert_eq!(units(&store, 0), [i32::MIN, i32::MAX]);
+    assert_eq!(units(&store, 1), [i32::MIN, i32::MAX]);
     println!(
         "PHASE19_OVERFLOW={}",
-        serde_json::json!({"atomic_refusals":4,"widened_cancellation":units(&store,0)})
+        serde_json::json!({"atomic_refusals":4,"widened_cancellation":units(&store,1)})
     );
 }
 
