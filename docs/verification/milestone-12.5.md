@@ -226,6 +226,17 @@ First divergent paired choices are retained with semantic keys, action order, ac
 
 All six runs met certified resource admission and their forecasts. The three f32 continuations recorded 7,394 absorbed storage updates with about 0.15365 chips total absorbed candidate-change mass, and 12,145 separate binary64 addition losses with about 4.66e-9 chips total lost mass. No underflow, nonfinite commit or numeric refusal occurred in the intended workload. Reserved regret bytes remained exactly 317,685,760 versus 635,371,520 for f64. The f32 process peaks were roughly 303 MiB lower, even though row trajectories had diverged.
 
+Held-out evaluation fallback coverage was aggregated independently from all immutable block records. The 100K focal counts (exact, unseen-history, unseen-bucket) were 365,791 / 15,951 / 133,668 and opponent counts 2,396,508 / 649 / 11,381 in each format, identical seed by seed. At 1M the focal coverage differed as follows:
+
+| Street | F64 exact / unseen-history / unseen-bucket | F32 exact / unseen-history / unseen-bucket |
+|---|---:|---:|
+| Preflop | 384,033 / 61 / 11,305 | 384,249 / 68 / 11,245 |
+| Flop | 81,102 / 419 / 1,812 | 80,911 / 413 / 1,843 |
+| Turn | 41,170 / 638 / 2,175 | 41,021 / 643 / 2,233 |
+| River | 19,850 / 735 / 2,324 | 19,874 / 769 / 2,359 |
+
+At 1M the aggregate opponent counts were 2,534,058 / 621 / 10,792 (f64) and 2,533,358 / 642 / 10,863 (f32). All per-seed, per-role and per-street counts, with source checksums verified while aggregating, are in `held-out-coverage.json`. Forced decisions are excluded.
+
 The decisive failure concerns cumulative learning feedback. The initial mature conversion TV was below 2.8e-8. At 100K the seed-17 diagnostic traced identical training choices, and the held-out pairs matched resident rows and evaluation draws. At 1M the independently trained policies and visited semantic rows diverged. The exact raw receipts distinguish this progression from instantaneous narrowing and synthetic absorption.
 
 The first held-out horizon passed, the second failed, and the third is unmeasured. No 10M from-empty held-out run, E benchmark or f32 Ryzen finalist repeat was dispatched. All declared seeds at the failing horizon and their paired utility evaluation were completed before closing the stage. The final gate and source identities are in `m125-mixed/summary.json`, `held-out-1000032.json` and the detailed per-seed `drift-*`, `seed-variation-*`, `utility-arm-*` and resource receipts. The pilot summary was retained separately before the held-out continuation. The continued driver binds the actual executed native verification scripts and source identity, and its conditional sustained timing uses the specified 32 workers. The frozen numerical and statistical gates were unchanged.
@@ -393,6 +404,31 @@ All three finalists passed the frozen active-speed gate, throughput tolerance, e
 
 The 1M short finalist was about 10.03% faster than the preceding 16-worker control. The 10M 16-worker finalist was within 3% of the fastest measured restart-inclusive rate and about 2.74% faster than the previous 16-worker control by median absolute rate. The 32-worker sustained finalist was the smallest qualified count within 3% of the best observed sustained rate. Its absolute median gain over the previous 32-worker control was approximately 0.53%, and the matched paired median gain was 1.91%. The much larger active gains are diluted by persistence and restoration.
 
+| Selected workload | Active action slots/s, control → finalist | Inclusive action slots/s, control → finalist | Worker + table bytes per worker | Finalist median process / environment peak bytes |
+|---|---:|---:|---:|---:|
+| 1M short, 32 workers | 288,671 → 341,115 | 37,520 → 38,780 | 8,012,448 | 2,521,911,296 / 3,247,894,528 |
+| 10M short, 16 workers | 247,776 → 323,328 | 34,202 → 35,139 | 8,031,156 | 2,559,348,736 / 3,268,894,720 |
+| 1M sustained, 32 workers | 315,396 → 339,496 | 95,476 → 95,984 | 8,014,088 | 2,532,950,016 / 3,258,036,224 |
+
+All per-cell absolute active and inclusive rates, action-slot rates and memory charges are available in `derived-confirmation-summary.json`, with the command timings retained in the raw receipts.
+
 For an eight-worker constrained workload, the verified one-thread-per-core placement on the 32 MiB L3 domain also meets the speed gate. These are explicit Ryzen-specific experiment recommendations. The portable scheduling and equity defaults remain unchanged.
 
 Raw observations, every pair including the seven-pair expansions, the confirmation, decisions, worker recommendations, derived audit JSON and immutable source/driver receipts are in `target/verification/m125-ryzen-confirm`.
+
+## Final integration and handoff
+
+The isolated supplemental profiling and retained-deal-local diagnostics were integrated as `61b7ac2` and `b75500b` after completion of the pinned qualification and confirmation runs. The final environment-isolation change clears experimental worker and equity settings from the numerical and C2 drivers. Final tested source is `d2f118157f49949a955f170326d5162d59da8f64`. The final default-feature release was built separately in `target/m125-final-build/release/rinnegan.exe`, SHA-256 `dcfd2b7ff7b3aeb74f494e341dd3cc9e020a96dd53d635b841a5a4373590feb4`. The original qualification executable at `target/release/rinnegan.exe` retained its pinned SHA-256. The measured workload receipts remain associated with their original runtime tags.
+
+Final merged Windows verification passed 192 locked workspace tests, formatting, strict default and supplemental-feature Clippy, one focused supplemental profile test and the locked release build. Pinned Linux passed the final strict feature Clippy, targeted supplemental profile and corrected-zero release tests. The full 191-test native Windows/Linux suites and CPU Docker/interchange matrix above apply to the pinned measured runtime. All 45 Python tests passed (11 mixed precision, 18 integer, 7 scalability, 7 Ryzen and 2 continuation). Raw final logs are `target/m125-final-*.log`, `target/m125-final-tests.exit`, and `target/verification/m125-final-linux/`.
+
+| Checkpoint | Final status |
+|---|---|
+| A–C | Implemented and verified, including typed arithmetic, resource accounting, durable recovery and mature diagnostic conversion/continuation |
+| D | Completed calibration and both admitted held-out horizons, with mature policy and utility gates failed at 1,000,032 |
+| E | Gated off by D. Fresh 10M held-out training and the f32 mature performance comparison remain unmeasured |
+| F | Completed native f64 profiling, placement, cache, portable/SIMD screening, corrected zero-table diagnostic and frozen paired confirmation |
+
+The hardware counter/heap and direct touched-page limitations remain explicit. Native exact parity, measured throughput and resource ceilings were verified with the available counters. No fresh 10M held-out training was dispatched after the gate failure. The 10M hardware cells restored existing verified archives and advanced only their prescribed short intervals.
+
+Milestone 13 receives the unchanged qualified f64 default, the two exact archived f64 policy controls and the independently qualified optional Ryzen execution configurations. Policy-averaging accumulators should retain an independent representation and resource budget. The binary32 experiment and its measured mature gate failure remain available for reproducing bounded precision studies.
