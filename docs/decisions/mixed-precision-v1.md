@@ -6,6 +6,8 @@ The pinned Windows control build from the detached source completed with Rust 1.
 
 Candidate runtime source `540ae5bc78d75de385bc2ee78665ea2864cb1bc5` uses the same toolchain and a lockfile adding the platform crate and its already locked operating-system dependencies. Candidate Windows release SHA-256 `51a7eaad002d8f5f0d7864ce4a1c64be89ca0aa6880edd8ad769413544095eac`; candidate lockfile SHA-256 `5ca03d24f32d5d939364f642b0725e6435f8cc4d399c2d0171aa39a2243773e6`. The unforced equity and placement defaults are used for A–E.
 
+Frozen chance identifiers are `rand_chacha-0.9.0/chacha12-rand_core-0.9.3-u64-le`, `rinnegan-stream-v1/blake3-u64le-u64le-u32le-label`, `card-v1/rank-deuce-to-ace-suit-cdhs`, `fisher-yates-descending-v1`, `u64-rejection-low-threshold-v1`, and `sixmax-sb-first-two-rounds-board-no-burn-v1`. The per-pass `DEAL` and `OPPONENT` streams and 53-bit half-open sampling remain unchanged.
+
 ## Arithmetic and identity
 
 Opt in with R1 `regret = "f32"`, six-pass chunks and epoch length 96 or 384. Integer scale, rounding and quantizer configuration fields are forbidden. The immutable update contract is `f32-epoch-add-v1`, nearest-even at the final balance, with adjacent-pair-v1 reduction. Experiment fingerprint schema 6 and learning domain `rinnegan-learning-r1-f32` v1 bind the format and schedule. Preserve f64 and i32 identities. Store four little-endian IEEE binary32 bytes per slot, including signed zeros and gradual subnormals. Use distinct checkpoint format v3, explicit regret segment kind and rounding metadata. Logical digests bind raw bits; policy inference remains current-v1 f32 with storage provenance.
