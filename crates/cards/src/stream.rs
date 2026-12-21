@@ -35,6 +35,20 @@ impl Stream {
         }
     }
 
+    /// Independent, versioned stream for one target seat/class preflop walk.
+    /// No averaging draw advances an existing training stream.
+    pub fn preflop_average(seed: u64, boundary: u64, seat: u8, class: u16) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rinnegan-pf-average-stream-v1\0");
+        hasher.update(&seed.to_le_bytes());
+        hasher.update(&boundary.to_le_bytes());
+        hasher.update(&[seat]);
+        hasher.update(&class.to_le_bytes());
+        Self {
+            rng: ChaCha12Rng::from_seed(*hasher.finalize().as_bytes()),
+        }
+    }
+
     /// Draw eight consecutive generator bytes as one little-endian word.
     pub fn next_u64(&mut self) -> u64 {
         let mut bytes = [0; 8];
@@ -85,6 +99,25 @@ mod tests {
         derivation_bytes_hex: String,
         derived_seed_hex: String,
         raw_words_le: [u64; 8],
+    }
+
+    #[test]
+    fn preflop_average_uses_independent_seat_class_streams() {
+        let first = |seed, boundary, seat, class| {
+            Stream::preflop_average(seed, boundary, seat, class).next_u64()
+        };
+        let reference = first(17, 96, 0, 0);
+        assert_eq!(reference, first(17, 96, 0, 0));
+        for other in [
+            first(18, 96, 0, 0),
+            first(17, 192, 0, 0),
+            first(17, 96, 1, 0),
+            first(17, 96, 0, 1),
+            Stream::new(17, 96, StreamDomain::Deal).next_u64(),
+            Stream::new(17, 96, StreamDomain::Opponent).next_u64(),
+        ] {
+            assert_ne!(reference, other);
+        }
     }
 
     #[test]

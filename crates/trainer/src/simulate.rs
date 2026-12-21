@@ -40,6 +40,7 @@ pub struct Coverage {
     pub exact: u64,
     pub unseen_history: u64,
     pub unseen_bucket: u64,
+    pub undefined_average: u64,
     pub forced: u64,
     pub rate: Option<f64>,
 }
@@ -51,6 +52,7 @@ impl Coverage {
             exact: 0,
             unseen_history: 0,
             unseen_bucket: 0,
+            undefined_average: 0,
             forced: 0,
             rate: None,
         }
@@ -61,6 +63,7 @@ impl Coverage {
             LookupCategory::Exact => &mut self.exact,
             LookupCategory::UnseenHistory => &mut self.unseen_history,
             LookupCategory::UnseenBucket => &mut self.unseen_bucket,
+            LookupCategory::UndefinedAverage => &mut self.undefined_average,
             LookupCategory::Forced => &mut self.forced,
         };
         *n = n.checked_add(1).ok_or(PolicyError::Capacity)?;
@@ -72,6 +75,7 @@ impl Coverage {
             .exact
             .checked_add(self.unseen_history)
             .and_then(|n| n.checked_add(self.unseen_bucket))
+            .and_then(|n| n.checked_add(self.undefined_average))
             .ok_or(PolicyError::Capacity)?;
         self.rate = (denominator != 0).then(|| self.exact as f64 / denominator as f64);
         Ok(())
@@ -80,6 +84,8 @@ impl Coverage {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PlayReport {
+    pub policy_id: &'static str,
+    pub street_policy_ids: [&'static str; 4],
     pub policy_digest: String,
     pub source_boundary: u64,
     pub seed: u64,
@@ -231,6 +237,8 @@ pub fn play_deal(
     }
     let action_count = u64::try_from(actions.len()).map_err(|_| PolicyError::Capacity)?;
     Ok(PlayReport {
+        policy_id: policy.policy_id(),
+        street_policy_ids: policy.street_policy_ids(),
         policy_digest: policy.policy_digest().to_owned(),
         source_boundary: policy.source_boundary(),
         seed,

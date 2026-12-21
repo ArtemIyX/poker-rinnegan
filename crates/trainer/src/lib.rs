@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod aggregate;
+pub mod average;
+pub mod averaging_window;
 pub mod digest;
 pub mod drift;
 pub mod epoch;
@@ -12,6 +15,7 @@ mod reduce;
 pub mod resident;
 pub mod serial;
 pub mod simulate;
+pub mod snapshots;
 #[cfg(feature = "worker-software-profile")]
 mod software_profile;
 mod worker;

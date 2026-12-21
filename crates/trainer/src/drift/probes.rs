@@ -140,13 +140,18 @@ impl Probe {
     }
 }
 
-fn category_id(category: LookupCategory) -> usize {
-    match category {
+fn category_id(category: LookupCategory) -> Result<usize, DriftError> {
+    Ok(match category {
         LookupCategory::Exact => 0,
         LookupCategory::UnseenHistory => 1,
         LookupCategory::UnseenBucket => 2,
         LookupCategory::Forced => 3,
-    }
+        LookupCategory::UndefinedAverage => {
+            return Err(DriftError::Invalid(
+                "regret drift probes require current-policy coverage",
+            ));
+        }
+    })
 }
 
 /// Accumulate focal-seat visit frequencies on a frozen f64 reference arm.
@@ -224,6 +229,7 @@ impl ProbeCollector {
             *count = count.checked_add(1).ok_or(DriftError::Capacity)?;
             return Ok(());
         }
+        category_id(lookup.category)?;
         let key = lookup
             .key
             .as_ref()
@@ -293,7 +299,7 @@ impl ProbeCollector {
             for (key, probe) in self.entries {
                 write_key(&mut writer, &key)?;
                 write_actions(&mut writer, probe.actions())?;
-                writer.write_all(&[category_id(probe.category) as u8])?;
+                writer.write_all(&[category_id(probe.category)? as u8])?;
                 write_u64(&mut writer, probe.visits)?;
             }
             let checksum = writer.hasher.finalize();
@@ -621,8 +627,16 @@ fn add_weight(target: &mut u64, count: u64, weight: u64) -> Result<(), DriftErro
 impl ProbeGroup {
     fn record(&mut self, probe: &ProbeDifference, budget: &mut Budget) -> Result<(), DriftError> {
         let weight = probe.weight;
-        add_weight(&mut self.reference[category_id(probe.reference)], 1, weight)?;
-        add_weight(&mut self.candidate[category_id(probe.candidate)], 1, weight)?;
+        add_weight(
+            &mut self.reference[category_id(probe.reference)?],
+            1,
+            weight,
+        )?;
+        add_weight(
+            &mut self.candidate[category_id(probe.candidate)?],
+            1,
+            weight,
+        )?;
         add_weight(&mut self.top_changes, u64::from(probe.top_changed), weight)?;
         budget.push(&mut self.max_probability, (probe.max_probability, weight))?;
         if let Some(matched) = &probe.matched {
