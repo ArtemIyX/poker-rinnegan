@@ -98,6 +98,13 @@ PHASE18_MARKERS = {
     "slope_stop": "PHASE18_SLOPE_STOP",
     "cycle_growth": "PHASE18_CYCLE_GROWTH",
 }
+PHASE19_MARKERS = {
+    name: "PHASE19_" + name.upper() for name in (
+        "round_once", "overflow", "drift", "equal_slot_payload_charge",
+        "integer_scheduler_and_common_trace", "integer_sampler_boundaries",
+        "indexed_integer_policy_and_frozen_lineup",
+    )
+}
 SIZING_LIMITS = (
     "--max-nodes", "10000", "--max-seconds", "120",
     "--max-memo-bytes", "16777216",
@@ -245,6 +252,7 @@ def write_source_receipt(evidence):
         "frozen_script_sha256": sha256(Path(__file__).with_name("frozen_workers.py")),
         "qualification_script_sha256": sha256(Path(__file__).with_name("local12_qualification.py")),
         "job_launcher_sha256": sha256(Path(__file__).with_name("job_launcher.py")),
+        "integer_script_sha256": sha256(Path(__file__).with_name("integer_regrets.py")),
     })
 
 
@@ -489,12 +497,13 @@ def manifest_identity(manifest):
     )}
 
 
-def verify_milestone_phase(evidence, source, env, suite, package, markers):
+def verify_milestone_phase(evidence, source, env, suite, package, markers, receipt_name=None):
+    name = receipt_name or suite
     args = ("cargo", "test", "--locked", "-p", package, "--test", suite)
-    listing = evidence.run(f"{suite}-list", (*args, "--", "--list"), cwd=source, env=env)
+    listing = evidence.run(f"{name}-list", (*args, "--", "--list"), cwd=source, env=env)
     check_listing(listing, set(markers), exact=True)
     output = evidence.run(
-        suite, ("cargo", "test", "--release", *args[2:], "--", "--nocapture"),
+        name, ("cargo", "test", "--release", *args[2:], "--", "--nocapture"),
         cwd=source, env=env,
     )
     vectors = {}
@@ -504,7 +513,7 @@ def verify_milestone_phase(evidence, source, env, suite, package, markers):
             raise RuntimeError(f"expected nonempty {marker} receipt")
         json.dumps(value, allow_nan=False)
         vectors[test] = value
-    evidence.write_json(f"{suite}-vectors.json", vectors)
+    evidence.write_json(f"{name}-vectors.json", vectors)
     return vectors, output
 
 
@@ -1434,6 +1443,15 @@ def native(evidence, local12=False, restricted_reference=None):
         )
         from frozen_workers import run_frozen
         run_frozen(evidence, source, executable, evidence.path / "card-artifacts" / "micro" / "build-1")
+        verify_milestone_phase(evidence, source, env, "phase_19", "rinnegan-trainer", PHASE19_MARKERS)
+        verify_milestone_phase(evidence, source, env, "phase_19", "rinnegan-cli",
+                               {"integer_native_lifecycle": "PHASE19_INTEGER_NATIVE_LIFECYCLE"},
+                               receipt_name="phase_19-cli")
+        integer = run_frozen(Evidence(evidence.path / "integer-acceptance"), source, executable,
+                             evidence.path / "card-artifacts" / "micro" / "build-1", scale=16)
+        floating = object_receipt((evidence.path / "r1-control.log").read_text(encoding="utf-8"), "f64 control")
+        require_matching(integer["allocated_payload_bytes"] * 2, floating["store"]["allocated"]["payload"],
+                         "native equal-slot integer payload charge")
         verify_milestone_phase(
             evidence, source, env, "phase_18", "rinnegan-cli", PHASE18_MARKERS,
         )
@@ -1532,7 +1550,17 @@ def docker(evidence):
         '> local12-pilot-refusal-out.log 2> local12-pilot-refusal-err.log; '
         'then status=0; else status=$?; fi; '
         'printf "%s\\n" "$status" > local12-pilot-refusal-exit.txt; test "$status" -eq 3; '
-        'grep -q HOST_LIMIT local12-pilot-refusal-err.log; test ! -e runs/local12-pilot-seed17'
+        'grep -q HOST_LIMIT local12-pilot-refusal-err.log; test ! -e runs/local12-pilot-seed17; '
+        'cd /output; mkdir phase19; cp -R /app/configs phase19/configs; '
+        'cp -R phase16/data phase19/data; cd phase19; '
+        'sed \'s/^regret = "f64"$/regret = "i32"\\nunits_per_chip = 16\\nrounding = "ties-even"\\nquantizer = "epoch-sum-v1"/\' '
+        'configs/micro-r1-96.toml > configs/micro-i32-96.toml; '
+        'rinnegan resident --config configs/micro-i32-96.toml --checkpoint --until-pass 96 > r1-save-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-96.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 --workers 32 > r1-save-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 0 > r1-zero-192.json; '
+        'rinnegan resume --run runs/micro-r1-96-seed17 --additional-epochs 1 > r1-save-288.json; '
+        'rinnegan export --run runs/micro-r1-96-seed17 --output r1-policy.f32.bin > r1-export.json'
     )
     evidence.run("docker-run", (
         "docker", "run", "--rm", "--platform=linux/amd64", "--memory=2g", "--memory-swap=2g",
@@ -1566,6 +1594,18 @@ def docker(evidence):
         frozen[str(expected)] = saved
     evidence.write_json("frozen-docker.json", {
         "boundaries": frozen, "policy_sha256": sha256(phase / "r1-policy.f32.bin"),
+    })
+    integer = {}
+    for expected in (96, 192, 288):
+        phase = mounted / "phase19"
+        saved = frozen_boundary((phase / f"r1-save-{expected}.json").read_text(encoding="utf-8"), expected)
+        require_matching(saved["regret_format"]["units_per_chip"], 16, "Docker integer regret scale")
+        if expected != 288:
+            restored = frozen_boundary((phase / f"r1-zero-{expected}.json").read_text(encoding="utf-8"), expected)
+            require_matching(semantic_boundary(saved), semantic_boundary(restored), "Docker integer zero-work restore")
+        integer[str(expected)] = semantic_boundary(saved)
+    evidence.write_json("integer-docker.json", {
+        "boundaries": integer, "policy_sha256": sha256(phase / "r1-policy.f32.bin"),
     })
     if source_digest(ROOT) != original_source:
         raise RuntimeError("workspace changed during Docker verification")
@@ -1639,7 +1679,7 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         ("phase_10", PHASE10_MARKERS), ("phase_11", PHASE11_MARKERS),
         ("phase_12", PHASE12_MARKERS), ("phase_13", PHASE13_MARKERS),
         ("phase_14", PHASE14_MARKERS), ("phase_15", PHASE15_MARKERS), ("phase_16", PHASE16_MARKERS),
-        ("phase_17", PHASE17_MARKERS), ("phase_18", PHASE18_MARKERS),
+        ("phase_17", PHASE17_MARKERS), ("phase_18", PHASE18_MARKERS), ("phase_19", PHASE19_MARKERS),
     ):
         filename = f"{suite}-vectors.json"
         left = read(windows, filename)
@@ -1693,6 +1733,21 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         expected = {"boundary": frozen_left["boundaries"]["288"], "policy_sha256": frozen_left["policy_sha256"]}
         require_matching(result, {"96": expected, "192": expected}, f"{label} R1 peer continuation")
         frozen_peer[label] = result
+    integer_cli = read(windows, "phase_19-cli-vectors.json")
+    require_matching(integer_cli, read(linux, "phase_19-cli-vectors.json"), "integer native lifecycle fixtures")
+    integer_left, integer_right = [read(directory / "integer-acceptance", "frozen-workers.json")
+                                   for directory in (windows, linux)]
+    for field in ("boundaries", "epochs", "policy_sha256", "independent_play", "integer_scale"):
+        require_matching(integer_left[field], integer_right[field], f"integer native {field}")
+    integer_docker = read(container, "integer-docker.json")
+    for field in ("boundaries", "policy_sha256"):
+        require_matching(integer_left[field], integer_docker[field], f"integer Docker {field}")
+    integer_peer = {}
+    for label, path in (("windows", windows_peer), ("linux", linux_peer)):
+        result = read(path / "integer-acceptance", "frozen-interchange.json")
+        expected = {"boundary": integer_left["boundaries"]["288"], "policy_sha256": integer_left["policy_sha256"]}
+        require_matching(result, {"96": expected, "192": expected}, f"{label} integer peer continuation")
+        integer_peer[label] = result
     interchange_receipts = {}
     for label, host, peer, interchange_path in (
         ("windows", windows, linux, windows_peer), ("linux", linux, windows, linux_peer),
@@ -1730,6 +1785,11 @@ def compare(evidence, windows, linux, container, windows_peer, linux_peer):
         "frozen_workers": frozen_left,
         "frozen_docker": frozen_docker,
         "frozen_interchange": frozen_peer,
+        "milestone_12_vectors": milestone_vectors["phase_19"],
+        "integer_cli_vectors": integer_cli,
+        "integer_workers": integer_left,
+        "integer_docker": integer_docker,
+        "integer_interchange": integer_peer,
         "micro_round_trip": compare_micro_round_trip(windows, linux),
         "card_artifact_reports": card_reports,
         "sizing_comparison": sizing,

@@ -18,11 +18,15 @@ RESERVATIONS = dict(zip(
 ))
 
 
-def fixture(source, destination, model_directory, workers=16):
+def fixture(source, destination, model_directory, workers=16, scale=None):
     v.setup_micro_fixture(source, destination, model_directory)
     config = destination / "configs" / "micro-r1-96.toml"
     content = (source / "configs" / config.name).read_text(encoding="utf-8")
-    config.write_text(content.replace("workers = 16", f"workers = {workers}"), encoding="utf-8")
+    content = content.replace("workers = 16", f"workers = {workers}")
+    if scale is not None:
+        content = content.replace('regret = "f64"', f'regret = "i32"\nunits_per_chip = {scale}\n'
+                                  'rounding = "ties-even"\nquantizer = "epoch-sum-v1"')
+    config.write_text(content, encoding="utf-8")
     return config, destination / "runs" / RUN_ID
 
 
@@ -115,16 +119,16 @@ def epochs(run):
     return result
 
 
-def run_frozen(evidence, source, executable, model_directory):
+def run_frozen(evidence, source, executable, model_directory, scale=None):
     root = evidence.path / "frozen-workers"
     root.mkdir()
-    control_config, control_run = fixture(source, root / "control", model_directory)
+    control_config, control_run = fixture(source, root / "control", model_directory, scale=scale)
     control = train(evidence, executable, control_config, "r1-control")
     policy, checksum = export(evidence, executable, control_run, "r1-control-export")
     control_epochs = epochs(control_run)
     observations = {}
     for workers in (1, 8, 16, 32):
-        config, run = fixture(source, root / f"workers-{workers}", model_directory, workers)
+        config, run = fixture(source, root / f"workers-{workers}", model_directory, workers, scale)
         a = train(evidence, executable, config, f"r1-{workers}-save-96", 96)
         zero = resume(evidence, executable, run, f"r1-{workers}-zero-96", 0, 96)
         v.require_matching(semantic_boundary(a), semantic_boundary(zero), "R1 restore at 96")
@@ -159,7 +163,7 @@ def run_frozen(evidence, source, executable, model_directory):
     v.require_matching(semantic_boundary(restored), observations[1]["96"], "R1 interrupted restore")
     retried = resume(evidence, executable, failed, "r1-kill-retry", 1, 192)
     v.require_matching(semantic_boundary(retried), observations[1]["192"], "R1 interrupted retry")
-    reader_config, _ = fixture(source, root / "isolated-reader", model_directory)
+    reader_config, _ = fixture(source, root / "isolated-reader", model_directory, scale=scale)
     reader = reader_config.parent.parent
     reader_policy = reader / "policy.f32.bin"
     shutil.copy2(policy, reader_policy)
@@ -176,6 +180,37 @@ def run_frozen(evidence, source, executable, model_directory):
         "archive_192_inventory": v.inventory(root / "boundary-192"),
         "reservations_mib": RESERVATIONS,
     }
+    if scale is not None:
+        result["integer_scale"] = scale
+        result["allocated_payload_bytes"] = control["store"]["allocated"]["payload"]
+        from resident_recovery import interrupt
+        publication = root / "interrupted-publication"
+        shutil.copytree(root / "boundary-96", publication)
+        before = checkpoint_inventory(publication)
+        interrupt(evidence, "i32-kill-publication", (executable, "resume", "--run", publication,
+                  "--additional-epochs", "1"), publication, "before-generation-rename")
+        v.require_matching(checkpoint_inventory(publication), before, "integer interrupted publication")
+        restored = resume(evidence, executable, publication, "i32-publication-zero", 0, 96)
+        v.require_matching(semantic_boundary(restored), observations[1]["96"], "integer publication restore")
+        retried = resume(evidence, executable, publication, "i32-publication-retry", 1, 192)
+        v.require_matching(semantic_boundary(retried), observations[1]["192"], "integer publication retry")
+        for name, fmt in (("wrong-scale", f'units_per_chip = {4 if scale != 4 else 16}'),
+                          ("wrong-format", 'regret = "f64"')):
+            invalid = root / name
+            shutil.copytree(root / "boundary-96", invalid)
+            snapshot = invalid / "config/micro-r0.toml"
+            content = snapshot.read_text(encoding="utf-8")
+            if name == "wrong-scale":
+                content = content.replace(f"units_per_chip = {scale}", fmt)
+            else:
+                content = "\n".join(line for line in content.splitlines() if not line.startswith(
+                    ("units_per_chip =", "rounding =", "quantizer ="))) + "\n"
+                content = content.replace('regret = "i32"', fmt)
+            snapshot.write_text(content, encoding="utf-8")
+            before = checkpoint_inventory(invalid)
+            evidence.run(f"i32-{name}", (executable, "resume", "--run", invalid,
+                         "--additional-epochs", "0"), cwd=invalid, expected=2)
+            v.require_matching(checkpoint_inventory(invalid), before, f"integer {name} rejection")
     evidence.write_json("frozen-workers.json", result)
     return result
 
@@ -202,6 +237,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--executable", type=Path, required=True)
+    parser.add_argument("--scale", type=int, choices=(1, 4, 16, 64, 256))
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--model-directory", type=Path)
     group.add_argument("--peer", type=Path)
@@ -210,5 +246,5 @@ if __name__ == "__main__":
     if args.peer:
         interchange(evidence, args.executable.resolve(), args.peer.resolve())
     else:
-        run_frozen(evidence, v.ROOT, args.executable.resolve(), args.model_directory.resolve())
+        run_frozen(evidence, v.ROOT, args.executable.resolve(), args.model_directory.resolve(), args.scale)
     evidence.write_json("completed.json", {"mode": "frozen-workers", "passed": True})

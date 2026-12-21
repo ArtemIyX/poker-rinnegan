@@ -432,6 +432,9 @@ if __name__ == "__main__":
         interchange(evidence, args.executable.resolve(), args.peer.resolve())
         from frozen_workers import interchange as frozen_interchange
         frozen_interchange(evidence, args.executable.resolve(), args.peer.resolve())
+        integer_peer = args.peer.resolve() / "integer-acceptance"
+        if integer_peer.is_dir():
+            frozen_interchange(v.Evidence(evidence.path / "integer-acceptance"), args.executable.resolve(), integer_peer)
     else:
         run_recovery(evidence, v.ROOT, args.executable.resolve(), args.model_directory.resolve())
     evidence.write_json("completed.json", {"mode": "resident-recovery", "passed": True})

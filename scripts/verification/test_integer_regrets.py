@@ -1,0 +1,159 @@
+"""Focused independent checks for the integer qualification driver."""
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import integer_regrets as ir
+import verify as v
+
+
+class CommonDeltaTest(unittest.TestCase):
+    def trace(self, path, generation, delta):
+        first_pass = (generation - 1) * 96
+        bits = struct.unpack("<Q", struct.pack("<d", delta))[0]
+        record = dict(key={"path": [], "actor": 0, "street": 0, "bucket": 3},
+                      actions=[{"tag": 0, "total": 0}], aggregate_bits=[bits], multiplicity=2,
+                      generation=generation, next_pass=first_pass, pass_count=96)
+        path.write_text(json.dumps(dict(generation=generation, first_pass=first_pass,
+                                        next_pass=first_pass + 96, records=[record])), encoding="utf-8")
+        return path
+
+    def test_exact_dyadic_replay_deduplicates_and_skips_orphans(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            first = self.trace(root / "1.json", 1, 0.5)
+            duplicate = self.trace(root / "1-copy.json", 1, 0.5)
+            second = self.trace(root / "2.json", 2, 1.5)
+            orphan = self.trace(root / "3.json", 3, 5e20)
+            result = ir.common_delta_replay([first, duplicate, second, orphan], 1,
+                                             root / "state.sqlite", 192)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["updates"], 2)
+            self.assertEqual(result["rounded_nonzero_to_zero"], 1)
+            self.assertEqual(result["max_intermediate_error_chips"], 0.5)
+            self.assertEqual(result["final_bias_chips"], 0)
+            self.assertEqual(result["min_units"], 2)
+
+    def test_conflicting_duplicate_or_missing_epoch(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            first = self.trace(root / "1.json", 1, 0.5)
+            conflict = self.trace(root / "1-copy.json", 1, 1.5)
+            third = self.trace(root / "3.json", 3, 1.0)
+            with self.assertRaises(RuntimeError):
+                ir.common_delta_replay([first, conflict], 1, root / "state.sqlite", 96)
+            with self.assertRaises(RuntimeError):
+                ir.common_delta_replay([first, third], 1, root / "state2.sqlite", 288)
+
+    def test_wide_bound_and_numeric_refusal(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            first = self.trace(root / "1.json", 1, -2147483648.0)
+            second = self.trace(root / "2.json", 2, 4294967295.0)
+            third = self.trace(root / "3.json", 3, 1.0)
+            accepted = ir.common_delta_replay([first, second], 1, root / "accepted.sqlite", 192)
+            self.assertEqual(accepted["max_units"], 2147483647)
+            rejected = ir.common_delta_replay([first, second, third], 1, root / "refused.sqlite", 288)
+            self.assertEqual(rejected["status"], "numeric_refusal")
+            self.assertEqual(rejected["prior_units"], 2147483647)
+            self.assertEqual(rejected["attempted_units"], 2147483648)
+
+
+class QualificationLogicTest(unittest.TestCase):
+    def test_scoped_keys(self):
+        original = ir.key("train", 4, 17, 96, 100032, "empty")
+        for field, value in (("scale", 16), ("seed", 29), ("schedule", 384),
+                             ("horizon", 1000032), ("source", "fork")):
+            self.assertNotEqual(ir.identifier(original), ir.identifier(dict(original, **{field: value})))
+
+    def test_policy_gate_sparse_and_failure(self):
+        def gate(groups):
+            return ir.policy_gate(dict(reference_visit_weights_available=True, fixed_probe_corpus_available=True,
+                                       probe={"groups": groups}))
+        def street(index, rows=1000, mean=0.005):
+            return dict(street=index, action_width=None, visit_frequency_group=None,
+                        adequately_sampled=rows >= 1000,
+                        matched_weighted_tv=dict(unique_rows=rows, visits=10000, mean=mean, p99=0.05))
+        accepted = gate([street(index) for index in range(4)])
+        self.assertEqual(accepted["status"], "pass")
+        sparse = gate([street(0), street(1, rows=999)])
+        self.assertEqual(sparse["status"], "open")
+        self.assertTrue(sparse["admitted"])
+        bad = gate([street(0, mean=0.0051)])
+        self.assertFalse(bad["admitted"])
+        self.assertEqual(bad["status"], "fail")
+        self.assertEqual(ir.policy_gate({})["status"], "unmeasured")
+
+    def test_hierarchical_bootstrap_preserves_blocks_and_seeds(self):
+        result = ir.paired_interval({29: [2.0, 2.0], 43: [-2.0, -2.0], 71: [0.0, 0.0]},
+                                    replicates=1000, seed=10)
+        self.assertEqual(result["mean_mbb"], 0)
+        self.assertGreater(result["upper_95_mbb"], 0)
+        self.assertLess(result["lower_95_mbb"], 0)
+        self.assertEqual(result, ir.paired_interval({29: [2.0, 2.0], 43: [-2.0, -2.0], 71: [0.0, 0.0]},
+                                                  replicates=1000, seed=10))
+
+    def test_duplicate_deal_pairing(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(ir, "BLOCKS", 2):
+            def arm(label, utilities, decks):
+                path = Path(work) / label
+                records = [dict(block=index, deck_digest=deck, focal_utilities=values)
+                           for index, (deck, values) in enumerate(zip(decks, utilities))]
+                path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+                return dict(blocks=str(path), blocks_sha256=v.sha256(path))
+
+            reference = arm("reference", [[0] * 6, [0] * 6], ["a", "b"])
+            candidate = arm("candidate", [[1] * 6, [-1] * 6], ["a", "b"])
+            self.assertEqual(ir.paired_differences(reference, candidate), [10.0, -10.0])
+            invalid = arm("invalid", [[1] * 6, [-1] * 6], ["b", "a"])
+            with self.assertRaises(RuntimeError):
+                ir.paired_differences(reference, invalid)
+
+    def test_first_divergent_action_streams_until_action_changes(self):
+        with tempfile.TemporaryDirectory() as work:
+            def arm(label, visits, suffix=""):
+                path = Path(work) / label
+                path.write_text("\n".join(map(json.dumps, visits)) + "\n" + suffix, encoding="utf-8")
+                return dict(visits=str(path), visits_sha256=v.sha256(path))
+
+            def visit(ordinal, probabilities):
+                return dict(block=0, focal_seat=2, actor=3, street="Turn", actor_draw=0.25,
+                            ordinal=ordinal, action={"RaiseTo": 200} if ordinal else "Call",
+                            lookup={"key": {"bucket": 3}, "probabilities": probabilities, "category": "Exact"})
+
+            a = visit(0, [0.8, 0.2])
+            b = visit(0, [0.6, 0.4])
+            c = visit(1, [0.1, 0.9])
+            left = arm("left", [a, a], suffix="not parsed after first difference")
+            right = arm("right", [b, c], suffix="not parsed after first difference")
+            self.assertEqual(ir.first_divergent_action(left, right),
+                             dict(visit_index=1, reference=a, candidate=c))
+            equal = arm("equal", [b, b])
+            self.assertIsNone(ir.first_divergent_action(arm("same", [a, a]), equal))
+            with self.assertRaises(RuntimeError):
+                ir.first_divergent_action(arm("short", [a]), equal)
+
+    def test_refusals_are_retained_without_overwriting_success(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            experiment = object.__new__(ir.Experiment)
+            experiment.observations = {}
+            experiment.journal = root / "experiments.json"
+            experiment.q = type("Q", (), {"path": root})()
+            identity = ir.key("train", 4, 17, 96, 9600, "empty")
+            first = experiment.execute(identity, lambda label: dict(status="refused", failure=label))
+            second = experiment.execute(identity, lambda label: dict(status="ok", evidence=label))
+            third = experiment.execute(identity, lambda _: self.fail("successful receipt should be reused"))
+            self.assertEqual(second, third)
+            self.assertNotEqual(first["label"], second["label"])
+            self.assertEqual(len(json.loads(experiment.journal.read_text())[ir.identifier(identity)]), 2)
+            other = dict(identity, scale=64)
+            rejected = experiment.execute(other, lambda _: dict(status="numeric_refusal"))
+            self.assertEqual(rejected, experiment.execute(other, lambda _: self.fail("terminal numeric refusal")))
+
+
+if __name__ == "__main__":
+    unittest.main()
