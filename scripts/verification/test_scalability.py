@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from scalability import (MIB, TIMED, WARMUP, Scalability, Variant, choose_cache,
-                         choose_worker, close_worker_profiles, timing_boundaries)
+                         choose_worker, close_worker_profiles, initial_host_refusal, timing_boundaries)
 
 
 class ScalabilityAcceptance(unittest.TestCase):
@@ -41,6 +41,18 @@ class ScalabilityAcceptance(unittest.TestCase):
                     experiment.resume(variant, "zero", run, 1_000_320, 0, 16)
                 self.assertEqual(command.call_args.args[2],
                                  ["resume", "--run", run, "--additional-epochs", 0])
+
+    def test_retry_only_before_host_admission(self):
+        record = dict(status="failed", start=1_000_320,
+                      refusal=dict(code="HOST_LIMIT", last_committed_pass=0,
+                                   last_durable_pass=None, attempted_epoch=None,
+                                   checkpoint_published=False))
+        self.assertTrue(initial_host_refusal(record))
+        record["refusal"]["last_committed_pass"] = 1_000_704
+        self.assertFalse(initial_host_refusal(record))
+        record["refusal"]["last_committed_pass"] = 0
+        record["refusal"]["code"] = "CAPACITY"
+        self.assertFalse(initial_host_refusal(record))
 
     def test_worker_selection_considers_both_worker_counts(self):
         variants = tuple(Variant(name, Path("rinnegan"), name) for name in ("w0", "w1", "w2", "w3"))

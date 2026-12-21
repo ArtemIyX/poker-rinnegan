@@ -12,6 +12,7 @@ import shutil
 import statistics
 import subprocess
 import tempfile
+import time
 
 import verify as v
 from local12_qualification import Qualification, WORKERS, MIB, copy_run
@@ -179,19 +180,30 @@ class Scalability:
             self.q.evidence.write_json("failed-attempts.json", self.previous_attempts)
         self.q.evidence.write_json("source-inventories.json", self.original)
 
-    def verify_starting_boundaries(self, baseline):
+    def verify_starting_boundaries(self, baseline, reuse=False):
         for start, source in self.sources.items():
-            with tempfile.TemporaryDirectory(prefix="preflight-", dir=self.q.path) as directory:
-                run = Path(directory) / "run"
-                copy_run(source, run)
-                checked = self.resume(baseline, f"source-{baseline.name}-{start}", run, start, 0, 16)
-                if checked["status"] != "ok":
-                    raise RuntimeError(f"source checkpoint {start} refused")
-                state = checked["state"]
-                v.require_matching(state["logical_digest"], KNOWN_START_DIGESTS[start],
-                                   "accepted starting digest")
-                v.require_matching(state["learning_fingerprint"], LEARNING_FINGERPRINT,
-                                   "accepted learning identity")
+            label = f"source-{baseline.name}-{start}"
+            command_path = self.q.path / f"{label}.command.json"
+            state_path = self.q.path / f"{label}.state.json"
+            checked = None
+            if reuse and command_path.is_file() and state_path.is_file():
+                command = json.loads(command_path.read_text())
+                state = json.loads(state_path.read_text())
+                if command["exit"] == 0:
+                    checked = Qualification.boundary(state, command, start, EPOCH)
+                    v.require_matching(state["checkpoint_published"], False, "preserved zero-work receipt")
+            if checked is None:
+                with tempfile.TemporaryDirectory(prefix="preflight-", dir=self.q.path) as directory:
+                    run = Path(directory) / "run"
+                    copy_run(source, run)
+                    checked = self.resume(baseline, label, run, start, 0, 16)
+            if checked["status"] != "ok":
+                raise RuntimeError(f"source checkpoint {start} refused")
+            state = checked["state"]
+            v.require_matching(state["logical_digest"], KNOWN_START_DIGESTS[start],
+                               "accepted starting digest")
+            v.require_matching(state["learning_fingerprint"], LEARNING_FINGERPRINT,
+                               "accepted learning identity")
         self.verify_sources()
 
     def verify_sources(self):
@@ -235,7 +247,7 @@ class Scalability:
     def observe(self, variant, start, workers, mode, repeat, group):
         label = f"{group}-{variant.name}-{start}-{workers}-{mode}-{repeat}"
         for previous in self.observations:
-            if (previous["variant"], previous["group"], previous["start"], previous["workers"],
+            if previous["status"] == "ok" and (previous["variant"], previous["group"], previous["start"], previous["workers"],
                 previous["mode"], previous["repeat"]) == (variant.name, group, start, workers, mode, repeat):
                 v.require_matching(previous["cache_mib"], variant.cache_mib, "resumed cache budget")
                 v.require_matching(previous.get("cache_override_bytes"), variant.cache_bytes,
@@ -261,6 +273,7 @@ class Scalability:
                 if mode == "restart":
                     warmup = self.resume(variant, label + "-warmup", run, start, WARMUP, workers)
                     if warmup["status"] != "ok":
+                        record["refusal"] = warmup["state"]
                         raise RuntimeError("warmup refused; see command/state receipts")
                     outcome = self.resume(variant, label + "-timed", run, start + WARMUP * EPOCH,
                                           TIMED, workers)
@@ -330,7 +343,16 @@ class Scalability:
                 for count in workers:
                     for mode in modes:
                         for variant in order:
-                            record = self.observe(variant, start, count, mode, repeat, group)
+                            for attempt in range(5):
+                                record = self.observe(variant, start, count, mode, repeat, group)
+                                if not initial_host_refusal(record) or attempt == 4:
+                                    break
+                                self.previous_attempts.append(record)
+                                self.observations.remove(record)
+                                self.q.evidence.write_json("failed-attempts.json", self.previous_attempts)
+                                self.q.evidence.write_json("observations.json", self.observations)
+                                print("Waiting for certified host headroom before retry", flush=True)
+                                time.sleep(60)
                             records.append(record)
                             if record["status"] != "ok":
                                 # Cache admission may legitimately reject a candidate. All parity and
@@ -341,6 +363,15 @@ class Scalability:
                                     raise RuntimeError(f"qualification failed: {record['error']}; see {group} receipts")
         self.verify_sources()
         return records
+
+
+def initial_host_refusal(record):
+    refusal = record.get("refusal", {})
+    return (record["status"] == "failed" and refusal.get("code") == "HOST_LIMIT"
+            and refusal.get("last_committed_pass") in (0, record["start"])
+            and refusal.get("last_durable_pass") in (None, record["start"])
+            and refusal.get("attempted_epoch") is None
+            and not refusal.get("checkpoint_published", False))
 
 
 def compare_worker_profiles(records, reference_name, candidate_name):
@@ -510,8 +541,8 @@ def main():
     q.evidence.write_json("historical-rates.json", historical)
     experiment = Scalability(q, {STARTS[0]: args.one_million.resolve(),
                                  STARTS[1]: args.ten_million.resolve()}, historical, prior)
-    experiment.verify_starting_boundaries(qualified or baseline)
-    experiment.verify_starting_boundaries(optimized)
+    experiment.verify_starting_boundaries(qualified or baseline, reuse=prior is not None)
+    experiment.verify_starting_boundaries(optimized, reuse=prior is not None)
     if args.phase == "preflight":
         return
     if args.phase == "smoke":
