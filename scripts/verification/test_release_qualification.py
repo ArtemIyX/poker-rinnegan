@@ -30,6 +30,28 @@ class ReleaseQualificationTests(unittest.TestCase):
                 release.retry_preflight(previous, out)
             self.assertFalse(out.exists())
 
+    def test_target_forecast_refuses_growth_over_shared_budget(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for index in range(1, 9):
+                boundary = 100032 + index * 24000
+                label = f"scale-{boundary}"
+                release.publish(root / (label + ".receipt.json"), {
+                    "command": {"exit": 0, "elapsed_seconds": 10 + index,
+                                "application_write_bytes": 0},
+                    "state": {"passes_this_invocation": 24000, "next_pass": boundary}})
+                (root / (label + ".telemetry.jsonl")).write_text(
+                    '{"sample":{"process_write_bytes":' + str(index * 10_000_000) + '}}\n')
+            class Measured:
+                commands = root
+                @staticmethod
+                def usage():
+                    return 120, 400_000_000
+            forecast = release.target_resource_forecast(Measured(), boundary, 10_000_032)
+            self.assertFalse(forecast["admitted"])
+            self.assertEqual(len(forecast["full_segment_observations"]), 8)
+            self.assertGreater(forecast["projected_remaining_seconds"], 14_400)
+
     def test_receipt_is_immutable(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "receipt.json"

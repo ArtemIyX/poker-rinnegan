@@ -5,7 +5,9 @@ An interrupted command is left for operator inspection; it is never silently rep
 """
 import argparse
 import json
+import math
 import os
+import statistics
 from pathlib import Path
 import shutil
 import tempfile
@@ -135,11 +137,36 @@ class Driver:
                 self.blocked = receipt
 
     def usage(self):
-        receipts = [read(path) for path in self.commands.glob("*.receipt.json")]
-        elapsed = sum(item["command"]["elapsed_seconds"] for item in receipts
-                      if item["budgeted"])
-        writes = sum(item["command"].get("application_write_bytes") or 0
-                     for item in receipts if item["budgeted"])
+        elapsed = 0.0
+        writes = 0
+        first_started = None
+        for path in self.commands.glob("*.receipt.json"):
+            item = read(path)
+            operation = item["argv"][1]
+            if not item["budgeted"] and operation not in {"export", "audit", "compare-policy"}:
+                continue
+            elapsed += item["command"]["elapsed_seconds"]
+            started = path.with_name(path.name.replace(".receipt.json", ".started.json"))
+            stamp = started.stat().st_mtime
+            first_started = stamp if first_started is None else min(first_started, stamp)
+            accounted = item["command"].get("application_write_bytes") or 0
+            if item["command"].get("application_write_accounting") != "windows-job-basic-and-io-accounting-v1":
+                latest = (item["state"].get("host_monitor") or {}).get("latest") or {}
+                accounted = max(accounted, latest.get("process_write_bytes") or 0,
+                                latest.get("process_storage_write_bytes") or 0)
+                telemetry = path.with_name(path.name.replace(".receipt.json", ".telemetry.jsonl"))
+                if telemetry.exists():
+                    with telemetry.open(encoding="utf-8") as stream:
+                        for line in stream:
+                            sample = json.loads(line)["sample"]
+                            accounted = max(accounted, sample.get("process_write_bytes") or 0,
+                                            sample.get("process_storage_write_bytes") or 0)
+                if "output_file" in item:
+                    accounted = max(accounted, Path(item["output_file"]).stat().st_size)
+                accounted += path.with_name(path.name.replace(".receipt.json", ".log")).stat().st_size
+            writes += accounted
+        if first_started is not None:
+            elapsed = max(elapsed, time.time() - first_started)
         return elapsed, writes
 
     def command(self, label, args, *, executable=None, budgeted=False, telemetry=False,
@@ -392,7 +419,7 @@ def rollback(driver, predecessor):
     return True
 
 
-def audit_blueprint(driver, label, source, reference):
+def audit_blueprint(driver, label, source, reference=None):
     export_state = read(driver.commands / (label + ".receipt.json"))["state"]
     arena = driver.executable.with_name("rinnegan-arena" + driver.executable.suffix)
     output = driver.out / (label + ".blueprint")
@@ -401,13 +428,67 @@ def audit_blueprint(driver, label, source, reference):
             read(driver.commands / "control.receipt.json")["state"]["learning_fingerprint"],
             "--generation", export_state["recovery"]["identity"]["generation"],
             "--expected-source-digest", export_state["policy_digest"], "--output", output]
-    for suffix, arguments in [("blueprint", args),
-                              ("audit", ["audit", "--source", source, "--blueprint", output]),
-                              ("compare", ["compare-policy", "--blueprint", output, "--reference", reference])]:
-        result = driver.command(label + "-" + suffix, arguments, executable=arena)
+    checks = [("blueprint", args), ("audit", ["audit", "--source", source, "--blueprint", output])]
+    if reference is not None:
+        checks.append(("compare", ["compare-policy", "--blueprint", output, "--reference", reference]))
+    for suffix, arguments in checks:
+        result = driver.command(label + "-" + suffix, arguments, executable=arena, budgeted=True)
         if result["command"]["exit"] != 0:
             raise RuntimeError("candidate blueprint failed " + suffix)
     return output
+
+
+def target_resource_forecast(driver, current, target):
+    """Project measured full-segment wall and application writes to the next stop."""
+    observations = []
+    span = CONTRACT["segment_max_epochs"] * EPOCH
+    for path in scale_receipts(driver.commands):
+        item = read(path)
+        state = item["state"]
+        if item["command"]["exit"] != 0 or state["passes_this_invocation"] != span:
+            continue
+        telemetry = path.with_name(path.name.replace(".receipt.json", ".telemetry.jsonl"))
+        with telemetry.open(encoding="utf-8") as stream:
+            writes = max((max(sample.get("process_write_bytes") or 0,
+                              sample.get("process_storage_write_bytes") or 0)
+                          for line in stream if (sample := json.loads(line)["sample"])), default=0)
+        writes = max(writes, item["command"].get("application_write_bytes") or 0)
+        observations.append((state["next_pass"], item["command"]["elapsed_seconds"], writes))
+    observations.sort()
+    if len(observations) < 8:
+        return None
+    x_mean = statistics.mean(row[0] for row in observations)
+    variance = sum((row[0] - x_mean) ** 2 for row in observations)
+    if variance == 0 or len({row[0] for row in observations}) != len(observations):
+        raise RuntimeError("target forecast requires distinct measured boundaries")
+
+    def slope_and_intercept(index):
+        y_mean = statistics.mean(row[index] for row in observations)
+        slope = max(0.0, sum((row[0] - x_mean) * (row[index] - y_mean)
+                             for row in observations) / variance)
+        return slope, y_mean - slope * x_mean
+
+    time_slope, time_intercept = slope_and_intercept(1)
+    write_slope, write_intercept = slope_and_intercept(2)
+    segments = math.ceil((target - current) / span)
+    margin = 1 + CONTRACT["growth_margin_percent"] / 100
+    def projected(index, slope, intercept):
+        return sum(max(observations[-1][index], slope * (current + step * span) + intercept)
+                   for step in range(1, segments + 1)) * margin
+
+    elapsed, accounted = driver.usage()
+    seconds = projected(1, time_slope, time_intercept)
+    writes = math.ceil(projected(2, write_slope, write_intercept))
+    # Refuse even before reserving recovery/export when the measured target
+    # projection alone exceeds either frozen remaining budget.
+    return {"schema": "release-target-forecast-v1", "from_pass": current, "target": target,
+            "full_segment_observations": observations, "remaining_segments": segments,
+            "growth_margin_percent": CONTRACT["growth_margin_percent"],
+            "time_slope_seconds_per_pass": time_slope, "write_slope_bytes_per_pass": write_slope,
+            "elapsed_seconds": elapsed, "accounted_writes": accounted,
+            "projected_remaining_seconds": seconds, "projected_remaining_writes": writes,
+            "admitted": elapsed + seconds < BUDGET["training_recovery_export_seconds"]
+                        and accounted + writes < BUDGET["application_writes_bytes"]}
 
 
 def qualification(driver, config, run, predecessor):
@@ -456,6 +537,16 @@ def qualification(driver, config, run, predecessor):
             raise RuntimeError("previous extension lacks admitted forecast")
         highest = segment["next_pass"]
     for target in CONTRACT["scale_stops"][1:]:
+        if highest >= target:
+            continue
+        forecast = target_resource_forecast(driver, highest, target)
+        if forecast is not None:
+            receipt = driver.out / f"target-forecast-{highest}-{target}.json"
+            if not receipt.exists():
+                publish(receipt, forecast)
+            if not read(receipt)["admitted"]:
+                return {"status": "pending", "reason": "next target exceeds measured resource forecast",
+                        "highest_verified_pass": highest, "refused_target": target}
         while highest < target:
             elapsed, writes = driver.usage()
             remaining = BUDGET["training_recovery_export_seconds"] - elapsed
@@ -474,6 +565,40 @@ def qualification(driver, config, run, predecessor):
                         "highest_verified_pass": highest}
             highest += span
     return {"status": "measured", "highest_verified_pass": highest}
+
+
+def finalize_highest(driver, run, highest):
+    """Independently preserve, restore and export the last measured scale boundary."""
+    if highest <= CONTRACT["initial_stop"]:
+        return
+    record = read(driver.commands / f"scale-{highest}.receipt.json")
+    v.require_matching(record["command"]["exit"], 0, "highest segment success")
+    v.require_matching(record["state"]["last_durable_pass"], highest, "highest durable pass")
+    measured_snapshot = {name: digest for name, digest in record["run_inventory"].items()
+                         if name.startswith(("checkpoints/", "cards/"))}
+    current_snapshot = {name: digest for name, digest in v.inventory(run).items()
+                        if name.startswith(("checkpoints/", "cards/"))}
+    v.require_matching(current_snapshot, measured_snapshot, "highest retained checkpoint/model pair")
+    protected = clone(run, driver.out / "highest-verified-pair")
+    fresh = clone(protected, driver.out / "highest-recovery-fresh")
+    restored = driver.resume("highest-zero", fresh, highest, highest)
+    if restored is None:
+        return
+    state_match(restored, record["state"])
+    v.require_matching(restored["selected_generation"], record["state"]["selected_generation"],
+                       "highest zero-work generation")
+    source = driver.export("highest-export", fresh, highest)
+    if source is None:
+        return
+    output = audit_blueprint(driver, "highest-export", source)
+    receipt = driver.out / "highest-recovery.json"
+    value = {"status": "pass", "boundary": highest, "generation": restored["selected_generation"],
+             "logical_digest": restored["logical_digest"], "source_sha256": v.sha256(source),
+             "blueprint_sha256": v.sha256(output), "preserved_run": v.inventory(protected)}
+    if receipt.exists():
+        v.require_matching(read(receipt), value, "highest recovery receipt")
+    else:
+        publish(receipt, value)
 
 
 def retry_preflight(previous, out):
@@ -501,6 +626,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--trainer", type=Path, required=True)
     parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--finalize-highest", action="store_true",
+                        help="restore/export independently from a completed measured scale boundary")
     parser.add_argument("--retry-from", type=Path,
                         help="previous refused attempt; a new attempt requires improved guarded headroom")
     args = parser.parse_args()
@@ -521,6 +648,8 @@ def main():
         else:
             summary = qualification(driver, config, run, predecessor)
             publish(summary_path, summary)
+        if args.finalize_highest:
+            finalize_highest(driver, run, summary["highest_verified_pass"])
         print(json.dumps(summary, indent=2))
 
 

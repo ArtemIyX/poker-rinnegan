@@ -74,6 +74,9 @@ def build(executable, candidate, offline, platform, bundle, verifier=None, previ
     copy(candidate / "control/data", bundle / "candidate/data")
     data("candidate/identity.json", identity_receipt)
     copy(candidate / "staging.json", bundle / "staging.json")
+    for artifact in sorted(candidate.iterdir()):
+        if artifact.is_file() and (artifact.name.endswith(".f32.bin") or artifact.suffix == ".blueprint"):
+            copy(artifact, bundle / "candidate" / artifact.name)
     copy(candidate / "protected-predecessor", bundle / "predecessor")
     roles = dict(executable="predecessor/rinnegan.exe",
                  checkpoint_current="predecessor/run/checkpoints/gen-000006/manifest.json",
@@ -92,7 +95,18 @@ def build(executable, candidate, offline, platform, bundle, verifier=None, previ
         copy(previous_attempt / "training-summary.json", bundle / "historical/previous-attempt/summary.json")
     command_dir = candidate / "commands"
     if command_dir.exists():
-        copy(command_dir, bundle / "training/commands")
+        incomplete = [path.name.removesuffix(".started.json")
+                      for path in command_dir.glob("*.started.json")
+                      if not path.with_name(path.name.replace(".started.json", ".receipt.json")).exists()]
+        for path in sorted(command_dir.iterdir()):
+            interrupted = any(path.name.startswith(label + ".") for label in incomplete)
+            directory = "training/interrupted-command-evidence" if interrupted else "training/commands"
+            copy(path, bundle / directory / path.name)
+    for name in ("retry.json", "target-forecast-1000032-10000032.json",
+                 "external-target-stop.json", "external-budget-guard.jsonl",
+                 "external-budget-guard-result.json", "highest-recovery.json", "measurements.json"):
+        if (candidate / name).is_file():
+            copy(candidate / name, bundle / "training" / name)
     summary = candidate / "training-summary.json"
     if summary.exists():
         copy(summary, bundle / "training/summary.json")
@@ -131,8 +145,16 @@ def build(executable, candidate, offline, platform, bundle, verifier=None, previ
         if record["command"]["exit"] == 0 and (record["state"].get("forecast") or {}).get("admitted"):
             extensions.append((record["state"]["last_durable_pass"], path, record))
     if extensions:
-        copy(live_run, bundle / "candidate/highest-verified-run")
-        with (live_run / "events.jsonl").open(encoding="utf-8") as stream:
+        protected_highest = candidate / "highest-verified-pair"
+        highest_source = protected_highest if protected_highest.exists() else live_run
+        copy(highest_source, bundle / "candidate/highest-verified-run")
+        if protected_highest.exists():
+            copy(protected_highest.with_name(protected_highest.name + ".clone.json"),
+                 bundle / "training/highest-verified-pair.clone.json")
+        for name in ("highest-export.f32.bin", "highest-export.blueprint"):
+            if (candidate / name).exists():
+                copy(candidate / name, bundle / "candidate" / name)
+        with (highest_source / "events.jsonl").open(encoding="utf-8") as stream:
             events = [event for line in stream if (event := json.loads(line)).get("event") == "checkpoint"]
         for end, path, record in sorted(extensions):
             label = path.name.removesuffix(".receipt.json")

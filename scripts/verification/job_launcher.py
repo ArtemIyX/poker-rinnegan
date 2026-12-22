@@ -21,6 +21,7 @@ import time
 CAP_BYTES = 48 << 30
 _GATE = b"start\n"
 
+_JOB_BASIC_AND_IO_ACCOUNTING_INFORMATION = 8
 _JOB_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_LIMIT_JOB_MEMORY = 0x0200
 _JOB_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -56,6 +57,26 @@ class _IoCounters(ctypes.Structure):
             "WriteTransferCount",
             "OtherTransferCount",
         )
+    ]
+
+
+class _BasicAccountingInformation(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_longlong),
+        ("TotalKernelTime", ctypes.c_longlong),
+        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _BasicAndIoAccountingInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicInfo", _BasicAccountingInformation),
+        ("IoInfo", _IoCounters),
     ]
 
 
@@ -111,12 +132,11 @@ class _JobApi:
             raise OSError(f"{operation}: {error}")
         return value
 
-    def snapshot(self, job) -> _ExtendedLimitInformation:
-        record = _ExtendedLimitInformation()
+    def _query_record(self, job, information_class, record):
         length = wintypes.DWORD()
         self.check(
             self.query(
-                job, _JOB_EXTENDED_LIMIT_INFORMATION, ctypes.byref(record),
+                job, information_class, ctypes.byref(record),
                 ctypes.sizeof(record), ctypes.byref(length),
             ),
             "QueryInformationJobObject",
@@ -125,8 +145,20 @@ class _JobApi:
             raise RuntimeError(f"unexpected job record size: {length.value}")
         return record
 
+    def snapshot(self, job) -> _ExtendedLimitInformation:
+        return self._query_record(job, _JOB_EXTENDED_LIMIT_INFORMATION,
+                                  _ExtendedLimitInformation())
 
-def _snapshot_fields(record: _ExtendedLimitInformation) -> dict:
+    def accounting(self, job) -> _BasicAndIoAccountingInformation:
+        # Extended limit information includes an IO_COUNTERS-shaped field,
+        # but class 8 supplies the actual accounting for all associated
+        # processes, including completed children.
+        return self._query_record(job, _JOB_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+                                  _BasicAndIoAccountingInformation())
+
+
+def _snapshot_fields(record: _ExtendedLimitInformation,
+                     accounting: _BasicAndIoAccountingInformation) -> dict:
     flags = int(record.BasicLimitInformation.LimitFlags)
     return {
         "job_limit_flags": flags,
@@ -135,7 +167,8 @@ def _snapshot_fields(record: _ExtendedLimitInformation) -> dict:
         ),
         "peak_job_memory_bytes": int(record.PeakJobMemoryUsed),
         "peak_process_memory_bytes": int(record.PeakProcessMemoryUsed),
-        "application_write_bytes": int(record.IoInfo.WriteTransferCount),
+        "application_write_bytes": int(accounting.IoInfo.WriteTransferCount),
+        "application_write_accounting": "windows-job-basic-and-io-accounting-v1",
     }
 
 
@@ -201,8 +234,9 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
         def observe() -> None:
             current = api.snapshot(job)
             _verify_job(current, cap_bytes)
-            fields = _snapshot_fields(current)
-            for key in ("peak_job_memory_bytes", "peak_process_memory_bytes"):
+            fields = _snapshot_fields(current, api.accounting(job))
+            for key in ("peak_job_memory_bytes", "peak_process_memory_bytes",
+                        "application_write_bytes"):
                 fields[key] = max(receipt[key] or 0, fields[key])
             receipt.update(fields)
 
@@ -304,6 +338,7 @@ def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES, *,
         "peak_process_memory_bytes": None,
         "launch_error": None,
         "application_write_bytes": None,
+        "application_write_accounting": None,
         "timed_out": False,
         "stop_requested": False,
     }
@@ -352,7 +387,8 @@ def main() -> int:
     if len(sys.argv) == 2 and sys.argv[1] == "--probe-job":
         if os.name != "nt":
             raise RuntimeError("job membership probe is Windows-only")
-        print(json.dumps(_snapshot_fields(_JobApi().snapshot(None)), indent=2))
+        api = _JobApi()
+        print(json.dumps(_snapshot_fields(api.snapshot(None), api.accounting(None)), indent=2))
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", required=True, type=Path)

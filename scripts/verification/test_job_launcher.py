@@ -26,6 +26,29 @@ class JobLaunchTests(unittest.TestCase):
             self.assertEqual(stop.read_bytes(), b"stop\n")
             self.assertLess(result["elapsed_seconds"], 10)
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object accounting")
+    def test_job_reports_descendant_writes_after_exit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload_bytes = 1024 * 1024
+            # The workload writes in a grandchild that exits before the job
+            # receipt is collected. The gated supervisor itself writes no payload.
+            writer = ("from pathlib import Path; "
+                      f"Path('payload').write_bytes(b'x' * {payload_bytes})")
+            workload = ("import subprocess, sys; "
+                        f"subprocess.run([sys.executable, '-c', {writer!r}], check=True)")
+            result = run_job(
+                [sys.executable, "-c", workload],
+                root, os.environ.copy(), root / "work.log",
+            )
+            self.assertIsNone(result["launch_error"], result)
+            self.assertEqual(result["exit"], 0, result)
+            self.assertTrue(result["job_verified"], result)
+            self.assertEqual((root / "payload").stat().st_size, payload_bytes)
+            self.assertEqual(result["application_write_accounting"],
+                             "windows-job-basic-and-io-accounting-v1")
+            self.assertGreaterEqual(result["application_write_bytes"], payload_bytes, result)
+
     def test_expired_deadline_does_not_launch(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

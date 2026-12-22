@@ -178,8 +178,23 @@ fn verify_admission(bundle: &VerifiedBundle, doctor: &str, command: &str) -> Res
     same(&report, "/profile", json!("local12"))?;
     same(&report, "/seed", json!(17))?;
     same(&report, "/run_id", json!(bundle.manifest.identity.run_id))?;
-    digest(&report, "/learning_fingerprint")?;
-    digest(&report, "/artifact/digest")?;
+    same(
+        &report,
+        "/learning_fingerprint",
+        json!(bundle.manifest.identity.schedule),
+    )?;
+    same(
+        &report,
+        "/artifact/digest",
+        json!(bundle.manifest.identity.model),
+    )?;
+    require(
+        matches!(
+            report["artifact"]["status"].as_str(),
+            Some("verified" | "present-unverified")
+        ),
+        "doctor artifact identity is missing",
+    )?;
     same(&report, "/game/rules", json!("sixmax-v1"))?;
     same(&report, "/menu", json!("M-small-v1"))?;
     same(&report, "/buckets", json!([12, 12, 12]))?;
@@ -243,6 +258,188 @@ struct Training {
     end: u64,
     seconds: f64,
     writes: u64,
+}
+
+fn generation_evidence(bundle: &VerifiedBundle, directory: &str, event: &Value) -> Result<()> {
+    use rinnegan_store::codec::{Manifest, read_manifest, verify_integrity};
+    let generation = number(event, "/receipt/identity/generation")?;
+    let passes = number(event, "/next_pass")?;
+    let name = format!("{directory}/generation-receipt-{generation:06}.json");
+    let receipt: Value = bundle.json(&name)?;
+    same(&receipt, "/schema", json!("resident-generation-receipt-v1"))?;
+    same(&receipt, "/identity", event["receipt"]["identity"].clone())?;
+    same(&receipt, "/manifest/next_pass", json!(passes))?;
+    same(&receipt, "/manifest/generation", json!(generation))?;
+    same(
+        &receipt,
+        "/manifest/logical_digest",
+        event["logical_digest"].clone(),
+    )?;
+    same(&receipt, "/store/next_pass", json!(passes))?;
+    same(&receipt, "/store/generation", json!(passes / 96))?;
+    let manifest: Manifest =
+        serde_json::from_value(receipt["manifest"].clone()).map_err(|error| {
+            EvidenceError::Invalid(format!("immutable generation manifest: {error}"))
+        })?;
+    manifest.validate().map_err(|error| {
+        EvidenceError::Invalid(format!("immutable generation manifest: {error}"))
+    })?;
+    let mut bytes = serde_json::to_vec(&manifest).expect("serializable checkpoint manifest");
+    bytes.push(b'\n');
+    require(
+        receipt["identity"]["manifest_digest"] == blake3::hash(&bytes).to_hex().as_str(),
+        "immutable generation manifest digest mismatch",
+    )?;
+    if let Some(parent) = &manifest.parent {
+        let previous: Value = bundle.json(&format!(
+            "{directory}/generation-receipt-{:06}.json",
+            parent.generation
+        ))?;
+        same(
+            &previous,
+            "/identity/manifest_digest",
+            json!(parent.manifest_digest),
+        )?;
+        require(
+            number(&previous, "/manifest/next_pass")? < passes,
+            "checkpoint generation lineage not increasing",
+        )?;
+    } else {
+        require(generation == 1, "missing immutable generation parent")?;
+    }
+    require(
+        number(&receipt, "/free_before")? >= 50 * GIB,
+        "checkpoint used disk below frozen floor",
+    )?;
+    require(
+        number(&receipt, "/bytes_written")? > 0,
+        "missing checkpoint write measurement",
+    )?;
+    let streets = receipt["street_measurements"].as_array().ok_or_else(|| {
+        EvidenceError::Invalid("per-street generation measurement missing".into())
+    })?;
+    require(streets.len() == 4, "invalid street measurement cardinality")?;
+    let (mut rows, mut prefixes, mut slots) = (0u64, 0u64, 0u64);
+    for street in streets {
+        let street_rows = number(street, "/rows")?;
+        let widths = street["action_widths"]
+            .as_array()
+            .ok_or_else(|| EvidenceError::Invalid("street action widths missing".into()))?;
+        require(widths.len() == 6, "invalid action width histogram")?;
+        let mut counted = 0u64;
+        for (width, count) in widths.iter().enumerate() {
+            let count = count
+                .as_u64()
+                .ok_or_else(|| EvidenceError::Invalid("invalid action width count".into()))?;
+            require(count <= 79_421_440, "action width count exceeds capacity")?;
+            counted += count;
+            slots += count * width as u64;
+        }
+        require(
+            street_rows == counted && widths[0] == 0 && widths[1] == 0,
+            "street row/width reconciliation failed",
+        )?;
+        rows += street_rows;
+        let count = number(street, "/prefixes")?;
+        require(count <= 45_105_152, "street prefix count exceeds capacity")?;
+        prefixes += count;
+    }
+    same(&receipt, "/store/rows", json!(rows))?;
+    same(&receipt, "/store/prefix_count", json!(prefixes))?;
+    same(&receipt, "/store/payload_slots", json!(slots))?;
+    require(
+        rows <= 256 * 209_920 && prefixes <= 45_105_152 && slots <= 79_421_440,
+        "generation exceeds certified geometry",
+    )?;
+    let occupancy = receipt["store"]["occupancy"]
+        .as_array()
+        .ok_or_else(|| EvidenceError::Invalid("generation shard occupancy missing".into()))?;
+    require(occupancy.len() == 256, "invalid shard count")?;
+    let mut shard_rows = 0u64;
+    for shard in occupancy {
+        let occupied = shard
+            .as_u64()
+            .ok_or_else(|| EvidenceError::Invalid("invalid shard occupancy".into()))?;
+        require(
+            occupied <= 209_920,
+            "generation shard exceeds 80% load limit",
+        )?;
+        shard_rows += occupied;
+    }
+    require(
+        shard_rows == rows,
+        "generation row and shard occupancy mismatch",
+    )?;
+    // The final retained pair includes all actual payloads. Validate retained
+    // native generations directly; historical generations have immutable
+    // pre-retention receipts with their exact checked segment identities.
+    let native_path = format!("{directory}/checkpoints/gen-{generation:06}/manifest.json");
+    if bundle.identity(&native_path).is_ok() {
+        let path = bundle.file(&native_path)?;
+        let directory = path.parent().expect("manifest directory");
+        let (actual, digest) = read_manifest(directory)
+            .map_err(|error| EvidenceError::Invalid(format!("retained generation: {error}")))?;
+        require(
+            receipt["identity"]["manifest_digest"] == digest,
+            "retained generation digest differs from immutable receipt",
+        )?;
+        verify_integrity(directory, &actual).map_err(|error| {
+            EvidenceError::Invalid(format!("retained generation checksum: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn retained_boundary(bundle: &VerifiedBundle, directory: &str, passes: u64) -> Result<()> {
+    use rinnegan_store::codec::read_manifest;
+    let pointer = bundle.file(&format!("{directory}/checkpoints/CURRENT"))?;
+    let text = std::fs::read_to_string(pointer)
+        .map_err(|error| EvidenceError::Io("retained CURRENT".into(), error))?;
+    let lines: Vec<_> = text.lines().collect();
+    require(
+        lines.len() == 3 && lines[0] == "resident-current-v1" && is_digest(lines[2]),
+        "retained checkpoint pointer invalid",
+    )?;
+    let current = bundle.file(&format!(
+        "{directory}/checkpoints/{}/manifest.json",
+        lines[1]
+    ))?;
+    let (manifest, digest) = read_manifest(current.parent().expect("manifest directory"))
+        .map_err(|error| EvidenceError::Invalid(format!("retained checkpoint: {error}")))?;
+    require(
+        manifest.next_pass == passes && digest == lines[2],
+        "retained final checkpoint boundary or identity mismatch",
+    )?;
+    let parent = manifest
+        .parent
+        .ok_or_else(|| EvidenceError::Invalid("retained predecessor generation missing".into()))?;
+    let previous = bundle.file(&format!(
+        "{directory}/checkpoints/gen-{:06}/manifest.json",
+        parent.generation
+    ))?;
+    let (previous, previous_digest) = read_manifest(previous.parent().expect("manifest directory"))
+        .map_err(|error| {
+            EvidenceError::Invalid(format!("retained previous checkpoint: {error}"))
+        })?;
+    require(
+        previous_digest == parent.manifest_digest && previous.next_pass < passes,
+        "retained checkpoint pair has incompatible ancestry",
+    )?;
+    if passes == INITIAL_PASSES {
+        require(
+            previous.next_pass == 96_000,
+            "control final pair does not preserve the 96,000-pass predecessor",
+        )?;
+    }
+    require(
+        bundle
+            .files_under(&format!("{directory}/checkpoints"))
+            .filter(|file| file.path.ends_with("/manifest.json"))
+            .count()
+            == 2,
+        "retained checkpoint inventory must contain exactly two eligible generations",
+    )?;
+    Ok(())
 }
 
 fn validate_training(
@@ -328,6 +525,12 @@ fn validate_training(
         same(&event, "/trainer_generation", json!(next / 96))?;
         digest(&event, "/logical_digest")?;
         digest(&event, "/receipt/identity/manifest_digest")?;
+        let directory = if start == 0 {
+            "candidate/final-pair"
+        } else {
+            "candidate/highest-verified-run"
+        };
+        generation_evidence(bundle, directory, &event)?;
         if next == end {
             same(&event, "/logical_digest", state["logical_digest"].clone())?;
         }
@@ -343,6 +546,7 @@ fn validate_training(
             boundaries.last() == Some(&end) && boundaries.windows(2).all(|pair| pair[0] < pair[1]),
             "missing or unordered extension checkpoint receipts",
         )?;
+        same(&state, "/forecast/admitted", json!(true))?;
     }
     let mut last_time = 0;
     let mut sampled_peak = 0;
@@ -379,9 +583,16 @@ fn validate_training(
         process.is_some() && sampled_peak > 0,
         "missing resource telemetry",
     )?;
-    let writes = command["application_write_bytes"]
-        .as_u64()
-        .unwrap_or(sampled_writes);
+    let finish_writes = process_writes(&state["host_monitor"]["latest"]).unwrap_or(0);
+    sampled_writes = sampled_writes.max(finish_writes);
+    // Older launchers read the wrong Windows Job Object information class and
+    // recorded zero for nonzero I/O. Use the actual process counters instead.
+    let aggregate = command["application_write_bytes"].as_u64().unwrap_or(0);
+    let writes = if aggregate == 0 {
+        sampled_writes
+    } else {
+        aggregate
+    };
     require(
         writes >= sampled_writes && writes <= 150 * GIB,
         "application write measurement inconsistent or over budget",
@@ -995,13 +1206,20 @@ fn verify_platform(bundle: &VerifiedBundle, report_path: &str) -> Result<()> {
     for (platform, peer) in [("windows", "linux"), ("linux", "windows")] {
         let prefix = format!("/checkpoint_interchange/results/{platform}");
         same(&report, &format!("{prefix}/peer"), json!(peer))?;
-        same(&report, &format!("{prefix}/boundary"), json!(120))?;
+        same(&report, &format!("{prefix}/boundary/next_pass"), json!(120))?;
+        same(
+            &report,
+            &format!("{prefix}/boundary/seat_passes"),
+            json!([20, 20, 20, 20, 20, 20]),
+        )?;
         digest(&report, &format!("{prefix}/policy_sha256"))?;
     }
     require(
         report["checkpoint_interchange"]["results"]["windows"]["policy_sha256"]
-            == report["checkpoint_interchange"]["results"]["linux"]["policy_sha256"],
-        "cross-platform checkpoint policy digest mismatch",
+            == report["checkpoint_interchange"]["results"]["linux"]["policy_sha256"]
+            && report["checkpoint_interchange"]["results"]["windows"]["boundary"]
+                == report["checkpoint_interchange"]["results"]["linux"]["boundary"],
+        "cross-platform checkpoint state or policy digest mismatch",
     )?;
     digest(&report, "/blueprint_interchange/corpus_sha256")?;
     require(
@@ -1041,10 +1259,270 @@ fn verify_platform(bundle: &VerifiedBundle, report_path: &str) -> Result<()> {
     Ok(())
 }
 
-fn measured_commands(bundle: &VerifiedBundle) -> Result<Vec<Value>> {
+fn process_writes(sample: &Value) -> Option<u64> {
+    sample["process_write_bytes"]
+        .as_u64()
+        .or_else(|| sample["process_storage_write_bytes"].as_u64())
+}
+
+#[derive(Default)]
+struct CommandAccounting {
+    receipts: Vec<Value>,
+    seconds: f64,
+    writes: u64,
+    aggregate_commands: usize,
+    telemetry_commands: usize,
+    bounded_file_commands: usize,
+    unmeasured_commands: Vec<String>,
+}
+
+fn write_accounting(
+    bundle: &VerifiedBundle,
+    path: &str,
+    receipt: &Value,
+    operation: &str,
+    arena: bool,
+    predecessor: bool,
+) -> Result<(Option<u64>, &'static str)> {
+    let log_path = path.replace(".receipt.json", ".log");
+    let log_bytes = bundle.identity(&log_path)?.bytes;
+    let telemetry_path = path.replace(".receipt.json", ".telemetry.jsonl");
+    let mut process = process_writes(&receipt["state"]["host_monitor"]["latest"]);
+    let mut telemetry_bytes = 0u64;
+    if let Ok(file) = bundle.identity(&telemetry_path) {
+        telemetry_bytes = file.bytes;
+        let mut process_id = None;
+        for row in lines(&bundle.file(&telemetry_path)?)? {
+            let row = row?;
+            let sample = &row["sample"];
+            let id = number(sample, "/process_id")?;
+            require(
+                process_id.is_none_or(|old| old == id),
+                "mixed process identities in command telemetry",
+            )?;
+            process_id = Some(id);
+            if let Some(writes) = process_writes(sample) {
+                process = Some(process.unwrap_or(0).max(writes));
+            }
+        }
+        if let Some(id) = receipt
+            .pointer("/state/host_monitor/latest/process_id")
+            .and_then(Value::as_u64)
+        {
+            require(
+                process_id == Some(id),
+                "telemetry process differs from final measured state",
+            )?;
+        }
+    }
+    let aggregate = receipt["command"]["application_write_bytes"]
+        .as_u64()
+        .unwrap_or(0);
+    if aggregate > 0 {
+        require(
+            process.is_none_or(|writes| writes <= aggregate),
+            "aggregate application write count below measured process counter",
+        )?;
+        return Ok((Some(aggregate), "aggregate"));
+    }
+    if let Some(writes) = process {
+        // Final process sample precedes stdout report serialization and the
+        // final telemetry flush. Add complete retained file lengths as a
+        // conservative allowance for those trailing application writes.
+        let bytes = writes
+            .checked_add(log_bytes)
+            .and_then(|bytes| bytes.checked_add(telemetry_bytes))
+            .ok_or_else(|| EvidenceError::Invalid("process write-accounting overflow".into()))?;
+        return Ok((Some(bytes), "telemetry"));
+    }
+    if arena && matches!(operation, "audit" | "compare-policy") {
+        // Both admitted arena commands are read-only and emit stdout only.
+        return Ok((Some(log_bytes), "bounded_files"));
+    }
+    if predecessor
+        && operation == "resume"
+        && receipt["state"]["checkpoint_published"] == false
+        && receipt["state"]["passes_this_invocation"] == 0
+        && receipt["command"]["exit"] == 0
+    {
+        let inventory = receipt["run_inventory"]
+            .as_object()
+            .ok_or_else(|| EvidenceError::Invalid("rollback zero-work inventory missing".into()))?;
+        require(
+            inventory.len() == bundle.files_under("predecessor/run").count(),
+            "rollback zero-work inventory count mismatch",
+        )?;
+        for (name, expected) in inventory {
+            require(
+                bundle.sha256(&format!("predecessor/run/{name}"))? == *expected,
+                "rollback zero-work wrote or changed checkpoint artifacts",
+            )?;
+        }
+        return Ok((Some(log_bytes), "bounded_files"));
+    }
+    if (arena || predecessor) && operation == "export" && receipt["command"]["exit"] == 0 {
+        let output = receipt["output_file"]
+            .as_str()
+            .ok_or_else(|| EvidenceError::Invalid("bounded export output path missing".into()))?;
+        let filename = output
+            .rsplit(['/', '\\'])
+            .next()
+            .expect("split yields one value");
+        let target = if predecessor {
+            bundle
+                .predecessor
+                .as_ref()
+                .expect("verified predecessor")
+                .roles
+                .source
+                .clone()
+        } else {
+            format!("candidate/{filename}")
+        };
+        let sha = bundle.sha256(&target)?;
+        require(
+            receipt["output_sha256"] == sha,
+            "bounded export file digest mismatch",
+        )?;
+        let output_bytes = bundle.identity(&target)?.bytes;
+        if arena {
+            same(&receipt["state"], "/file_bytes", json!(output_bytes))?;
+        }
+        let total = output_bytes
+            .checked_add(log_bytes)
+            .ok_or_else(|| EvidenceError::Invalid("bounded export writes overflow".into()))?;
+        return Ok((Some(total), "bounded_files"));
+    }
+    // A missing measurement must not be interpreted as zero bytes.
+    Ok((None, "unmeasured"))
+}
+
+fn interrupted_accounting(
+    bundle: &VerifiedBundle,
+    accounting: &mut CommandAccounting,
+) -> Result<()> {
+    let directory = "training/interrupted-command-evidence";
+    let paths: Vec<_> = bundle.files_under(directory).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let guard: Value = bundle.json("training/external-budget-guard-result.json")?;
+    let stop: Value = bundle.json("training/external-target-stop.json")?;
+    same(&guard, "/decision", json!("driver-exited"))?;
+    same(&guard, "/driver_exit_code", json!(125))?;
+    same(&stop, "/driver_pid", guard["driver_pid"].clone())?;
+    same(
+        &stop,
+        "/highest_verified_pass",
+        guard["highest_verified_pass"].clone(),
+    )?;
+    require(
+        number(&guard, "/disk_free_bytes")? >= 50 * GIB
+            && number(&guard, "/evidence_bytes")? <= 200 * GIB,
+        "external resource guard disk/staging budget violated",
+    )?;
+    let names = guard["inflight"].as_array().ok_or_else(|| {
+        EvidenceError::Invalid("external guard interrupted command list absent".into())
+    })?;
+    same(&stop, "/inflight_before_stop", guard["inflight"].clone())?;
+    let mut observed = 0u64;
+    let mut allowances = 0u64;
+    for name in names {
+        let name = name
+            .as_str()
+            .ok_or_else(|| EvidenceError::Invalid("invalid interrupted command name".into()))?;
+        require(
+            !name.contains('/') && name.ends_with(".started.json"),
+            "unsafe interrupted command filename",
+        )?;
+        let path = format!("{directory}/{name}");
+        let started: Value = bundle.json(&path)?;
+        same(&started, "/budgeted", json!(true))?;
+        same(&started, "/argv/1", json!("resume"))?;
+        same(
+            &started,
+            "/executable_sha256",
+            json!(bundle.sha256("candidate/rinnegan.exe")?),
+        )?;
+        same(
+            &started,
+            "/config_sha256",
+            json!(bundle.sha256("candidate/configs/local12-release.toml")?),
+        )?;
+        let telemetry = path.replace(".started.json", ".telemetry.jsonl");
+        let log = path.replace(".started.json", ".log");
+        let mut maximum = 0;
+        let mut samples = 0;
+        for row in lines(&bundle.file(&telemetry)?)? {
+            let row = row?;
+            // No restore-complete, active epoch or checkpoint stage was
+            // reached. The only possible application output is the retained
+            // telemetry and log during read-only checkpoint startup.
+            require(
+                matches!(
+                    row["stage"].as_str(),
+                    Some("start" | "before-restore" | "periodic")
+                ),
+                "interrupted operation advanced beyond bounded startup",
+            )?;
+            same(&row["sample"], "/environment_cap_bytes", json!(48 * GIB))?;
+            require(
+                number(&row["sample"], "/environment_peak_bytes")? <= 48 * GIB,
+                "interrupted process exceeded enforced environment",
+            )?;
+            maximum = maximum.max(process_writes(&row["sample"]).ok_or_else(|| {
+                EvidenceError::Invalid("interrupted write counter missing".into())
+            })?);
+            samples += 1;
+        }
+        require(samples > 0, "missing interrupted startup telemetry")?;
+        observed = observed
+            .checked_add(maximum)
+            .ok_or_else(|| EvidenceError::Invalid("interrupted write overflow".into()))?;
+        allowances = allowances
+            .checked_add(bundle.identity(&telemetry)?.bytes)
+            .and_then(|bytes| bytes.checked_add(bundle.identity(&log).ok()?.bytes))
+            .ok_or_else(|| EvidenceError::Invalid("interrupted output extent overflow".into()))?;
+        accounting.bounded_file_commands += 1;
+    }
+    same(&guard, "/observed_inflight_writes", json!(observed))?;
+    accounting.writes = accounting
+        .writes
+        .checked_add(observed)
+        .and_then(|bytes| bytes.checked_add(allowances))
+        .ok_or_else(|| EvidenceError::Invalid("interrupted cumulative write overflow".into()))?;
+    let cutoff = number(&guard, "/unix_ns")?;
+    let mut elapsed = guard["elapsed_seconds"]
+        .as_f64()
+        .ok_or_else(|| EvidenceError::Invalid("missing external guarded elapsed time".into()))?;
+    require(
+        elapsed >= 0.0 && elapsed.is_finite(),
+        "invalid guarded elapsed time",
+    )?;
+    for receipt in &accounting.receipts {
+        if number(receipt, "/completed_ns")? > cutoff
+            && (receipt["budgeted"] == true
+                || matches!(
+                    receipt.pointer("/argv/1").and_then(Value::as_str),
+                    Some("resident" | "resume" | "export" | "audit" | "compare-policy")
+                ))
+        {
+            elapsed += receipt["command"]["elapsed_seconds"]
+                .as_f64()
+                .expect("verified elapsed");
+        }
+    }
+    accounting.seconds = accounting.seconds.max(elapsed);
+    require(
+        accounting.seconds <= 14_400.0 && accounting.writes <= 150 * GIB,
+        "external interruption exceeds cumulative qualification budget",
+    )
+}
+
+fn measured_commands(bundle: &VerifiedBundle) -> Result<CommandAccounting> {
     let files: Vec<_> = bundle.files_under("training/commands").collect();
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CommandAccounting::default());
     }
     let cfg = bundle.sha256("candidate/configs/local12-release.toml")?;
     let candidate = bundle.sha256("candidate/rinnegan.exe")?;
@@ -1054,10 +1532,8 @@ fn measured_commands(bundle: &VerifiedBundle) -> Result<Vec<Value>> {
         .as_ref()
         .map(|predecessor| bundle.sha256(&predecessor.roles.executable))
         .transpose()?;
-    let mut receipts = Vec::new();
+    let mut accounting = CommandAccounting::default();
     let mut digests = BTreeSet::new();
-    let mut total_seconds = 0.0;
-    let mut total_writes = 0u64;
     for file in files
         .iter()
         .filter(|file| file.path.ends_with(".started.json"))
@@ -1102,6 +1578,26 @@ fn measured_commands(bundle: &VerifiedBundle) -> Result<Vec<Value>> {
             .pointer("/argv/1")
             .and_then(Value::as_str)
             .ok_or_else(|| EvidenceError::Invalid("measured command operation missing".into()))?;
+        if executable != arena && matches!(operation, "resident" | "resume" | "export") {
+            let doctor_path = file.path.replace(".receipt.json", "-doctor.receipt.json");
+            let doctor: Value = bundle.json(&doctor_path)?;
+            same(&doctor, "/command/exit", json!(0))?;
+            same(&doctor, "/executable_sha256", json!(executable))?;
+            same(&doctor, "/state/status", json!("ok"))?;
+            same(&doctor, "/state/resident_geometry/certified", json!(true))?;
+            same(&doctor, "/state/ledger/internal_bytes", json!(40 * GIB))?;
+            let schedule = if predecessor.as_deref() == Some(executable) {
+                ARCHIVE_SCHEDULE
+            } else {
+                &bundle.manifest.identity.schedule
+            };
+            same(&doctor, "/state/learning_fingerprint", json!(schedule))?;
+            enforce_environment(&doctor["command"])?;
+            require(
+                number(&doctor, "/completed_ns")? <= number(&receipt, "/completed_ns")?,
+                "certified doctor preflight did not precede measured workload",
+            )?;
+        }
         let log = file.path.replace(".receipt.json", ".log");
         same(&receipt, "/log_sha256", json!(bundle.sha256(&log)?))?;
         let log = std::fs::read(bundle.file(&log)?)
@@ -1132,21 +1628,42 @@ fn measured_commands(bundle: &VerifiedBundle) -> Result<Vec<Value>> {
                 "resident" | "resume" | "export" | "audit" | "compare-policy"
             )
         {
-            total_seconds += command["elapsed_seconds"]
+            accounting.seconds += command["elapsed_seconds"]
                 .as_f64()
                 .expect("checked elapsed");
-            total_writes = total_writes
-                .checked_add(number(command, "/application_write_bytes")?)
-                .ok_or_else(|| EvidenceError::Invalid("cumulative write overflow".into()))?;
+            let (bytes, method) = write_accounting(
+                bundle,
+                &file.path,
+                &receipt,
+                operation,
+                executable == arena,
+                predecessor.as_deref() == Some(executable),
+            )?;
+            if let Some(bytes) = bytes {
+                accounting.writes = accounting
+                    .writes
+                    .checked_add(bytes)
+                    .ok_or_else(|| EvidenceError::Invalid("cumulative write overflow".into()))?;
+            }
+            match method {
+                "aggregate" => accounting.aggregate_commands += 1,
+                "telemetry" => accounting.telemetry_commands += 1,
+                "bounded_files" => accounting.bounded_file_commands += 1,
+                _ => accounting.unmeasured_commands.push(file.path.clone()),
+            }
             require(
-                total_seconds <= 14_400.0 && total_writes <= 150 * GIB,
+                accounting.seconds <= 14_400.0 && accounting.writes <= 150 * GIB,
                 "training, recovery and export cumulative budget exceeded",
             )?;
         }
-        receipts.push(receipt);
+        accounting.receipts.push(receipt);
     }
-    require(!receipts.is_empty(), "measured command inventory empty")?;
-    Ok(receipts)
+    require(
+        !accounting.receipts.is_empty(),
+        "measured command inventory empty",
+    )?;
+    interrupted_accounting(bundle, &mut accounting)?;
+    Ok(accounting)
 }
 
 fn bind_command(bundle: &VerifiedBundle, raw: &[Value], state: &str, command: &str) -> Result<()> {
@@ -1162,8 +1679,97 @@ fn bind_command(bundle: &VerifiedBundle, raw: &[Value], state: &str, command: &s
     )
 }
 
+fn highest_recovery(bundle: &VerifiedBundle, end: u64) -> Result<()> {
+    let report: Value = bundle.json("training/highest-recovery.json")?;
+    same(&report, "/status", json!("pass"))?;
+    same(&report, "/boundary", json!(end))?;
+    let control: Value = bundle.json(&format!("training/commands/scale-{end}.receipt.json"))?;
+    let zero: Value = bundle.json("training/commands/highest-zero.receipt.json")?;
+    let export: Value = bundle.json("training/commands/highest-export.receipt.json")?;
+    let build: Value = bundle.json("training/commands/highest-export-blueprint.receipt.json")?;
+    let audit: Value = bundle.json("training/commands/highest-export-audit.receipt.json")?;
+    for receipt in [&zero, &export, &build, &audit] {
+        command_receipt(&receipt["command"], 0)?;
+    }
+    boundary(&zero["state"], end)?;
+    same(&zero["state"], "/passes_this_invocation", json!(0))?;
+    same(&zero["state"], "/checkpoint_published", json!(false))?;
+    for field in [
+        "logical_digest",
+        "native_state_digest",
+        "counters",
+        "seat_passes",
+        "next_deal",
+        "selected_generation",
+    ] {
+        require(
+            control["state"].get(field).is_some()
+                && zero["state"][field] == control["state"][field],
+            format!("highest-boundary recovery state mismatch: {field}"),
+        )?;
+    }
+    same(
+        &report,
+        "/generation",
+        zero["state"]["selected_generation"].clone(),
+    )?;
+    same(
+        &report,
+        "/logical_digest",
+        zero["state"]["logical_digest"].clone(),
+    )?;
+    same(&export["state"], "/next_pass", json!(end))?;
+    let inventory = report["preserved_run"]
+        .as_object()
+        .ok_or_else(|| EvidenceError::Invalid("highest protected pair inventory missing".into()))?;
+    require(
+        inventory.len() == bundle.files_under("candidate/highest-verified-run").count(),
+        "highest protected pair inventory count mismatch",
+    )?;
+    for (name, expected) in inventory {
+        require(
+            bundle.sha256(&format!("candidate/highest-verified-run/{name}"))? == *expected,
+            "highest protected pair artifact identity mismatch",
+        )?;
+    }
+    same(&zero, "/run_inventory", report["preserved_run"].clone())?;
+    same(&export, "/run_inventory", report["preserved_run"].clone())?;
+    let source = "candidate/highest-export.f32.bin";
+    let blueprint = "candidate/highest-export.blueprint";
+    same(&report, "/source_sha256", json!(bundle.sha256(source)?))?;
+    same(
+        &report,
+        "/blueprint_sha256",
+        json!(bundle.sha256(blueprint)?),
+    )?;
+    same(&export, "/output_sha256", report["source_sha256"].clone())?;
+    same(&build, "/output_sha256", report["blueprint_sha256"].clone())?;
+    let blueprint = Blueprint::open(&bundle.file(blueprint)?, ReaderLimits::default())
+        .map_err(|error| EvidenceError::Invalid(format!("highest blueprint: {error}")))?;
+    let metadata = blueprint.metadata();
+    require(
+        metadata.encoding == rinnegan_arena::Encoding::F32
+            && metadata.source.source_boundary == end
+            && blake3::Hash::from_bytes(metadata.source.identity.experiment)
+                .to_hex()
+                .as_str()
+                == bundle.manifest.identity.schedule,
+        "highest blueprint incompatible schedule or boundary",
+    )?;
+    let measured = rinnegan_arena::export::audit(&bundle.file(source)?, &blueprint)
+        .map_err(|error| EvidenceError::Invalid(format!("highest blueprint audit: {error}")))?;
+    require(
+        measured.max_absolute_error == 0.0 && measured.rows == blueprint.row_count() as u64,
+        "highest blueprint exact audit failed",
+    )?;
+    same(&audit["state"], "/rows", json!(measured.rows))?;
+    close(&audit["state"], "/max_absolute_error", 0.0)?;
+    Ok(())
+}
+
 pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
-    let raw = measured_commands(bundle)?;
+    let accounting = measured_commands(bundle)?;
+    let raw = &accounting.receipts;
     let mut claims = BTreeMap::new();
     for id in [
         "admission",
@@ -1173,6 +1779,9 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
         "candidate_policy_equivalence",
         "candidate_inherited_evaluation",
         "platform_qualification",
+        "application_write_budget",
+        "highest_verified_boundary",
+        "highest_boundary_recovery",
     ] {
         claim(
             &mut claims,
@@ -1213,7 +1822,7 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
                     singleton.insert("admission"),
                     "duplicate admission evidence",
                 )?;
-                bind_command(bundle, &raw, doctor, command)?;
+                bind_command(bundle, raw, doctor, command)?;
                 admission = verify_admission(bundle, doctor, command)?;
                 if admission {
                     measured(
@@ -1236,7 +1845,7 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
                 events,
                 telemetry,
             } => {
-                bind_command(bundle, &raw, state, command)?;
+                bind_command(bundle, raw, state, command)?;
                 training.push(validate_training(
                     bundle, state, command, events, telemetry,
                 )?);
@@ -1250,7 +1859,7 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
                 intermediate,
             } => {
                 require(drills.insert(*drill), "duplicate recovery drill")?;
-                bind_command(bundle, &raw, after, command)?;
+                bind_command(bundle, raw, after, command)?;
                 verify_recovery(
                     bundle,
                     *drill,
@@ -1310,6 +1919,27 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
         }
     }
     if !training.is_empty() {
+        let detail = format!(
+            "training/recovery/export accounted {} bytes in {:.3} seconds; {} aggregate, {} process-telemetry plus retained log/journal allowances, {} bounded output/log file operations",
+            accounting.writes,
+            accounting.seconds,
+            accounting.aggregate_commands,
+            accounting.telemetry_commands,
+            accounting.bounded_file_commands
+        );
+        if accounting.unmeasured_commands.is_empty() {
+            measured(&mut claims, "application_write_budget", detail);
+        } else {
+            claim(
+                &mut claims,
+                "application_write_budget",
+                Verdict::Pending,
+                format!(
+                    "{detail}; counters or bounded output absent for {}",
+                    accounting.unmeasured_commands.join(", ")
+                ),
+            );
+        }
         require(
             bundle.manifest.identity_report.is_some(),
             "training evidence lacks verified config identity report",
@@ -1341,6 +1971,60 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
                 );
             }
         }
+        retained_boundary(bundle, "candidate/final-pair", INITIAL_PASSES)?;
+        if end > INITIAL_PASSES {
+            retained_boundary(bundle, "candidate/highest-verified-run", end)?;
+            if bundle.identity("training/highest-recovery.json").is_ok() {
+                highest_recovery(bundle, end)?;
+                measured(
+                    &mut claims,
+                    "highest_boundary_recovery",
+                    format!(
+                        "independent protected {end}-pass copy restored with zero work and its exact f32 policy exported and audited"
+                    ),
+                );
+            }
+            if bundle
+                .identity("training/target-forecast-1000032-10000032.json")
+                .is_ok()
+            {
+                let forecast: Value =
+                    bundle.json("training/target-forecast-1000032-10000032.json")?;
+                same(&forecast, "/schema", json!("release-target-forecast-v1"))?;
+                same(&forecast, "/from_pass", json!(end))?;
+                same(&forecast, "/growth_margin_percent", json!(20))?;
+                same(&forecast, "/admitted", json!(false))?;
+                let target = number(&forecast, "/target")?;
+                require(
+                    TARGETS.contains(&target) && target > end,
+                    "incompatible forecast refusal target",
+                )?;
+                let seconds = forecast["projected_remaining_seconds"]
+                    .as_f64()
+                    .ok_or_else(|| {
+                        EvidenceError::Invalid("forecast time projection missing".into())
+                    })?;
+                let writes = number(&forecast, "/projected_remaining_writes")?;
+                require(
+                    seconds + accounting.seconds >= 14_400.0
+                        || writes.saturating_add(accounting.writes) >= 150 * GIB,
+                    "future-target refusal does not exceed frozen measured budget",
+                )?;
+                claim(
+                    &mut claims,
+                    &format!("training_{target}"),
+                    Verdict::Pending,
+                    format!(
+                        "extension refused at {end}: 20% growth-margin projection of {seconds:.3} further seconds and {writes} further write bytes exceeds remaining budget"
+                    ),
+                );
+            }
+        }
+        measured(
+            &mut claims,
+            "highest_verified_boundary",
+            format!("{end} committed and durable passes across contiguous measured segments"),
+        );
     }
     let candidate_drills = [
         RecoveryDrill::ZeroWork,
@@ -1359,6 +2043,19 @@ pub fn assess(bundle: &VerifiedBundle) -> Result<Claims> {
             &mut claims,
             "operator_recovery",
             "six independently measured operator recovery drills",
+        );
+    }
+    if claims["operator_recovery"].verdict == Verdict::VerifiedFeasibility
+        && claims["highest_boundary_recovery"].verdict == Verdict::Pending
+        && claims["highest_verified_boundary"].detail
+            == format!(
+                "{INITIAL_PASSES} committed and durable passes across contiguous measured segments"
+            )
+    {
+        measured(
+            &mut claims,
+            "highest_boundary_recovery",
+            "control boundary recovered and independently replayed",
         );
     }
     if bundle.predecessor.is_some() && drills.contains(&RecoveryDrill::Predecessor) {
@@ -1435,6 +2132,8 @@ pub fn qualify(root: &Path, review: Option<&Path>) -> Result<Qualification> {
         "candidate_policy_equivalence",
         "candidate_inherited_evaluation",
         "platform_qualification",
+        "application_write_budget",
+        "highest_boundary_recovery",
     ] {
         if claims[id].verdict != Verdict::VerifiedFeasibility {
             blockers.push(format!("{id}: {}", claims[id].detail));
