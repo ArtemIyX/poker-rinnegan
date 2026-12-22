@@ -14,6 +14,7 @@ pub const F32_UPDATE_CONTRACT: &str = "f32-epoch-add-v1";
 pub enum RegretFormat {
     #[default]
     F64,
+    DiscountedF64,
     F32,
     I32 {
         units_per_chip: u32,
@@ -25,6 +26,7 @@ impl RegretFormat {
         match self {
             Self::F32 => validate_f32_execution(),
             Self::F64
+            | Self::DiscountedF64
             | Self::I32 {
                 units_per_chip: 1 | 4 | 16 | 64 | 256,
             } => Ok(()),
@@ -34,7 +36,7 @@ impl RegretFormat {
 
     pub const fn stride(self) -> usize {
         match self {
-            Self::F64 => size_of::<f64>(),
+            Self::F64 | Self::DiscountedF64 => size_of::<f64>(),
             Self::F32 => size_of::<f32>(),
             Self::I32 { .. } => size_of::<i32>(),
         }

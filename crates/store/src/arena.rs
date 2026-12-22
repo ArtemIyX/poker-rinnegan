@@ -344,6 +344,11 @@ pub struct StoreReport {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RegretView<'a> {
     F64(&'a [f64]),
+    DiscountedF64 {
+        values: &'a [f64],
+        last_epoch: u32,
+        epoch: u32,
+    },
     F32(&'a [f32]),
     I32 {
         units: &'a [i32],
@@ -354,7 +359,7 @@ pub enum RegretView<'a> {
 impl<'a> RegretView<'a> {
     pub fn len(self) -> usize {
         match self {
-            Self::F64(values) => values.len(),
+            Self::F64(values) | Self::DiscountedF64 { values, .. } => values.len(),
             Self::F32(values) => values.len(),
             Self::I32 { units, .. } => units.len(),
         }
@@ -367,6 +372,14 @@ impl<'a> RegretView<'a> {
     pub fn to_vec(self) -> Vec<f64> {
         match self {
             Self::F64(values) => values.to_vec(),
+            Self::DiscountedF64 {
+                values,
+                last_epoch,
+                epoch,
+            } => {
+                let scale = f64::from(last_epoch) / f64::from(epoch);
+                values.iter().map(|value| scale * value).collect()
+            }
             Self::F32(values) => values.iter().copied().map(f64::from).collect(),
             Self::I32 {
                 units,
@@ -381,6 +394,15 @@ impl<'a> RegretView<'a> {
     fn slice(self, span: std::ops::Range<usize>) -> Self {
         match self {
             Self::F64(values) => Self::F64(&values[span]),
+            Self::DiscountedF64 {
+                values,
+                last_epoch,
+                epoch,
+            } => Self::DiscountedF64 {
+                values: &values[span],
+                last_epoch,
+                epoch,
+            },
             Self::F32(values) => Self::F32(&values[span]),
             Self::I32 {
                 units,
@@ -399,6 +421,9 @@ impl<'a> RegretView<'a> {
                 "integer regret row requires typed read",
             )),
             Self::F32(_) => Err(StoreError::Invalid("f32 regret row requires typed read")),
+            Self::DiscountedF64 { .. } => Err(StoreError::Invalid(
+                "discounted regret row requires typed read",
+            )),
         }
     }
 
@@ -408,6 +433,17 @@ impl<'a> RegretView<'a> {
     {
         match self {
             Self::F64(values) => values,
+            Self::DiscountedF64 {
+                values,
+                last_epoch,
+                epoch,
+            } => {
+                let scale = f64::from(last_epoch) / f64::from(epoch);
+                for (value, &stored) in buffer.iter_mut().zip(values) {
+                    *value = scale * stored;
+                }
+                &buffer[..values.len()]
+            }
             Self::F32(values) => {
                 for (value, &stored) in buffer.iter_mut().zip(values) {
                     *value = f64::from(stored);
@@ -439,7 +475,7 @@ pub(crate) enum Payload {
 impl Payload {
     fn new(format: RegretFormat, slots: usize) -> Result<Self, StoreError> {
         Ok(match format {
-            RegretFormat::F64 => Self::F64(filled(slots, 0.0)?),
+            RegretFormat::F64 | RegretFormat::DiscountedF64 => Self::F64(filled(slots, 0.0)?),
             RegretFormat::F32 => Self::F32(filled(slots, 0.0)?),
             RegretFormat::I32 { units_per_chip } => Self::I32 {
                 units: filled(slots, 0)?,
@@ -508,6 +544,8 @@ pub struct FrozenStoreView<'a> {
     index: &'a ShardIndex,
     layouts: &'a LayoutStorage,
     payload: RegretView<'a>,
+    timestamps: Option<&'a [u32]>,
+    generation: u64,
 }
 
 impl<'a> FrozenStoreView<'a> {
@@ -547,6 +585,31 @@ impl<'a> FrozenStoreView<'a> {
         desc.span(self.payload.len())
     }
 
+    fn row_view(
+        &self,
+        flat: usize,
+        span: std::ops::Range<usize>,
+    ) -> Result<RegretView<'a>, StoreError> {
+        let view = self.payload.slice(span);
+        let Some(timestamps) = self.timestamps else {
+            return Ok(view);
+        };
+        let epoch =
+            u32::try_from(self.generation).map_err(|_| StoreError::Numeric("discount epoch"))?;
+        let last_epoch = timestamps[flat];
+        if last_epoch == 0 || last_epoch > epoch {
+            return Err(StoreError::Invalid("discount row timestamp"));
+        }
+        let RegretView::F64(values) = view else {
+            unreachable!("discounted f64 payload")
+        };
+        Ok(RegretView::DiscountedF64 {
+            values,
+            last_epoch,
+            epoch,
+        })
+    }
+
     pub fn read(
         &self,
         key: &LogicalKey,
@@ -573,10 +636,10 @@ impl<'a> FrozenStoreView<'a> {
         let packed = PackedKey::pack(history, key.bucket, key.actor, key.street, self.buckets)?;
         let probe = self.index.probe(packed, &[]);
         let result = match probe.outcome {
-            ProbeOutcome::Hit { slot, descriptor } => Some(
-                self.payload
-                    .slice(self.existing_span(probe.shard, slot, descriptor, actions)?),
-            ),
+            ProbeOutcome::Hit { slot, descriptor } => Some(self.row_view(
+                probe.shard * self.slots_per_shard + slot,
+                self.existing_span(probe.shard, slot, descriptor, actions)?,
+            )?),
             ProbeOutcome::Vacant { .. } => None,
             ProbeOutcome::Exhausted => {
                 return Err(StoreError::Invalid("resident probe cycle exhausted"));
@@ -601,6 +664,7 @@ pub struct ResidentStore {
     pub(crate) index: ShardIndex,
     pub(crate) layouts: LayoutStorage,
     pub(crate) payload: Payload,
+    pub(crate) timestamps: Option<Vec<u32>>,
     pub(crate) used: usize,
     pub(crate) rows: usize,
     pub(crate) generation: u64,
@@ -664,6 +728,11 @@ impl ResidentLimits {
             )?,
             size_of::<ShardIndex>(),
         )?;
+        let index_bytes = if format == RegretFormat::DiscountedF64 {
+            add(index_bytes, product(slots, size_of::<u32>())?)?
+        } else {
+            index_bytes
+        };
         let history_bytes = add(
             add(
                 product(limits.prefix_nodes, size_of::<PrefixNode>())?,
@@ -705,9 +774,20 @@ impl ResidentStore {
         let index = ShardIndex::new(limits.shard_count, limits.slots_per_shard, limits.mixer)?;
         let layouts = LayoutStorage::new(limits.action_layout, slots, limits.payload_slots)?;
         let payload = Payload::new(format, limits.payload_slots)?;
+        let timestamps = if format == RegretFormat::DiscountedF64 {
+            Some(filled(slots, 0u32)?)
+        } else {
+            None
+        };
+        let timestamp_bytes = timestamps
+            .as_ref()
+            .map_or(0, |values| values.capacity() * size_of::<u32>());
         let allocated = Ledger {
             payload: product(payload.capacity(), format.stride())?,
-            index: add(index.allocated_bytes(), layouts.allocated_bytes())?,
+            index: add(
+                add(index.allocated_bytes(), layouts.allocated_bytes())?,
+                timestamp_bytes,
+            )?,
             history: prefixes.allocated_bytes(),
             other: OTHER_METADATA,
             ..Ledger::default()
@@ -723,6 +803,7 @@ impl ResidentStore {
             index,
             layouts,
             payload,
+            timestamps,
             used: 0,
             rows: 0,
             generation: 0,
@@ -738,7 +819,17 @@ impl ResidentStore {
     }
 
     pub const fn regret_format(&self) -> RegretFormat {
-        self.payload.format()
+        if self.timestamps.is_some() {
+            RegretFormat::DiscountedF64
+        } else {
+            self.payload.format()
+        }
+    }
+
+    pub fn timestamp_allocated_bytes(&self) -> usize {
+        self.timestamps
+            .as_ref()
+            .map_or(0, |values| values.capacity() * size_of::<u32>())
     }
 
     /// Maximum aggregate multiplicity and increment magnitude from the last committed epoch.
@@ -832,6 +923,8 @@ impl ResidentStore {
             index: &self.index,
             layouts: &self.layouts,
             payload: self.payload.view(0..self.used),
+            timestamps: self.timestamps.as_deref(),
+            generation: self.generation,
         }
     }
 
@@ -1131,9 +1224,11 @@ impl ResidentStore {
         let layout = self.layout_at(flat, desc)?;
         let actions = &layout[..desc.width()];
         ActionToken::validate(actions)?;
-        let regrets = self.payload.view(span);
+        let regrets = self.frozen_view().row_view(flat, span)?;
         if match regrets {
-            RegretView::F64(values) => values.iter().any(|value| !value.is_finite()),
+            RegretView::F64(values) | RegretView::DiscountedF64 { values, .. } => {
+                values.iter().any(|value| !value.is_finite())
+            }
             RegretView::F32(values) => values.iter().any(|value| !value.is_finite()),
             RegretView::I32 { .. } => false,
         } {
@@ -1172,7 +1267,7 @@ impl ResidentStore {
             result.push(LogicalRow {
                 key,
                 actions,
-                regrets: self.payload.view(span).to_vec(),
+                regrets: self.frozen_view().row_view(flat, span)?.to_vec(),
             });
         }
         spans.sort_unstable_by_key(|span| span.start);
@@ -1228,6 +1323,7 @@ impl ResidentStore {
             worker_stats,
             input_bytes,
             0,
+            None,
         )
     }
 
@@ -1252,6 +1348,34 @@ impl ResidentStore {
             worker_stats,
             input_bytes,
             trace_limit_bytes,
+            None,
+        )
+    }
+
+    /// Prepare a selectively traversed epoch. Mask bits refer to absolute
+    /// menu ordinals, preserving omitted actions' exact stored bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_epoch_masked(
+        &self,
+        updates: &[Update],
+        expected_generation: u64,
+        expected_pass: u64,
+        pass_count: u64,
+        worker_stats: ProbeStats,
+        input_bytes: usize,
+        trace_limit_bytes: usize,
+        masks: &[u8],
+    ) -> Result<PreparedBatch, StoreError> {
+        crate::prepare::prepare_epoch(
+            self,
+            updates,
+            expected_generation,
+            expected_pass,
+            pass_count,
+            worker_stats,
+            input_bytes,
+            trace_limit_bytes,
+            Some(masks),
         )
     }
 
@@ -1334,6 +1458,9 @@ impl ResidentStore {
             RegretFormat::F64 => {
                 hash.update(b"resident-store-physical-v1\0");
             }
+            RegretFormat::DiscountedF64 => {
+                hash.update(b"resident-store-physical-r2-v1\0");
+            }
             RegretFormat::F32 => {
                 hash.update(b"resident-store-physical-f32-v1\0");
             }
@@ -1384,8 +1511,14 @@ impl ResidentStore {
             hash.update(&record);
         }
         crate::digest_bytes::zeros(&mut hash, zero_slots, RECORD_BYTES);
+        if let Some(timestamps) = &self.timestamps {
+            crate::digest_bytes::unsigned_words(&mut hash, timestamps);
+        }
         match self.payload.view(0..self.used) {
-            RegretView::F64(regrets) => {
+            RegretView::F64(regrets)
+            | RegretView::DiscountedF64 {
+                values: regrets, ..
+            } => {
                 crate::digest_bytes::words(&mut hash, regrets.iter().map(|regret| regret.to_bits()))
             }
             RegretView::F32(regrets) => crate::digest_bytes::f32_words(&mut hash, regrets),
@@ -1454,7 +1587,8 @@ impl ResidentStore {
                 index: size_of::<ShardIndex>()
                     + self.limits.shard_count * size_of::<usize>()
                     + self.rows * size_of::<IndexSlot>()
-                    + self.layouts.live_bytes(self.rows, self.used),
+                    + self.layouts.live_bytes(self.rows, self.used)
+                    + usize::from(self.timestamps.is_some()) * self.rows * size_of::<u32>(),
                 history: size_of::<PrefixDictionary>()
                     + self.prefixes.count() * size_of::<PrefixNode>()
                     + (self.prefixes.count() - 1) * size_of::<u64>(),

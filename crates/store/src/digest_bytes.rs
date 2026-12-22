@@ -26,6 +26,10 @@ pub(crate) fn signed_words(hash: &mut blake3::Hasher, words: &[i32]) {
     hash_words(hash, words.iter().map(|word| word.to_le_bytes()));
 }
 
+pub(crate) fn unsigned_words(hash: &mut blake3::Hasher, words: &[u32]) {
+    hash_words(hash, words.iter().map(|word| word.to_le_bytes()));
+}
+
 fn hash_words<const WIDTH: usize>(
     hash: &mut blake3::Hasher,
     words: impl Iterator<Item = [u8; WIDTH]>,

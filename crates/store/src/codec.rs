@@ -35,6 +35,9 @@ const INTEGER_MAGIC: [u8; 8] = *b"RINRES02";
 const F32_WIDTH: usize = 4;
 const F32_KIND: u16 = 4;
 const F32_MAGIC: [u8; 8] = *b"RINRES03";
+const DISCOUNT_MAGIC: [u8; 8] = *b"RINRES04";
+const DISCOUNT_ROW_KIND: u16 = 5;
+const DISCOUNT_ROW_WIDTH: usize = ROW_WIDTH + size_of::<u32>();
 const NAMES: [&str; 3] = ["history-0000.bin", "rows-0000.bin", "regrets-0000.bin"];
 const LABELS: [&str; 3] = ["history", "rows", "regrets"];
 
@@ -83,7 +86,9 @@ impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0; HEADER_BYTES];
         let integer = self.kind == 3 && self.width == INTEGER_WIDTH as u32;
-        let (magic, version) = if self.kind == F32_KIND {
+        let (magic, version) = if self.kind == DISCOUNT_ROW_KIND {
+            (DISCOUNT_MAGIC, 4u16)
+        } else if self.kind == F32_KIND {
             (F32_MAGIC, 3u16)
         } else if integer {
             (INTEGER_MAGIC, 2u16)
@@ -108,6 +113,8 @@ impl Header {
             2
         } else if bytes[..8] == F32_MAGIC {
             3
+        } else if bytes[..8] == DISCOUNT_MAGIC {
+            4
         } else {
             return Err(CodecError::Invalid("resident segment magic"));
         };
@@ -129,6 +136,7 @@ impl Header {
             (1, 1..=3) => WIDTHS[usize::from(header.kind - 1)],
             (2, 3) => INTEGER_WIDTH,
             (3, F32_KIND) => F32_WIDTH,
+            (4, DISCOUNT_ROW_KIND) => DISCOUNT_ROW_WIDTH,
             _ => return Err(CodecError::Invalid("segment kind or numeric format")),
         };
         if header.generation == 0
@@ -184,11 +192,7 @@ impl Segment {
     }
 
     fn new(index: usize, count: usize, format: RegretFormat) -> Result<Self, CodecError> {
-        let width = if index == 2 {
-            format.stride()
-        } else {
-            WIDTHS[index]
-        } as u32;
+        let width = segment_width(index, format) as u32;
         let count = u64::try_from(count).map_err(|_| CodecError::Invalid("segment count"))?;
         let payload_bytes = count
             .checked_mul(u64::from(width))
@@ -208,8 +212,20 @@ impl Segment {
     }
 }
 
+fn segment_width(index: usize, format: RegretFormat) -> usize {
+    if index == 2 {
+        format.stride()
+    } else if index == 1 && format == RegretFormat::DiscountedF64 {
+        DISCOUNT_ROW_WIDTH
+    } else {
+        WIDTHS[index]
+    }
+}
+
 fn segment_kind(index: usize, format: RegretFormat) -> u16 {
-    if index == 2 && format == RegretFormat::F32 {
+    if index == 1 && format == RegretFormat::DiscountedF64 {
+        DISCOUNT_ROW_KIND
+    } else if index == 2 && format == RegretFormat::F32 {
         F32_KIND
     } else {
         index as u16 + 1
@@ -416,13 +432,19 @@ impl Manifest {
                 units_per_chip: metadata.units_per_chip,
             },
             (None, Some(_)) => RegretFormat::F32,
+            (None, None) if self.major == 4 => RegretFormat::DiscountedF64,
             (None, None) => RegretFormat::F64,
         }
     }
 
     pub fn validate(&self) -> Result<(), CodecError> {
         let valid_format = match (&self.integer_regrets, &self.f32_regrets) {
-            (None, None) => self.format == "resident-checkpoint-v1" && self.major == 1,
+            (None, None) => {
+                (self.format == "resident-checkpoint-v1" && self.major == 1)
+                    || (self.format == "resident-checkpoint-v4"
+                        && self.major == 4
+                        && u32::try_from(self.store_generation).is_ok())
+            }
             (Some(metadata), None) => {
                 self.format == "resident-checkpoint-v2"
                     && self.major == 2
@@ -482,11 +504,7 @@ impl Manifest {
             {
                 return Err(CodecError::Invalid("segment name, kind or checksum"));
             }
-            let expected_width = if index == 2 {
-                self.regret_format().stride()
-            } else {
-                WIDTHS[index]
-            };
+            let expected_width = segment_width(index, self.regret_format());
             if segment.width != expected_width as u32 {
                 return Err(CodecError::Invalid(
                     "segment width differs from regret format",
@@ -866,6 +884,43 @@ fn read_row(
     Ok((key, desc, actions))
 }
 
+fn validated_timestamp(stamp: u32, generation: u64) -> Result<u32, CodecError> {
+    if stamp == 0 || u64::from(stamp) > generation {
+        return Err(CodecError::Invalid("discount row timestamp"));
+    }
+    Ok(stamp)
+}
+
+fn read_timestamp(
+    reader: &mut SegmentReader,
+    manifest: &Manifest,
+) -> Result<Option<u32>, CodecError> {
+    if manifest.regret_format() == RegretFormat::DiscountedF64 {
+        Ok(Some(validated_timestamp(
+            u32::from_le_bytes(reader.bytes()?),
+            manifest.store_generation,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn verify_timestamp(
+    reader: &mut SegmentReader,
+    manifest: &Manifest,
+    store: &ResidentStore,
+    flat: usize,
+) -> Result<(), CodecError> {
+    let actual = read_timestamp(reader, manifest)?;
+    let expected = store.timestamps.as_ref().map(|stamps| stamps[flat]);
+    if actual != expected {
+        return Err(CodecError::Invalid(
+            "row timestamp differs from frozen store",
+        ));
+    }
+    Ok(())
+}
+
 fn admitted_scratch(store: &ResidentStore) -> Result<(), CodecError> {
     check(
         "other",
@@ -936,7 +991,13 @@ pub(crate) fn write_segments_in(
                 writer.bytes(&row_record(
                     entry,
                     &store.layout_at(flat, Descriptor::decode(entry.descriptor)?)?,
-                ))
+                ))?;
+                if let Some(timestamps) = &store.timestamps {
+                    writer.bytes(
+                        &validated_timestamp(timestamps[flat], store.generation)?.to_le_bytes(),
+                    )?;
+                }
+                Ok(())
             })
         },
     )?;
@@ -948,7 +1009,7 @@ pub(crate) fn write_segments_in(
         &mut boundary,
         |writer| {
             match store.payload.view(0..store.used) {
-                RegretView::F64(values) => {
+                RegretView::F64(values) | RegretView::DiscountedF64 { values, .. } => {
                     if baseline_persistence() {
                         for &regret in values {
                             if !regret.is_finite() {
@@ -1004,7 +1065,7 @@ pub(crate) fn write_segments_in(
         },
     )?;
     let integer_regrets = match store.regret_format() {
-        RegretFormat::F64 | RegretFormat::F32 => None,
+        RegretFormat::F64 | RegretFormat::DiscountedF64 | RegretFormat::F32 => None,
         RegretFormat::I32 { units_per_chip } => Some(IntegerRegretMetadata::new(units_per_chip)),
     };
     let f32_regrets = (store.regret_format() == RegretFormat::F32).then(F32RegretMetadata::new);
@@ -1012,6 +1073,7 @@ pub(crate) fn write_segments_in(
         RegretFormat::F64 => ("resident-checkpoint-v1", 1),
         RegretFormat::I32 { .. } => ("resident-checkpoint-v2", 2),
         RegretFormat::F32 => ("resident-checkpoint-v3", 3),
+        RegretFormat::DiscountedF64 => ("resident-checkpoint-v4", 4),
     };
     let manifest = Manifest {
         format: format.to_owned(),
@@ -1188,6 +1250,7 @@ fn verify_compact_preallocation(
         let mut cursor = 0;
         for _ in 0..rows.count {
             let (key, descriptor, _) = read_row(reader.bytes()?, manifest.namespace)?;
+            read_timestamp(reader, manifest)?;
             if descriptor.offset() != cursor || key.history() > history.count {
                 return Err(CodecError::Invalid("row record bounds"));
             }
@@ -1278,7 +1341,7 @@ pub(crate) fn verify_segments_with_digest_in(
                     {
                         return Err(CodecError::Invalid("row differs from frozen store"));
                     }
-                    Ok(())
+                    verify_timestamp(reader, manifest, store, flat)
                 },
             );
         }
@@ -1303,6 +1366,7 @@ pub(crate) fn verify_segments_with_digest_in(
             {
                 return Err(CodecError::Invalid("row differs from frozen store"));
             }
+            verify_timestamp(reader, manifest, store, flat)?;
         }
         if cursor != store.used {
             return Err(CodecError::Invalid("resident extent or row count"));
@@ -1311,7 +1375,7 @@ pub(crate) fn verify_segments_with_digest_in(
     })?;
     read_segment(dir, &manifest.segments[2], manifest.generation, |reader| {
         match store.payload.view(0..store.used) {
-            RegretView::F64(values) => {
+            RegretView::F64(values) | RegretView::DiscountedF64 { values, .. } => {
                 if written_digest.is_none() {
                     for &value in values {
                         if reader.bytes::<REGRET_WIDTH>()? != value.to_bits().to_le_bytes() {
@@ -1625,6 +1689,7 @@ fn reconstruct_segments(
         let mut path = [Edge::Action(0); 244];
         for _ in 0..manifest.segments[1].count {
             let (key, desc, actions) = read_row(reader.bytes()?, expected_namespace)?;
+            let timestamp = read_timestamp(reader, manifest)?;
             if desc.offset() != cursor {
                 return Err(CodecError::Invalid("nonmonotone or overlapping span"));
             }
@@ -1657,6 +1722,9 @@ fn reconstruct_segments(
                 .map_err(|_| CodecError::Invalid("row exceeds shard load ceiling"))?;
             let flat = store.flat_slot(probe.shard, slot);
             store.restore_layout(flat, desc, &actions[..desc.width()])?;
+            if let Some(timestamp) = timestamp {
+                store.timestamps.as_mut().expect("discount format")[flat] = timestamp;
+            }
             store.index.publish(Placement {
                 shard: probe.shard,
                 slot,
