@@ -1,5 +1,14 @@
 //! Visible-card lookup and public replay, independent of trainer state.
-use std::{mem::size_of, num::NonZeroU64, time::Instant};
+use std::{
+    mem::size_of,
+    num::NonZeroU64,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use rinnegan_abstraction::{
     CardIdentityError, CardInput, MenuError, MenuId,
@@ -15,7 +24,7 @@ use rinnegan_store::policy::{DecisionKey, LookupCategory, PathEdge, street_index
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::codec::{Blueprint, BlueprintError, RowMatch};
+use crate::codec::{Blueprint, BlueprintError, RowMatch, WorkerSession};
 
 /// The only private information accepted belongs to the current acting seat.
 /// Events carry the actual paid totals and board reveals for checked replay.
@@ -93,6 +102,14 @@ impl VisibleQuery {
             return Err(LookupError::Capacity);
         }
         let input = CardInput::new(self.street, self.hole_cards, &self.board)?;
+        let (state, path) = self.replay_public(rules)?;
+        Ok((state, path, input))
+    }
+
+    fn replay_public(
+        &self,
+        rules: &ValidatedRules,
+    ) -> Result<(PublicState, Vec<PathEdge>), LookupError> {
         let mut state = PublicState::new(rules)?;
         let mut path = Vec::new();
         path.try_reserve_exact(self.history.len())
@@ -143,7 +160,14 @@ impl VisibleQuery {
         if let Some(action) = off_tree {
             return Err(LookupError::OffTree(action));
         }
-        Ok((state, path, input))
+        Ok((state, path))
+    }
+
+    fn same_public_decision(&self, other: &Self) -> bool {
+        self.actor == other.actor
+            && self.street == other.street
+            && self.board == other.board
+            && self.history == other.history
     }
 }
 
@@ -212,41 +236,93 @@ impl Blueprint {
         rules: &ValidatedRules,
         model: &VerifiedArtifact,
     ) -> Result<Lookup, LookupError> {
-        self.check_environment(rules, model)?;
-        if self.query_scratch_bytes(query.history.len(), model)? > self.limits().scratch_bytes {
+        self.lookup_with_find(query, rules, model, |key| self.find(key))
+    }
+
+    fn check_query_capacity(
+        &self,
+        query: &VisibleQuery,
+        model: &VerifiedArtifact,
+    ) -> Result<(), LookupError> {
+        if query.history.len() > self.limits().max_path
+            || self.query_scratch_bytes(query.history.len(), model)? > self.limits().scratch_bytes
+        {
             return Err(LookupError::Capacity);
         }
+        Ok(())
+    }
+
+    fn lookup_with_find(
+        &self,
+        query: &VisibleQuery,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        find: impl FnMut(&DecisionKey) -> Result<RowMatch, BlueprintError>,
+    ) -> Result<Lookup, LookupError> {
+        self.check_environment(rules, model)?;
+        self.check_query_capacity(query, model)?;
         let (state, path, input) = query.replay(rules, self.limits().max_path)?;
         let menu = MenuId::SmallV1.generate(&state, query.actor)?;
-        let actions = menu.actions();
-        let (category, key, probabilities) = if menu.is_forced() {
+        self.lookup_prepared(
+            query,
+            path,
+            &input,
+            menu.actions(),
+            menu.is_forced(),
+            model,
+            find,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_prepared(
+        &self,
+        query: &VisibleQuery,
+        path: Vec<PathEdge>,
+        input: &CardInput,
+        actions: &[Action],
+        is_forced: bool,
+        model: &VerifiedArtifact,
+        mut find: impl FnMut(&DecisionKey) -> Result<RowMatch, BlueprintError>,
+    ) -> Result<Lookup, LookupError> {
+        let (category, key, probabilities) = if is_forced {
             forced(actions)?
         } else {
             let key = DecisionKey {
                 path,
                 street: query.street,
                 actor: query.actor,
-                bucket: model.assign(&input)?.bucket,
+                bucket: model.assign(input)?.bucket,
             };
-            let (category, probabilities) = self.classify(&key, actions)?;
+            let (category, probabilities) = Self::classify(find(&key)?, actions)?;
             (category, Some(key), probabilities)
         };
-        Ok(Lookup {
+        Ok(self.make_lookup(query, actions, category, key, probabilities))
+    }
+
+    fn make_lookup(
+        &self,
+        query: &VisibleQuery,
+        actions: &[Action],
+        category: LookupCategory,
+        key: Option<DecisionKey>,
+        probabilities: Vec<f64>,
+    ) -> Lookup {
+        Lookup {
             category,
             key,
             actions: actions.to_vec(),
             probabilities,
             street_policy_id: self.metadata().street_policy_ids[street_index(query.street)].clone(),
             blueprint_digest: self.digest().to_owned(),
-        })
+        }
     }
 
     fn classify(
-        &self,
-        key: &DecisionKey,
+        matched: RowMatch,
         actions: &[Action],
     ) -> Result<(LookupCategory, Vec<f64>), LookupError> {
-        Ok(match self.find(key)? {
+        Ok(match matched {
             RowMatch::Exact(row) => {
                 if row.actions != actions {
                     return Err(LookupError::Incompatible("regenerated action ordering"));
@@ -266,6 +342,496 @@ impl Blueprint {
             RowMatch::UnseenHistory => (LookupCategory::UnseenHistory, uniform(actions.len())),
         })
     }
+}
+
+pub const MAX_BATCH_QUERIES: usize = 128;
+
+impl Blueprint {
+    /// A bounded batch with one ordered result per request, including duplicates and errors.
+    pub fn lookup_batch(
+        &self,
+        queries: &[VisibleQuery],
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+    ) -> Result<Vec<Result<Lookup, LookupError>>, LookupError> {
+        if queries.len() > MAX_BATCH_QUERIES {
+            return Err(LookupError::Capacity);
+        }
+        self.worker()?.lookup_batch(queries, rules, model)
+    }
+}
+
+impl WorkerSession<'_> {
+    pub fn lookup(
+        &mut self,
+        query: &VisibleQuery,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+    ) -> Result<Lookup, LookupError> {
+        self.blueprint()
+            .lookup_with_find(query, rules, model, |key| self.find(key))
+    }
+
+    /// Keep a successful public replay for adjacent same-board range requests.
+    /// Private cards and model assignment are independently checked for every item.
+    pub fn lookup_batch(
+        &mut self,
+        queries: &[VisibleQuery],
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+    ) -> Result<Vec<Result<Lookup, LookupError>>, LookupError> {
+        if queries.len() > MAX_BATCH_QUERIES {
+            return Err(LookupError::Capacity);
+        }
+        if !queries.is_empty() {
+            replay_memory(self.blueprint(), model, 1, queries.len())?;
+        }
+        self.lookup_batch_reserved(queries, rules, model)
+    }
+
+    fn lookup_batch_reserved(
+        &mut self,
+        queries: &[VisibleQuery],
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+    ) -> Result<Vec<Result<Lookup, LookupError>>, LookupError> {
+        enum BatchItem<'a> {
+            Complete(Lookup),
+            Search(&'a VisibleQuery, Vec<Action>),
+        }
+        struct PublicReplay<'a> {
+            query: &'a VisibleQuery,
+            path: Vec<PathEdge>,
+            actions: Vec<Action>,
+            forced: bool,
+        }
+        let blueprint = self.blueprint();
+        let mut prepared = Vec::new();
+        let mut keys = Vec::new();
+        prepared
+            .try_reserve_exact(queries.len())
+            .map_err(|_| LookupError::Capacity)?;
+        keys.try_reserve_exact(queries.len())
+            .map_err(|_| LookupError::Capacity)?;
+        let mut public: Option<PublicReplay<'_>> = None;
+        for query in queries {
+            prepared.push((|| {
+                blueprint.check_environment(rules, model)?;
+                blueprint.check_query_capacity(query, model)?;
+                let input = CardInput::new(query.street, query.hole_cards, &query.board)?;
+                if public
+                    .as_ref()
+                    .is_none_or(|previous| !query.same_public_decision(previous.query))
+                {
+                    let (state, path) = query.replay_public(rules)?;
+                    let menu = MenuId::SmallV1.generate(&state, query.actor)?;
+                    public = Some(PublicReplay {
+                        query,
+                        path,
+                        actions: menu.actions().to_vec(),
+                        forced: menu.is_forced(),
+                    });
+                }
+                let public = public
+                    .as_ref()
+                    .ok_or(LookupError::Invalid("missing prepared public query"))?;
+                if public.forced {
+                    let (category, key, probabilities) = forced(&public.actions)?;
+                    return Ok(BatchItem::Complete(blueprint.make_lookup(
+                        query,
+                        &public.actions,
+                        category,
+                        key,
+                        probabilities,
+                    )));
+                }
+                let key = DecisionKey {
+                    path: public.path.clone(),
+                    street: query.street,
+                    actor: query.actor,
+                    bucket: model.assign(&input)?.bucket,
+                };
+                keys.push(key);
+                Ok(BatchItem::Search(query, public.actions.clone()))
+            })());
+        }
+        let found = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.find_batch(&keys)?
+        };
+        let mut matches = found.into_iter().zip(keys);
+        prepared
+            .into_iter()
+            .map(|item| match item {
+                Ok(BatchItem::Complete(lookup)) => Ok(Ok(lookup)),
+                Ok(BatchItem::Search(query, actions)) => {
+                    let (matched, key) = matches
+                        .next()
+                        .ok_or(LookupError::Invalid("missing batched search result"))?;
+                    Ok((|| {
+                        let (category, probabilities) = Blueprint::classify(matched?, &actions)?;
+                        Ok(blueprint.make_lookup(
+                            query,
+                            &actions,
+                            category,
+                            Some(key),
+                            probabilities,
+                        ))
+                    })())
+                }
+                Err(error) => Ok(Err(error)),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ReplayWorkerStats {
+    pub requests: usize,
+    pub service_seconds: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplayMemory {
+    pub model_bytes: usize,
+    pub query_scratch_bytes: usize,
+    pub batch_buffer_bytes: usize,
+    pub reserved_bytes: usize,
+}
+
+/// Reserve the maximum live replay scratch and bounded input/key/result window.
+/// Runtime readers also enforce the remaining configured aggregate budget.
+pub fn replay_memory(
+    blueprint: &Blueprint,
+    model: &VerifiedArtifact,
+    workers: usize,
+    batch_size: usize,
+) -> Result<ReplayMemory, LookupError> {
+    if !(1..=32).contains(&workers) || !(1..=MAX_BATCH_QUERIES).contains(&batch_size) {
+        return Err(LookupError::Capacity);
+    }
+    let query_scratch_bytes = blueprint
+        .query_scratch_bytes(blueprint.limits().max_path, model)?
+        .min(blueprint.limits().scratch_bytes)
+        .checked_mul(workers)
+        .ok_or(LookupError::Capacity)?;
+    // Account for allocator slack, the visible history, the prepared search key,
+    // grouped row probes, and ordered results until the window is consumed.
+    let per_item = blueprint
+        .limits()
+        .max_path
+        .checked_mul(4 * (size_of::<PublicEvent>() + 5 * size_of::<Card>() + size_of::<PathEdge>()))
+        .and_then(|bytes| bytes.checked_add(4096))
+        .ok_or(LookupError::Capacity)?;
+    let batch_buffer_bytes = per_item
+        .checked_mul(workers)
+        .and_then(|bytes| bytes.checked_mul(batch_size))
+        .ok_or(LookupError::Capacity)?;
+    let model_bytes = model.model_bytes();
+    let reserved_bytes = model_bytes
+        .checked_add(query_scratch_bytes)
+        .and_then(|bytes| bytes.checked_add(batch_buffer_bytes))
+        .ok_or(LookupError::Capacity)?;
+    if blueprint
+        .runtime_headroom_bytes()?
+        .is_some_and(|available| reserved_bytes > available)
+    {
+        return Err(LookupError::Capacity);
+    }
+    Ok(ReplayMemory {
+        model_bytes,
+        query_scratch_bytes,
+        batch_buffer_bytes,
+        reserved_bytes,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplayStats {
+    pub workers: Vec<ReplayWorkerStats>,
+    pub memory: ReplayMemory,
+    /// Sum of dispatch-to-completion intervals; excludes corpus parsing and output hashing.
+    pub elapsed_seconds: f64,
+}
+
+#[derive(Default)]
+struct StartGate {
+    state: Mutex<Option<bool>>,
+    changed: Condvar,
+}
+
+impl StartGate {
+    fn set(&self, run: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_none() {
+            *state = Some(run);
+            self.changed.notify_all();
+        }
+    }
+    fn wait(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .changed
+            .wait_while(state, |state| state.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state == Some(true)
+    }
+}
+
+struct StartSignal(Arc<StartGate>);
+impl Drop for StartSignal {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+enum ReplayRequest {
+    Query(VisibleQuery),
+    Complete(Result<Lookup, LookupError>),
+}
+
+struct ReplayWork {
+    queries: Vec<ReplayRequest>,
+    queued_at: Vec<Instant>,
+    start: Arc<StartGate>,
+}
+
+struct ReplayCompletion {
+    results: Vec<Result<Lookup, LookupError>>,
+    latency_ns: Vec<u64>,
+    service: Duration,
+}
+
+type ReplayLane = (
+    SyncSender<ReplayWork>,
+    Receiver<Result<ReplayCompletion, LookupError>>,
+);
+
+fn run_replay_requests(
+    session: &mut WorkerSession<'_>,
+    requests: Vec<ReplayRequest>,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+) -> Result<Vec<Result<Lookup, LookupError>>, LookupError> {
+    let mut queries = Vec::with_capacity(requests.len());
+    let slots: Vec<_> = requests
+        .into_iter()
+        .map(|request| match request {
+            ReplayRequest::Query(query) => {
+                queries.push(query);
+                None
+            }
+            ReplayRequest::Complete(result) => Some(result),
+        })
+        .collect();
+    let mut results = match queries.as_slice() {
+        [] => Vec::new(),
+        [query] => vec![session.lookup(query, rules, model)],
+        _ => session.lookup_batch_reserved(&queries, rules, model)?,
+    }
+    .into_iter();
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.or_else(|| results.next())
+                .ok_or(LookupError::Invalid("missing replay result"))
+        })
+        .collect()
+}
+
+fn queue_request(
+    blueprint: &Blueprint,
+    mut query: VisibleQuery,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+) -> ReplayRequest {
+    // Oversized malformed histories must not accumulate in the bounded worker window.
+    // Evaluate them immediately through the scalar path to preserve error precedence.
+    if query.history.len() > blueprint.limits().max_path
+        || query.board.len() > 5
+        || query.history.iter().any(|event| match event {
+            PublicEvent::Reveal { board, .. } => board.len() > 5,
+            PublicEvent::Settlement { .. } => true,
+            PublicEvent::Action(_) => false,
+        })
+    {
+        return ReplayRequest::Complete(blueprint.lookup(&query, rules, model));
+    }
+    if query.history.capacity() > 2 * query.history.len() {
+        query.history.shrink_to_fit();
+    }
+    if query.board.capacity() > 2 * query.board.len() {
+        query.board.shrink_to_fit();
+    }
+    for event in &mut query.history {
+        if let PublicEvent::Reveal { board, .. } = event
+            && board.capacity() > 2 * board.len()
+        {
+            board.shrink_to_fit();
+        }
+    }
+    ReplayRequest::Query(query)
+}
+
+/// Stream bounded windows of work through persistent sessions. The source invokes
+/// `submit` in its input order. The sink receives that same order, including
+/// individual failures and duplicates. Each full window contains one batch per lane.
+pub fn replay_stream<E: From<LookupError>>(
+    blueprint: &Blueprint,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+    workers: usize,
+    batch_size: usize,
+    source: impl FnOnce(&mut dyn FnMut(VisibleQuery) -> Result<(), E>) -> Result<(), E>,
+    mut visit: impl FnMut(usize, Result<Lookup, LookupError>, u64) -> Result<(), E>,
+) -> Result<ReplayStats, E> {
+    if !(1..=32).contains(&workers) || ![1, 8, 32, 128].contains(&batch_size) {
+        return Err(LookupError::Capacity.into());
+    }
+    let memory = replay_memory(blueprint, model, workers, batch_size)?;
+    let mut sessions = Vec::new();
+    for _ in 0..workers {
+        sessions.push(blueprint.worker().map_err(LookupError::from)?);
+    }
+    thread::scope(|scope| {
+        let mut lanes: Vec<ReplayLane> = Vec::new();
+        let mut handles = Vec::new();
+        for (lane, mut session) in sessions.into_iter().enumerate() {
+            let (send, receive) = mpsc::sync_channel::<ReplayWork>(0);
+            let (reply, result) = mpsc::sync_channel(1);
+            let handle = thread::Builder::new()
+                .name(format!("blueprint-query-{lane}"))
+                .stack_size(crate::codec::WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    while let Ok(work) = receive.recv() {
+                        if !work.start.wait() {
+                            continue;
+                        }
+                        let before = Instant::now();
+                        let results = run_replay_requests(&mut session, work.queries, rules, model);
+                        let service = before.elapsed();
+                        let completed = Instant::now();
+                        let latency_ns = work
+                            .queued_at
+                            .iter()
+                            .map(|queued| {
+                                completed
+                                    .duration_since(*queued)
+                                    .as_nanos()
+                                    .min(u128::from(u64::MAX))
+                                    as u64
+                            })
+                            .collect();
+                        if reply
+                            .send(results.map(|results| ReplayCompletion {
+                                results,
+                                latency_ns,
+                                service,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|error| LookupError::Blueprint(BlueprintError::Io(error)))?;
+            lanes.push((send, result));
+            handles.push(handle);
+        }
+        let mut stats = ReplayStats {
+            workers: (0..workers).map(|_| ReplayWorkerStats::default()).collect(),
+            elapsed_seconds: 0.0,
+            memory,
+        };
+        let disconnected = || LookupError::Invalid("query worker disconnected");
+        let mut request_id = 0;
+        let mut pending = Vec::with_capacity(workers * batch_size);
+        let mut flush = |pending: &mut Vec<(ReplayRequest, Instant)>| -> Result<(), E> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let used = pending.len().div_ceil(batch_size);
+            let signal = StartSignal(Arc::new(StartGate::default()));
+            let started = Instant::now();
+            let mut work = pending.drain(..);
+            for (sender, _) in lanes.iter().take(used) {
+                let (queries, queued_at) = work.by_ref().take(batch_size).unzip();
+                sender
+                    .send(ReplayWork {
+                        queries,
+                        queued_at,
+                        start: signal.0.clone(),
+                    })
+                    .map_err(|_| disconnected())?;
+            }
+            signal.0.set(true);
+            let mut completed = Vec::with_capacity(used);
+            for (_, receiver) in lanes.iter().take(used) {
+                completed.push(receiver.recv().map_err(|_| disconnected())??);
+            }
+            stats.elapsed_seconds += started.elapsed().as_secs_f64();
+            for (lane, batch) in completed.into_iter().enumerate() {
+                stats.workers[lane].requests += batch.results.len();
+                stats.workers[lane].service_seconds += batch.service.as_secs_f64();
+                for (result, latency) in batch.results.into_iter().zip(batch.latency_ns) {
+                    visit(request_id, result, latency)?;
+                    request_id += 1;
+                }
+            }
+            Ok(())
+        };
+        let result = source(&mut |query| {
+            let submitted = Instant::now();
+            pending.push((queue_request(blueprint, query, rules, model), submitted));
+            if pending.len() == workers * batch_size {
+                flush(&mut pending)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| flush(&mut pending));
+        drop(lanes);
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| LookupError::Invalid("query worker panic"))?;
+        }
+        result?;
+        Ok(stats)
+    })
+}
+
+/// Ordered result replay over an existing slice without retaining another corpus.
+pub fn replay_parallel(
+    blueprint: &Blueprint,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+    queries: &[VisibleQuery],
+    workers: usize,
+    batch_size: usize,
+    mut visit: impl FnMut(usize, Result<Lookup, LookupError>) -> Result<(), LookupError>,
+) -> Result<(), LookupError> {
+    replay_stream(
+        blueprint,
+        rules,
+        model,
+        workers,
+        batch_size,
+        |submit| {
+            for query in queries {
+                submit(query.clone())?;
+            }
+            Ok(())
+        },
+        |id, result, _| visit(id, result),
+    )?;
+    Ok(())
 }
 
 /// Fully replayable receipt for one hand. Only the simulator owns the deal.
@@ -393,7 +959,7 @@ pub struct CoverageCounts {
 }
 
 impl CoverageCounts {
-    fn record(&mut self, result: &Result<Lookup, LookupError>) {
+    pub fn record(&mut self, result: &Result<Lookup, LookupError>) {
         self.attempts += 1;
         match result {
             Ok(lookup) => match lookup.category {
@@ -537,7 +1103,7 @@ pub fn benchmark(
     let indexed = profile(timed_queries, |i| {
         let lookup = &warmup[i % warmup.len()];
         if let Some(key) = &lookup.key {
-            std::hint::black_box(blueprint.classify(key, &lookup.actions)?);
+            std::hint::black_box(Blueprint::classify(blueprint.find(key)?, &lookup.actions)?);
         }
         Ok(())
     })?;

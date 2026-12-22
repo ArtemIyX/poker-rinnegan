@@ -9,7 +9,10 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rinnegan_abstraction::artifact::{ArtifactSpec, VerifiedArtifact};
 use rinnegan_arena::{
-    codec::{Blueprint, Encoding, IndexLayout, ReaderLimits, ReaderOptions},
+    codec::{
+        Blueprint, CacheStrategy, Encoding, IndexLayout, ReaderLimits, ReaderOptions,
+        RuntimeBackend, RuntimeOptions,
+    },
     export::{ExportOptions, audit, export},
     lookup::{VisibleQuery, benchmark, generate_corpus, play_detached, report_coverage},
 };
@@ -20,6 +23,7 @@ mod compact_benchmark;
 mod coverage_commands;
 mod occupancy_commands;
 mod paired_commands;
+mod runtime_query_benchmark;
 
 #[derive(Parser)]
 #[command(about = "Independent read-only blueprint inference and verification")]
@@ -62,6 +66,38 @@ impl From<WireIndexLayout> for IndexLayout {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum WireRuntimeBackend {
+    File,
+    Resident,
+    Mapped,
+}
+impl From<WireRuntimeBackend> for RuntimeBackend {
+    fn from(value: WireRuntimeBackend) -> Self {
+        match value {
+            WireRuntimeBackend::File => Self::File,
+            WireRuntimeBackend::Resident => Self::Resident,
+            WireRuntimeBackend::Mapped => Self::Mapped,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WireCacheStrategy {
+    LinearFifo,
+    WorkerLocal,
+    ShardedShared,
+}
+impl From<WireCacheStrategy> for CacheStrategy {
+    fn from(value: WireCacheStrategy) -> Self {
+        match value {
+            WireCacheStrategy::LinearFifo => Self::LinearFifo,
+            WireCacheStrategy::WorkerLocal => Self::WorkerLocal,
+            WireCacheStrategy::ShardedShared => Self::ShardedShared,
+        }
+    }
+}
+
 #[derive(Args, Clone)]
 struct OpenArgs {
     #[arg(long)]
@@ -82,10 +118,24 @@ struct OpenArgs {
     block_rows: usize,
     #[arg(long, default_value_t = 0)]
     cache_mib: usize,
+    #[arg(long, value_enum)]
+    runtime_backend: Option<WireRuntimeBackend>,
+    #[arg(long, value_enum)]
+    cache_strategy: Option<WireCacheStrategy>,
+    #[arg(long)]
+    workers: Option<usize>,
+    #[arg(long)]
+    runtime_memory_bytes: Option<usize>,
+    #[arg(long)]
+    profile_locks: bool,
 }
 
 impl OpenArgs {
     fn open(&self) -> Result<Blueprint, Box<dyn Error>> {
+        self.open_for_workers(1)
+    }
+
+    fn open_for_workers(&self, default_workers: usize) -> Result<Blueprint, Box<dyn Error>> {
         let mut limits = ReaderLimits::default();
         if let Some(value) = self.max_file_bytes {
             limits.max_file_bytes = value;
@@ -102,15 +152,38 @@ impl OpenArgs {
         if let Some(value) = self.scratch_bytes {
             limits.scratch_bytes = value;
         }
-        Ok(Blueprint::open_with_options(
+        let reader = ReaderOptions {
+            layout: self.index_layout.into(),
+            block_rows: self.block_rows,
+            cache_mib: self.cache_mib,
+        };
+        if self.runtime_backend.is_none()
+            && self.cache_strategy.is_none()
+            && self.runtime_memory_bytes.is_none()
+        {
+            let blueprint = Blueprint::open_with_options(&self.blueprint, limits, reader)?;
+            blueprint.set_lock_profiling(self.profile_locks);
+            return Ok(blueprint);
+        }
+        let blueprint = Blueprint::open_runtime(
             &self.blueprint,
             limits,
-            ReaderOptions {
-                layout: self.index_layout.into(),
-                block_rows: self.block_rows,
-                cache_mib: self.cache_mib,
+            RuntimeOptions {
+                reader,
+                backend: self
+                    .runtime_backend
+                    .unwrap_or(WireRuntimeBackend::File)
+                    .into(),
+                cache_strategy: self
+                    .cache_strategy
+                    .unwrap_or(WireCacheStrategy::LinearFifo)
+                    .into(),
+                workers: self.workers.unwrap_or(default_workers),
+                memory_bytes: self.runtime_memory_bytes.unwrap_or(448 * 1024 * 1024),
             },
-        )?)
+        )?;
+        blueprint.set_lock_profiling(self.profile_locks);
+        Ok(blueprint)
     }
 }
 
@@ -136,6 +209,10 @@ impl Environment {
             [12, 12, 12] => (10_000, 2_000),
             _ => return Err("unsupported card artifact profile".into()),
         };
+        let model_budget = blueprint
+            .runtime_headroom_bytes()?
+            .unwrap_or(blueprint.limits().card_model_bytes)
+            .min(blueprint.limits().card_model_bytes);
         let model = VerifiedArtifact::load(
             &self.model,
             ArtifactSpec {
@@ -143,7 +220,7 @@ impl Environment {
                 buckets,
                 training_count,
                 held_out_count,
-                card_budget_bytes: blueprint.limits().card_model_bytes,
+                card_budget_bytes: model_budget,
             },
         )?;
         Ok((blueprint, rules, model))
@@ -194,7 +271,14 @@ enum Command {
         open: OpenArgs,
         #[arg(long, default_value_t = 10000)]
         queries: usize,
+        #[arg(long, value_enum, default_value = "original")]
+        trace: compact_benchmark::Trace,
+        #[arg(long, default_value_t = 1)]
+        batch_size: usize,
+        #[arg(long)]
+        skip_scan: bool,
     },
+    RuntimeQueryBenchmark(runtime_query_benchmark::Args),
     /// Check every key, ordered action and raw f32 probability bit.
     ComparePolicy {
         #[command(flatten)]
@@ -318,15 +402,29 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 buffer_bytes,
             },
         )?),
-        Command::CompactIndexBenchmark { open, queries } => {
+        Command::CompactIndexBenchmark {
+            open,
+            queries,
+            trace,
+            batch_size,
+            skip_scan,
+        } => {
             let started = Instant::now();
-            let b = open.open()?;
+            let workers = open.workers.unwrap_or(4);
+            let b = open.open_for_workers(workers)?;
             emit(&compact_benchmark::benchmark(
                 &b,
                 started.elapsed(),
-                queries,
+                compact_benchmark::BenchmarkOptions {
+                    queries,
+                    workers,
+                    batch_size,
+                    trace,
+                    scan: !skip_scan,
+                },
             )?)
         }
+        Command::RuntimeQueryBenchmark(args) => runtime_query_benchmark::run(&args),
         Command::Inspect(open) => {
             let start = Instant::now();
             let blueprint = open.open()?;

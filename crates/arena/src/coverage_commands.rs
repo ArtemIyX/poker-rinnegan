@@ -278,7 +278,7 @@ where
     }
 }
 
-fn read_phase22(
+pub(crate) fn read_phase22(
     path: &Path,
     record: impl FnMut(VisibleQuery) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
