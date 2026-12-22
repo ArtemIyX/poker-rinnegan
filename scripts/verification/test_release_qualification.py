@@ -1,0 +1,60 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import release_qualification as release
+
+
+class ReleaseQualificationTests(unittest.TestCase):
+    def test_receipt_is_immutable(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "receipt.json"
+            release.publish(path, {"first": True})
+            with self.assertRaises(FileExistsError):
+                release.publish(path, {"first": False})
+            self.assertEqual(release.read(path), {"first": True})
+
+    def test_host_refusal_stops_new_launch_and_reuses_receipt(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            executable = root / "rinnegan.exe"
+            config = root / "config.toml"
+            executable.write_bytes(b"fixture executable")
+            config.write_text("fixture")
+
+            def blocked_job(arguments, cwd, env, log, **kwargs):
+                log.write_text("HOST_LIMIT: measured headroom insufficient")
+                return {"exit": 3, "elapsed_seconds": 0.1, "job_verified": True}
+
+            with (patch.object(release, "run_job", side_effect=blocked_job) as launch,
+                  patch.object(release.shutil, "disk_usage", return_value=type("Disk", (), {"free": 100 << 30})()),
+                  patch.object(release.progression, "physical_available", return_value=41 << 30)):
+                driver = release.Driver(root, executable, config)
+                self.assertFalse(driver.doctor("doctor"))
+                self.assertFalse(driver.doctor("doctor"))
+                with self.assertRaisesRegex(RuntimeError, "suspended"):
+                    driver.doctor("next")
+                launch.assert_called_once()
+                path = root / "commands/doctor.log"
+                path.write_text("changed")
+                with self.assertRaises(RuntimeError):
+                    driver.doctor("doctor")
+
+    def test_interrupted_command_is_not_replayed(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            executable = root / "rinnegan.exe"
+            config = root / "config.toml"
+            executable.write_bytes(b"fixture executable")
+            config.write_text("fixture")
+            driver = release.Driver(root, executable, config)
+            release.publish(driver.commands / "doctor.started.json", {"interrupted": True})
+            with patch.object(release, "run_job") as launch:
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    driver.doctor("doctor")
+                launch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

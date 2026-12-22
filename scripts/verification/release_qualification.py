@@ -1,0 +1,446 @@
+"""Phase 24 certified training and recovery driver.
+
+A completed command receipt is reusable only with the same arguments and executable.
+An interrupted command is left for operator inspection; it is never silently replayed.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+
+import local12_qualification as local12
+import paired_progression as progression
+import verify as v
+from job_launcher import run_job
+
+ROOT = v.ROOT
+CONTRACT_PATH = ROOT / "docs/decisions/release-qualification-v1.json"
+CONTRACT = json.loads(CONTRACT_PATH.read_bytes())
+BUDGET = CONTRACT["budgets"]
+ARCHIVE = CONTRACT["archive"]
+EPOCH = CONTRACT["epoch_passes"]
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def publish(path, value):
+    """Publish a complete immutable receipt via a same-directory hard link."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write((json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.link(temporary, path)
+    finally:
+        temporary.unlink()
+
+
+def verify_file(path, digest):
+    v.require_matching(v.sha256(path), digest, str(path))
+
+
+def copy_verified(source, destination, expected):
+    verify_file(source, expected)
+    if destination.exists():
+        verify_file(destination, expected)
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    verify_file(destination, expected)
+
+
+def stage(out):
+    """Reconstruct the predecessor and independently stage the certified input."""
+    entry = next(item for item in read(ROOT / "target/verification/m16-5/progression/inventory.json")
+                 if item["label"] == "earlier-R1-17")
+    progression.verify_archive(entry)
+    original = ROOT / entry["run"]
+    source = ROOT / "target/verification/m14-qualification-final/primary-R1-17-1-current.f32.bin"
+    reference = ROOT / "target/verification/m15/qualification/primary-R1-17-1-f32.blueprint"
+    predecessor = out / "protected-predecessor"
+    fixture = out / "control"
+    model = fixture / "data/cards/local12"
+    for name, digest in ARCHIVE["model_components"].items():
+        copy_verified(original / "cards" / name, model / name, digest)
+    config = fixture / "configs/local12-release.toml"
+    copy_verified(ROOT / "configs/local12-release.toml", config,
+                  v.sha256(ROOT / "configs/local12-release.toml"))
+    rules = ROOT / "configs/rules/sixmax-v1.toml"
+    copy_verified(rules, fixture / "configs/rules/sixmax-v1.toml", v.sha256(rules))
+
+    copy_verified(source, predecessor / "source.f32.bin", ARCHIVE["source_sha256"])
+    reference_entry = next(item for item in read(ROOT / "target/verification/m15/qualification/blueprint-inventory.json")
+                           if item["label"] == "primary-R1-17-1-f32")
+    copy_verified(reference, predecessor / "reference.blueprint", reference_entry["sha256"])
+    archived_exe = ROOT / "target/verification/m14-platform/rinnegan-windows.exe"
+    if not archived_exe.is_file() or v.sha256(archived_exe) != ARCHIVE["trainer_sha256"]:
+        matches = [path for path in (ROOT / "target/verification").glob("m14*/**/rinnegan*.exe")
+                   if v.sha256(path) == ARCHIVE["trainer_sha256"]]
+        if not matches:
+            raise RuntimeError("verified Phase 21 executable absent")
+        archived_exe = matches[0]
+    copy_verified(archived_exe, predecessor / "rinnegan.exe", ARCHIVE["trainer_sha256"])
+    preserved = predecessor / "run"
+    if not preserved.exists():
+        local12.copy_run(original, preserved)
+    v.require_matching(v.inventory(preserved), entry["archive_sha256"], "protected predecessor")
+    verify_file(preserved / "checkpoints/gen-000006/manifest.json", ARCHIVE["terminal_manifest_sha256"])
+    copy_verified(ROOT / entry["config"], predecessor / "configs/local12-pilot.toml",
+                  entry["config_sha256"])
+    for name, digest in ARCHIVE["model_components"].items():
+        copy_verified(original / "cards" / name, predecessor / "data/cards/local12" / name, digest)
+    copy_verified(rules, predecessor / "configs/rules/sixmax-v1.toml", v.sha256(rules))
+    record = {"files": v.inventory(predecessor), "candidate_model": v.inventory(model),
+              "config_sha256": v.sha256(config), "archive_manifest_sha256": ARCHIVE["terminal_manifest_sha256"]}
+    extent = sum(path.stat().st_size for path in out.rglob("*") if path.is_file())
+    if extent > BUDGET["evidence_staging_bytes"]:
+        raise RuntimeError("evidence and staging budget exceeded")
+    receipt = out / "staging.json"
+    if receipt.exists():
+        v.require_matching(read(receipt), record, "staging receipt")
+    else:
+        publish(receipt, record)
+    return config, fixture / "runs/local12-release-seed17", predecessor
+
+
+class Driver:
+    def __init__(self, out, executable, config):
+        self.out = out
+        self.executable = executable
+        self.config = config
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("RINNEGAN_")}
+        self.commands = out / "commands"
+        self.commands.mkdir(exist_ok=True)
+        self.blocked = None
+        self.identity = v.sha256(executable)
+
+    def usage(self):
+        receipts = [read(path) for path in self.commands.glob("*.receipt.json")]
+        elapsed = sum(item["command"]["elapsed_seconds"] for item in receipts
+                      if item["budgeted"])
+        writes = sum(item["command"].get("application_write_bytes") or 0
+                     for item in receipts if item["budgeted"])
+        return elapsed, writes
+
+    def command(self, label, args, *, executable=None, budgeted=False, telemetry=False,
+                expected_stop=None):
+        exe = executable or self.executable
+        argv = [str(exe), *map(str, args)]
+        path = self.commands / (label + ".receipt.json")
+        log = self.commands / (label + ".log")
+        begin = self.commands / (label + ".started.json")
+        inputs = {"argv": argv, "executable_sha256": v.sha256(exe),
+                  "config_sha256": v.sha256(self.config), "budgeted": budgeted}
+        if path.exists():
+            receipt = read(path)
+            for key, value in inputs.items():
+                v.require_matching(receipt[key], value, label + " " + key)
+            verify_file(log, receipt["log_sha256"])
+            if receipt["state"].get("code") == "HOST_LIMIT":
+                self.blocked = receipt
+            return receipt
+        if begin.exists():
+            raise RuntimeError(f"interrupted command {label}; inspect its durable boundary")
+        if self.blocked is not None:
+            raise RuntimeError("trainer launch suspended after HOST_LIMIT")
+        elapsed, writes = self.usage()
+        if budgeted and (elapsed >= BUDGET["training_recovery_export_seconds"]
+                         or writes >= BUDGET["application_writes_bytes"]):
+            raise RuntimeError("qualification budget exhausted")
+        if shutil.disk_usage(self.out).free < BUDGET["free_disk_floor_bytes"]:
+            raise RuntimeError("disk floor refusal")
+        if sum(path.stat().st_size for path in self.out.rglob("*") if path.is_file()) > BUDGET["evidence_staging_bytes"]:
+            raise RuntimeError("evidence and staging budget exhausted")
+        env = self.env.copy()
+        if telemetry:
+            env["RINNEGAN_TELEMETRY_FILE"] = str(self.commands / (label + ".telemetry.jsonl"))
+        publish(begin, inputs)
+        options = {}
+        if expected_stop is not None:
+            options["stop_file"] = expected_stop
+            options["stop_after_seconds"] = 1.0
+        if budgeted:
+            options["deadline"] = time.monotonic() + max(1, BUDGET["training_recovery_export_seconds"] - elapsed)
+        command = run_job(argv, self.config.parent.parent, env, log, **options)
+        output = log.read_text(encoding="utf-8", errors="replace")
+        try:
+            state = json.loads(output[output.index("{"):])
+        except (ValueError, json.JSONDecodeError):
+            state = {"status": "rejected", "message": output.strip()}
+            if output.startswith("HOST_LIMIT") or command.get("launch_error"):
+                state["code"] = "HOST_LIMIT"
+            elif command.get("timed_out"):
+                state["code"] = "WALL_LIMIT"
+        receipt = dict(inputs, command=command, state=state, log_sha256=v.sha256(log),
+                       physical_available_bytes=progression.physical_available())
+        publish(path, receipt)
+        if state.get("code") == "HOST_LIMIT":
+            self.blocked = receipt
+        return receipt
+
+    def doctor(self, label, *, executable=None, config=None):
+        receipt = self.command(label, ["doctor", "--config", config or self.config],
+                               executable=executable)
+        command, state = receipt["command"], receipt["state"]
+        if command["exit"] != 0:
+            return False
+        if os.name == "nt":
+            v.require_matching(command["job_verified"], True, "certified job enforcement")
+            v.require_matching(command["job_limit_bytes"], BUDGET["environment_bytes"], "job cap")
+        v.require_matching(state["resident_geometry"]["certified"], True, "certified geometry")
+        v.require_matching(state["ledger"]["internal_bytes"], BUDGET["trainer_internal_bytes"],
+                           "internal capacity")
+        return True
+
+    def resume(self, label, run, start, target, *, executable=None, config=None,
+               stop_file=None, expected_failure=False):
+        if not self.doctor(label + "-doctor", executable=executable, config=config):
+            return None
+        args = ["resume", "--run", run, "--additional-epochs", (target - start) // EPOCH]
+        if stop_file is not None:
+            args.extend(["--stop-file", stop_file])
+        receipt = self.command(label, args, executable=executable, budgeted=True,
+                               telemetry=executable is None, expected_stop=stop_file)
+        if expected_failure:
+            if receipt["command"]["exit"] == 0:
+                raise RuntimeError("invalid generation pair restored unexpectedly")
+            return receipt
+        if receipt["command"]["exit"] != 0:
+            return None
+        state = receipt["state"]
+        if stop_file is None:
+            local12.Qualification.boundary(state, receipt["command"], target, EPOCH)
+        else:
+            if not start < state["last_durable_pass"] < target or not state["cooperative_stop"]:
+                raise RuntimeError("cooperative stop did not publish an intermediate boundary")
+        return state
+
+    def export(self, label, run, boundary, *, executable=None, config=None):
+        if not self.doctor(label + "-doctor", executable=executable, config=config):
+            return None
+        path = self.out / (label + ".f32.bin")
+        result = self.command(label, ["export", "--run", run, "--output", path],
+                              executable=executable, budgeted=True)
+        if result["command"]["exit"] != 0:
+            return None
+        v.require_matching(result["state"]["next_pass"], boundary, "export boundary")
+        return path
+
+
+def clone(source, destination):
+    before = v.inventory(source)
+    if not destination.exists():
+        local12.copy_run(source, destination)
+        v.require_matching(v.inventory(destination), before, "independent copied run")
+    return destination
+
+
+def state_match(actual, expected):
+    for key in ["logical_digest", "native_state_digest", "next_pass", "seat_passes",
+                "trainer_generation", "committed_epoch"]:
+        v.require_matching(actual[key], expected[key], "recovery " + key)
+
+
+def corrupt(path):
+    """Flip a single byte in a disposable segment, idempotently."""
+    marker = path.with_suffix(path.suffix + ".corruption.json")
+    if marker.exists():
+        verify_file(path, read(marker)["after"])
+        return
+    before = v.sha256(path)
+    with path.open("r+b") as stream:
+        stream.seek(80)
+        value = stream.read(1)
+        if not value:
+            raise RuntimeError("segment too small for corruption drill")
+        stream.seek(80)
+        stream.write(bytes([value[0] ^ 1]))
+        stream.flush()
+        os.fsync(stream.fileno())
+    publish(marker, {"before": before, "after": v.sha256(path)})
+
+
+def recover(driver, protected, control, candidate_source):
+    start, end = 96000, CONTRACT["initial_stop"]
+    base = driver.out / "recovery"
+    base.mkdir(exist_ok=True)
+    old, new = sorted((protected / "checkpoints").glob("gen-*"))
+    previous_manifest = read(old / "manifest.json")
+    newest_manifest = read(new / "manifest.json")
+    v.require_matching(previous_manifest["next_pass"], start, "previous checkpoint")
+    v.require_matching(newest_manifest["next_pass"], end, "final checkpoint")
+    previous_pointer = (f"resident-current-v1\n{old.name}\n"
+                        f"{newest_manifest['parent']['manifest_digest']}\n").encode()
+    for drill in CONTRACT["recovery_drills"]:
+        branch = clone(protected, base / drill)
+        if drill in ("deterministic-continuation", "controlled-shutdown"):
+            pointer = branch / "checkpoints/CURRENT"
+            if not (driver.commands / (drill + ".started.json")).exists():
+                pointer.write_bytes(previous_pointer)
+            boundary = start
+        elif drill == "corrupt-current":
+            pointer = branch / "checkpoints/CURRENT"
+            if not (driver.commands / (drill + ".started.json")).exists():
+                pointer.write_bytes(b"invalid CURRENT\n")
+            boundary = end
+        elif drill in ("corrupt-newest", "both-invalid"):
+            corrupt(branch / "checkpoints" / new.name / "regrets-0000.bin")
+            if drill == "both-invalid":
+                corrupt(branch / "checkpoints" / old.name / "regrets-0000.bin")
+            boundary = start
+        else:
+            boundary = end
+
+        if drill == "both-invalid":
+            result = driver.resume(drill, branch, start, start, expected_failure=True)
+            if result is None:
+                return False
+            v.require_matching(result["command"]["exit"], 4, "both-invalid fail closed")
+            continue
+        if drill == "controlled-shutdown":
+            stopped = driver.resume(drill, branch, start, end,
+                                    stop_file=base / "stop-request")
+            if stopped is None:
+                return False
+            finished = driver.resume(drill + "-finish", branch, stopped["next_pass"], end)
+        else:
+            restored = driver.resume(drill, branch, boundary, boundary)
+            if restored is None:
+                return False
+            if drill == "corrupt-newest":
+                v.require_matching(restored["recovery"]["lost_pass_range"], [start, end],
+                                   "corrupt newest exact lost work")
+            if boundary < end:
+                finished = driver.resume(drill + "-finish", branch, boundary, end)
+            else:
+                finished = restored
+        if finished is None:
+            return False
+        state_match(finished, control)
+        exported = driver.export(drill + "-policy", branch, end)
+        if exported is None:
+            return False
+        v.require_matching(v.sha256(exported), v.sha256(candidate_source), "restored policy bits")
+    return True
+
+
+def rollback(driver, predecessor):
+    branch = clone(predecessor / "run", driver.out / "rollback-fresh")
+    exe = predecessor / "rinnegan.exe"
+    config = predecessor / "configs/local12-pilot.toml"
+    state = driver.resume("rollback-zero", branch, 100032, 100032, executable=exe, config=config)
+    if state is None:
+        return False
+    source = driver.export("rollback-export", branch, 100032, executable=exe, config=config)
+    if source is None:
+        return False
+    verify_file(source, ARCHIVE["source_sha256"])
+    v.require_matching(v.inventory(predecessor), read(driver.out / "staging.json")["files"],
+                       "protected predecessor after rollback")
+    return True
+
+
+def audit_blueprint(driver, label, source, reference):
+    export_state = read(driver.commands / (label + ".receipt.json"))["state"]
+    arena = driver.executable.with_name("rinnegan-arena" + driver.executable.suffix)
+    output = driver.out / (label + ".blueprint")
+    args = ["export", "--source", source, "--encoding", "f32", "--buckets", 12, 12, 12,
+            "--variant", "R1", "--variant-fingerprint",
+            read(driver.commands / "control.receipt.json")["state"]["learning_fingerprint"],
+            "--generation", export_state["recovery"]["identity"]["generation"],
+            "--expected-source-digest", export_state["policy_digest"], "--output", output]
+    for suffix, arguments in [("blueprint", args),
+                              ("audit", ["audit", "--source", source, "--blueprint", output]),
+                              ("compare", ["compare-policy", "--blueprint", output, "--reference", reference])]:
+        result = driver.command(label + "-" + suffix, arguments, executable=arena)
+        if result["command"]["exit"] != 0:
+            raise RuntimeError("candidate blueprint failed " + suffix)
+    return output
+
+
+def qualification(driver, config, run, predecessor):
+    end = CONTRACT["initial_stop"]
+    if not driver.doctor("control-doctor"):
+        return {"status": "pending", "reason": "certified doctor refused", "highest_verified_pass": 0}
+    result = driver.command("control", ["resident", "--config", config, "--checkpoint",
+                                        "--until-pass", end, "--worker-variant", "w0"],
+                            budgeted=True, telemetry=True)
+    if result["command"]["exit"] != 0:
+        return {"status": "pending", "reason": "control refused", "highest_verified_pass": 0}
+    state = result["state"]
+    local12.Qualification.boundary(state, result["command"], end, EPOCH)
+    local12.verify_pilot_events(run, state)
+    generation_receipts = sorted(run.glob("generation-receipt-*.json"))
+    v.require_matching(len(generation_receipts), len(CONTRACT["durable_boundaries"]),
+                       "immutable generation receipts")
+    protected = clone(run, driver.out / "control-final-pair")
+    source = driver.export("control-export", run, end)
+    if source is None:
+        return {"status": "pending", "reason": "export refused", "highest_verified_pass": end}
+    reference = predecessor / "reference.blueprint"
+    candidate_blueprint = audit_blueprint(driver, "control-export", source, reference)
+    if not recover(driver, protected, state, source) or not rollback(driver, predecessor):
+        return {"status": "pending", "reason": "recovery refused", "highest_verified_pass": end}
+    restored_blueprint = audit_blueprint(driver, "zero-work-policy",
+                                         driver.out / "zero-work-policy.f32.bin",
+                                         candidate_blueprint)
+    # Both independent blueprints must have passed the full archived/current comparison.
+    if not restored_blueprint.is_file():
+        raise RuntimeError("restored blueprint missing")
+    # Segmented extension is admitted by native forecasts at every requested boundary.
+    highest = end
+    for target in CONTRACT["scale_stops"][1:]:
+        while highest < target:
+            elapsed, writes = driver.usage()
+            remaining = BUDGET["training_recovery_export_seconds"] - elapsed
+            # Reserve at least the measured control/recovery/export cost for final recovery.
+            if remaining <= elapsed or writes * 2 >= BUDGET["application_writes_bytes"]:
+                return {"status": "pending", "reason": "remaining budget reserved for recovery/export",
+                        "highest_verified_pass": highest}
+            span = min(target - highest, CONTRACT["segment_max_epochs"] * EPOCH)
+            result = driver.resume(f"scale-{highest + span}", run, highest, highest + span)
+            if result is None:
+                return {"status": "pending", "reason": "segment admission refused",
+                        "highest_verified_pass": highest}
+            forecast = result.get("forecast")
+            if not forecast or not forecast.get("admitted"):
+                return {"status": "pending", "reason": "segment lacks admitted forecast",
+                        "highest_verified_pass": highest}
+            highest += span
+    return {"status": "measured", "highest_verified_pass": highest}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--trainer", type=Path, required=True)
+    parser.add_argument("--stage-only", action="store_true")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with progression.exclusive_run(out):
+        config, run, predecessor = stage(out)
+        if args.stage_only:
+            return
+        driver = Driver(out, args.trainer.resolve(), config)
+        summary_path = out / "training-summary.json"
+        if summary_path.exists():
+            summary = read(summary_path)
+            if read(driver.commands / "control-doctor.receipt.json")["executable_sha256"] != driver.identity:
+                raise RuntimeError("completed qualification has another executable identity")
+        else:
+            summary = qualification(driver, config, run, predecessor)
+            publish(summary_path, summary)
+        print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
