@@ -931,9 +931,10 @@ def resume_screen(old, trainer, arena, elapsed_floor, protocol_path=PROTOCOL):
     # writes (including logs) and the full reserve for unknown interrupted I/O.
     summary_path = old / "study-summary.json"
     previous_usage = read(summary_path)["usage"] if summary_path.is_file() else {}
+    # Include the entire recovery delay and conservatively allow five seconds
+    # for the original launch/setup preceding the first immutable manifest.
     elapsed_floor = max(elapsed_floor,
-                        math.ceil(max((file.stat().st_mtime for file in old.rglob("*") if file.is_file()))
-                                  - (old / "study-manifest.json").stat().st_mtime),
+                        math.ceil(time.time() - (old / "study-manifest.json").stat().st_mtime) + 5,
                         elapsed, previous_usage.get("elapsed_seconds", 0) - prior.get("elapsed_seconds", 0))
     ledger = {
         "source_study": str(old), "source_manifest_sha256": old_manifest_sha,
