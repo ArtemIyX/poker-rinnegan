@@ -95,6 +95,8 @@ pub(super) struct TargetedCheckpoint {
     pub(super) provenance: Vec<ProvenanceRow>,
     committed_branches: Vec<[[CommitCounts; 4]; 6]>,
     committed_pooled: [[CommitCounts; 4]; 6],
+    // Ordered actual full-deal digests, starting at identity.activation_pass.
+    deal_digests: Vec<String>,
 }
 
 pub(super) struct TargetedRun {
@@ -116,6 +118,8 @@ impl TargetedRun {
             || run.regret_format() != RegretFormat::F64
             || cp.initial_rows.checked_add(cp.provenance.len()) != Some(run.store.row_count())
             || cp.committed_branches.len() != cp.identity.paths.len()
+            || cp.deal_digests.len() as u64 != run.next_pass() - cp.identity.activation_pass
+            || cp.deal_digests.len() > 12_000
             || cp.provenance.len() > MAX_PROVENANCE_ROWS
             || cp
                 .provenance
@@ -125,6 +129,16 @@ impl TargetedRun {
             return Err(TrainError::Invalid("targeted checkpoint state"));
         }
         cp.telemetry.validate(&self.targeting)?;
+        for (offset, hash) in cp.deal_digests.iter().enumerate() {
+            let pass = cp.identity.activation_pass + offset as u64;
+            if blake3::hash(&deal(run.identity.seed, pass).canonical_bytes())
+                .to_hex()
+                .as_str()
+                != hash
+            {
+                return Err(TrainError::Invalid("targeted committed chance deal digest"));
+            }
+        }
         let work = self.work(run.counters)?;
         let initial_rows = cp
             .initial_counters
@@ -247,6 +261,7 @@ impl TargetedRun {
         store: &ResidentStore,
         updates: &[Update],
         telemetry: &Telemetry,
+        deal_digests: &[String],
         other_available: usize,
     ) -> Result<TargetedCheckpoint, TrainError> {
         // Admit the two concurrently retained states and transient map before cloning.
@@ -256,6 +271,27 @@ impl TargetedRun {
             other_available,
         )?;
         let mut cp = self.checkpoint.clone();
+        let passes = cp
+            .deal_digests
+            .len()
+            .checked_add(deal_digests.len())
+            .ok_or(TrainError::Limit("targeted chance receipt count"))?;
+        if passes > 12_000
+            || deal_digests.len() != epoch::EPOCH_PASSES as usize
+            || deal_digests
+                .iter()
+                .any(|digest| blake3::Hash::from_hex(digest).is_err())
+        {
+            return Err(TrainError::Invalid("targeted chance receipt boundary"));
+        }
+        capacity(
+            "targeted chance receipt",
+            self.bytes()
+                .saturating_mul(4)
+                .saturating_add(deal_digests.len() * (size_of::<String>() + 64)),
+            other_available,
+        )?;
+        cp.deal_digests.extend_from_slice(deal_digests);
         cp.telemetry.merge(telemetry)?;
         cp.telemetry.validate(&self.targeting)?;
         let mut rows: BTreeMap<_, _> = std::mem::take(&mut cp.provenance)
@@ -366,6 +402,7 @@ fn row_bytes(row: &ProvenanceRow) -> usize {
 
 fn checkpoint_bytes(cp: &TargetedCheckpoint) -> usize {
     size_of::<TargetedCheckpoint>()
+        .saturating_add(cp.deal_digests.capacity() * (size_of::<String>() + 64))
         .saturating_add(cp.telemetry.bytes())
         .saturating_add(cp.committed_branches.capacity() * size_of::<[[CommitCounts; 4]; 6]>())
         .saturating_add(
@@ -471,6 +508,7 @@ impl ResidentRun {
             provenance: Vec::new(),
             committed_branches: vec![[[CommitCounts::default(); 4]; 6]; count],
             committed_pooled: [[CommitCounts::default(); 4]; 6],
+            deal_digests: Vec::new(),
         };
         let state = TargetedRun {
             targeting,

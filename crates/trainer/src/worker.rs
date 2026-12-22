@@ -73,6 +73,7 @@ pub(crate) struct Chunk {
     pub id: usize,
     pub passes: [u64; CHUNK_PASSES],
     pub trace_digests: [[u8; 32]; CHUNK_PASSES],
+    pub deal_digests: [Option<[u8; 32]>; CHUNK_PASSES],
     pub choice_trace: Option<Box<ChoiceTraceBuffer>>,
     pub prefixes: Vec<Prefix>,
     pub visits: Vec<Visit>,
@@ -95,6 +96,7 @@ impl Chunk {
             id,
             passes: [u64::MAX; CHUNK_PASSES],
             trace_digests: [[0; 32]; CHUNK_PASSES],
+            deal_digests: [None; CHUNK_PASSES],
             choice_trace: None,
             prefixes: Vec::new(),
             visits: Vec::new(),
@@ -394,6 +396,7 @@ pub(crate) fn run_chunk(
         #[cfg(feature = "worker-software-profile")]
         software_profile::finish(conversion_started, Timer::ChunkConversion, 0);
         chunk.passes[offset] = pass;
+        chunk.deal_digests[offset] = draft.deal_digest;
         chunk.trace_digests[offset] = *blake3::Hash::from_hex(&draft.trace_digest)
             .map_err(|_| TrainError::Invalid("epoch trace digest"))?
             .as_bytes();

@@ -130,6 +130,8 @@ pub struct EpochReport {
     pub lookup_micros: u64,
     pub trace_digests: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deal_digests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub numeric_trace: Vec<rinnegan_store::AggregateTrace>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub choice_trace: Vec<Vec<crate::serial::ChoiceTrace>>,

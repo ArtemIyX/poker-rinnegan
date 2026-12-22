@@ -22,6 +22,7 @@ pub(crate) struct ReducedInputs {
     pub scratch: usize,
     pub input_bytes: usize,
     pub trace_digests: Vec<String>,
+    pub deal_digests: Vec<String>,
     pub choice_trace: Vec<Vec<ChoiceTrace>>,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -66,6 +67,17 @@ pub(crate) fn remap(
     let mut has_skips = false;
     let mut trace_digests = Vec::with_capacity(count_chunks * CHUNK_PASSES);
     bytes += trace_digests.capacity() * (size_of::<String>() + 64);
+    let mut deal_digests = Vec::new();
+    if targeted_enabled {
+        let count = count_chunks * CHUNK_PASSES;
+        bytes = bytes
+            .checked_add(count * (size_of::<String>() + 64))
+            .ok_or(TrainError::Limit("chance receipt memory"))?;
+        capacity("chance receipt memory", bytes, merge)?;
+        deal_digests
+            .try_reserve_exact(count)
+            .map_err(|_| TrainError::Limit("chance receipt allocation"))?;
+    }
     for (id, chunk) in chunks.iter().enumerate() {
         if id != chunk.id || generation != chunk.generation {
             return Err(TrainError::Invalid("duplicate or stale epoch chunk"));
@@ -82,6 +94,15 @@ pub(crate) fn remap(
                 .iter()
                 .map(|bytes| blake3::Hash::from(*bytes).to_hex().to_string()),
         );
+        for digest in chunk.deal_digests {
+            match (targeted_enabled, digest) {
+                (true, Some(hash)) => {
+                    deal_digests.push(blake3::Hash::from(hash).to_hex().to_string())
+                }
+                (false, None) => {}
+                _ => return Err(TrainError::Invalid("incomplete targeted deal receipt")),
+            }
+        }
         for (index, node) in chunk.prefixes.iter().enumerate() {
             if node.parent as usize > index {
                 return Err(TrainError::Invalid("invalid local prefix dictionary"));
@@ -427,6 +448,7 @@ pub(crate) fn remap(
         scratch,
         input_bytes: bytes,
         trace_digests,
+        deal_digests,
         choice_trace,
         cache_hits,
         cache_misses,
@@ -450,6 +472,7 @@ mod tests {
                 id,
                 passes: std::array::from_fn(|offset| 96 + (id * CHUNK_PASSES + offset) as u64),
                 trace_digests: [[0; 32]; CHUNK_PASSES],
+                deal_digests: [None; CHUNK_PASSES],
                 choice_trace: None,
                 targeted: None,
                 prefixes: Vec::new(),

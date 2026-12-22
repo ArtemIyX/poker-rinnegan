@@ -1365,6 +1365,12 @@ impl ResidentRun {
         {
             return Err(TrainError::Invalid("R1 schedule or stop boundary"));
         }
+        if self
+            .targeted_identity()
+            .is_some_and(|fork| next_pass - fork.activation_pass > 12_000)
+        {
+            return Err(TrainError::Limit("targeted pilot pass cap"));
+        }
         let logical_chunks = epoch::logical_chunks(self.epoch_passes)?;
         let active = workers.min(logical_chunks);
         executor.validate_workers(active)?;
@@ -1452,6 +1458,7 @@ impl ResidentRun {
                     &self.store,
                     &reduced.updates,
                     telemetry,
+                    &reduced.deal_digests,
                     self.resident_limits.ledger.other.saturating_sub(
                         RESIDENT_OTHER_METADATA + RESIDENT_CHECKPOINT_OTHER_SCRATCH,
                     ),
@@ -1574,6 +1581,7 @@ impl ResidentRun {
             assignment_micros: reduced.assignment_micros,
             lookup_micros: reduced.lookup_micros,
             trace_digests: reduced.trace_digests,
+            deal_digests: reduced.deal_digests,
             numeric_trace,
             choice_trace: reduced.choice_trace,
             merge_bytes,

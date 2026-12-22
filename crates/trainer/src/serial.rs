@@ -627,6 +627,7 @@ impl ChoiceTraceBuffer {
 }
 
 pub(crate) struct PassDraft {
+    pub deal_digest: Option<[u8; 32]>,
     pub utility: f64,
     pub counters: RunCounters,
     pub updates: Vec<DeltaRow>,
@@ -701,7 +702,9 @@ pub(crate) fn walk_pass_with_pruning(
         return Err(TrainError::Invalid("incompatible trainer input"));
     }
     let target = Seat::ORDER[(pass % 6) as usize];
-    let context = HandContext::new(format!("micro-pass-{pass}"), deal(identity.seed, pass))?;
+    let chance_deal = deal(identity.seed, pass);
+    let deal_digest = targeting.map(|_| *blake3::hash(&chance_deal.canonical_bytes()).as_bytes());
+    let context = HandContext::new(format!("micro-pass-{pass}"), chance_deal)?;
     let root = PublicState::with_context(rules, &context)?;
     cache.clear_deal();
     if let Some(targeting) = targeting {
@@ -780,6 +783,7 @@ pub(crate) fn walk_pass_with_pruning(
         None
     };
     Ok(PassDraft {
+        deal_digest,
         utility,
         counters: walk.counters,
         updates: walk.updates,

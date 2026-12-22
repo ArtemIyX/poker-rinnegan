@@ -175,6 +175,12 @@ fn fork_resume() {
         ))
     ));
     assert_eq!(parent.checkpoint_metadata().unwrap(), initial);
+    let mut control = fixture.restore(&parent, &initial, None).unwrap();
+    let mut control_fork = fork.clone();
+    control_fork.treatment = false;
+    control
+        .activate_targeted_fork(control_fork, &fixture.rules)
+        .unwrap();
     parent
         .activate_targeted_fork(fork.clone(), &fixture.rules)
         .unwrap();
@@ -192,10 +198,26 @@ fn fork_resume() {
     wrong.treatment = false;
     assert!(fixture.restore(&parent, &metadata, Some(&wrong)).is_err());
     let mut resumed = fixture.restore(&parent, &metadata, Some(&fork)).unwrap();
-    parent.run_epoch(&fixture.rules, &fixture.model, 1).unwrap();
-    resumed
+    let treatment_report = parent.run_epoch(&fixture.rules, &fixture.model, 1).unwrap();
+    let resumed_report = resumed
         .run_epoch(&fixture.rules, &fixture.model, 2)
         .unwrap();
+    let control_report = control
+        .run_epoch(&fixture.rules, &fixture.model, 1)
+        .unwrap();
+    assert_eq!(treatment_report.deal_digests.len(), 96);
+    assert_eq!(treatment_report.deal_digests, resumed_report.deal_digests);
+    assert_eq!(treatment_report.deal_digests, control_report.deal_digests);
+    assert_eq!(
+        treatment_report.deal_digests,
+        (96..192)
+            .map(|pass| blake3::hash(
+                &rinnegan_cards::deal(fixture.identity.seed, pass).canonical_bytes()
+            )
+            .to_hex()
+            .to_string())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         parent.logical_digest().unwrap(),
         resumed.logical_digest().unwrap()
@@ -209,6 +231,13 @@ fn fork_resume() {
     let metadata = resumed.checkpoint_metadata().unwrap();
     let mut damaged = metadata.clone();
     damaged["targeted"]["provenance"][0]["contributions"] = 0.into();
+    assert!(fixture.restore(&resumed, &damaged, Some(&fork)).is_err());
+    let mut damaged = metadata.clone();
+    damaged["targeted"]["deal_digests"][0] = serde_json::json!(
+        blake3::hash(b"incorrect observed deal")
+            .to_hex()
+            .to_string()
+    );
     assert!(fixture.restore(&resumed, &damaged, Some(&fork)).is_err());
     let mut restored = fixture.restore(&resumed, &metadata, Some(&fork)).unwrap();
     restored

@@ -201,6 +201,21 @@ fn durable_targeted_fork_and_corruption() {
         .success()
     );
 
+    let conversion = invoke(
+        root,
+        &[
+            "regret-convert",
+            "--source",
+            "runs/treatment",
+            "--config",
+            "configs/ordinary.toml",
+        ],
+    );
+    assert!(!conversion.status.success());
+    assert!(
+        String::from_utf8_lossy(&conversion.stderr)
+            .contains("diagnostic conversion excludes targeted forks")
+    );
     // A corrupted latest payload must be refused; only the earlier valid
     // targeting generation can be recovered. Corrupting both refuses resume.
     let treatment = root.join("runs/treatment");
@@ -211,6 +226,15 @@ fn durable_targeted_fork_and_corruption() {
             .as_str()
             .unwrap()
     ));
+    let payload: Value = serde_json::from_slice(&fs::read(&latest).unwrap()).unwrap();
+    assert_eq!(payload["deal_digests"].as_array().unwrap().len(), 96);
+    let diagnostics: Value =
+        serde_json::from_slice(&fs::read(treatment.join("diagnostics/pass-000096.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        payload["deal_digests"],
+        diagnostics["report"]["deal_digests"]
+    );
     fs::write(&latest, b"wrong bytes").unwrap();
     let fallback = ok(
         root,

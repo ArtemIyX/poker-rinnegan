@@ -2396,7 +2396,7 @@ fn execute(
                 .reduction_micros
                 .checked_add(report.reduction_micros)
                 .ok_or_else(|| numeric(boundary))?;
-            json!({
+            let mut step = json!({
                 "first_pass": report.first_pass, "next_pass": report.next_pass,
                 "counters": report.counters,
                 "configured_workers": workers,
@@ -2428,7 +2428,11 @@ fn execute(
                 "atomic_commit_micros": report.atomic_commit_micros,
                 "worker_startups": report.worker_startups,
                 "cache_allocations": report.cache_allocations,
-            })
+            });
+            if !report.deal_digests.is_empty() {
+                step["deal_digests"] = json!(report.deal_digests);
+            }
+            step
         } else {
             let mut cache = AssignmentCache::new(config.limits.cache_bytes)
                 .map_err(TrainError::from)
@@ -2970,6 +2974,12 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     let mut source_peak = Peak::new(&source_config, boundary)?;
     source_peak.sample_host("before-conversion-source-restore", boundary)?;
     let recovered = recover_run(source, &source_config, source_limits)?;
+    if recovered.value.0.targeted_identity().is_some() {
+        return Err(invalid(
+            "diagnostic conversion excludes targeted forks",
+            boundary,
+        ));
+    }
     let source_metadata = state_metadata(&recovered.manifest, &source_config)
         .map_err(|error| native_failure(error, boundary))?
         .clone();
