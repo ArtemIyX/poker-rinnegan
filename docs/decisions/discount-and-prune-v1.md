@@ -1,0 +1,27 @@
+# Phase 21 — Discount and prune contract
+
+Baseline `62d1ef83d1a164c6dc86f9cffb99b38da1ef6c26`. R1, f64, current-v1 and averaging disabled remain the default. R2 and R3 are separate experiments using the frozen 96-pass epoch, six-pass chunks, adjacent-pair canonical reduction, M-small-v1, verified 12/12/12 artifact and seed/pass-addressed chance and opponent streams. Learning identity binds update, traversal, epoch width, chip units, reduction, stream and variant parameters independently of export selection.
+
+## R2 weighted regrets
+
+One-based committed epoch t. For ordered reduced action contribution D[t], reference R[t] = sum(i * D[i]) and logical Q[t] = R[t] / t. Each occupied R2 row stores its f64 materialized values and one checked u32 epoch k. Update every action with (f64(k) / f64(t)) * Q[k] + D[t], in that order, with no fused operation; new rows start from zero. Untouched rows retain their values and timestamp. Read at committed u with the same division and multiplication, with no writes, and no division on the empty initial policy. Reads during an epoch use its previous committed boundary. Persist raw values and stamps, reject k=0 or k>u on occupied rows, nonfinite results, and epoch overflow. Charge timestamp capacity including empty index slots, staged values and persistence overlap. A variant checkpoint is never created by relabeling historical R1 balances.
+
+The independent weighted-sum fixture tolerance is 1e-10 * max(1, abs(reference)). Within the same implementation require exact bits after restart.
+
+## R3 selective target traversal
+
+The 96-epoch warmup traverses all target actions. Thereafter an action can be skipped only from an existing, nonuniform finite row, off river, with exactly zero probability, regret strictly below the frozen negative threshold, and a successor that does not immediately settle or enter terminal/showdown. Protect uncertain successors. Preserve original menu and probabilities. Evaluate every positive-mass action. A zero kept set falls back to full traversal. Skipped actions contribute no counterfactual update or synthetic utility; the adjacency tree for each action uses only its evaluated contributions in canonical order, and a slot with no contribution retains its bits. Full masks reproduce R1.
+
+Calibration reads the seed-17 R1 generation at 9,216 passes, visits each canonical row/action once, and collects strictly negative finite regrets satisfying the other eligibility predicates. Sort by f64 total order and take index floor((n-1)/4). Record input identity, count, quantiles and exact threshold bits. An empty sample closes R3 scale admission. The same threshold is used by all three comparison seeds.
+
+Use the independent PRUNE stream, draw one unit53 word per absolute pass with a 0.05 comparison. Warmup takes precedence over forced, forced over random-only, random-only over selective, so totals are disjoint. With one-based epoch e, force the first six passes when e >= 112 and (e-112) % 16 == 0. Each block contains one target per seat. No schedule choice follows worker completion ordering. Record full-opportunity gaps and separately track actual revisit gaps for a bounded fixed diagnostic cohort; unobserved revisits are censored. Omitting branches can change later within-pass opponent draw consumption. The omitted counterfactual updates can introduce bias.
+
+## Frozen qualification
+
+Both archived 384-pass controls use seed 17, W2, 16 workers, 1 MiB per worker, 10 warmup and 100 measured epochs, at 1,000,320 and 10,000,128. Require SHA-256 4cc58d96d7de6c5db345eddf1e9697484dd1486508b8de177155907e242e9af5 and f93602bb11d8dc5d08df56bea61ed8d30d7734aa137642a2d50c05f68d9125c9. Preserve inputs.
+
+Primary comparison uses empty-state seed-17 R1/R2/R3 at 100,032 passes, three matched interleaved repetitions, 96-pass epochs, 16 workers, W2, 1 MiB per worker, checkpoint cadence 250 and final checkpoint. Hold storage, release flags and certified local12 geometry fixed. Record full-invocation wall and active passes per second (and selective period separately). Calibration is untimed. R2 requires median wall overhead <=10%. R3 requires median active gain >=5%, fewer visited nodes/pass, median wall slowdown <=3%, consistent positive active gain across repeats and no protection or schedule violation. Unsuccessful variants stop at the affected gate.
+
+Replicate eligible variants at seeds 29 and 43 using one matched set each. Freeze up to 256 canonical probes per street/seat with deterministic key hash ordering from the seed-17 R1 at the measured boundaries before inspecting candidate policies. Extension requires at least 32 matched probes per street representing all six seats, at least 16 baseline cross-seed matches per street, and no unexplained numerical, protection, scheduling or coverage anomaly. Report defined/missing/uniform coverage, distribution distances, support changes and R1 seed variation without a hard TV cutoff. Extend one seed-17 matched set only when all gates pass; no fresh 10M trial.
+
+Preserve certified local12 category ceilings, 40 GiB internal, 48 GiB environment, 3 GiB availability guard, 50 GiB free disk floor and 20% growth margin. Forecast each variant independently and reject unsafe epochs atomically. Record actual process/category peak, row timestamp bytes, saved size, CPU, timing, node counts, skips and recovery. No playing-strength claim. Use experimental artifacts in Phase 22 for paired evaluation only after qualification.
