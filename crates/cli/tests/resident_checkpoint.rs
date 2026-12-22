@@ -327,6 +327,126 @@ fn native_run_dispatch_and_read_only_recovery() {
 }
 
 #[test]
+fn cooperative_stop_and_generation_receipts() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::create_dir_all(root.join("configs/rules")).unwrap();
+    fs::write(
+        root.join("configs/rules/sixmax-v1.toml"),
+        include_str!("../../../configs/rules/sixmax-v1.toml"),
+    )
+    .unwrap();
+    let source = include_str!("../../../configs/micro-r1-96.toml");
+    let config = "configs/micro-r1-96.toml";
+    fs::write(root.join(config), source).unwrap();
+    let control_config = "configs/control.toml";
+    fs::write(
+        root.join(control_config),
+        source.replace("micro-r1-96-seed17", "control"),
+    )
+    .unwrap();
+    ok(root, &["cards", "build", "--config", config]);
+    fs::write(root.join("stop"), b"stop").unwrap();
+    let first = ok(
+        root,
+        &[
+            "resident",
+            "--config",
+            config,
+            "--checkpoint",
+            "--stop-file",
+            "stop",
+        ],
+    );
+    assert_eq!(first["cooperative_stop"], true);
+    assert_eq!(first["last_durable_pass"], 96);
+    assert_eq!(first["passes_this_invocation"], 96);
+    let run = "runs/micro-r1-96-seed17";
+    let second = ok(
+        root,
+        &[
+            "resume",
+            "--run",
+            run,
+            "--additional-epochs",
+            "2",
+            "--stop-file",
+            "stop",
+        ],
+    );
+    assert_eq!(second["cooperative_stop"], true);
+    assert_eq!(second["last_durable_pass"], 192);
+    assert_eq!(second["passes_this_invocation"], 96);
+    fs::remove_file(root.join("stop")).unwrap();
+    let last = ok(root, &["resume", "--run", run, "--additional-epochs", "1"]);
+    assert_eq!(last["cooperative_stop"], false);
+    assert_eq!(last["last_durable_pass"], 288);
+    let control = ok(
+        root,
+        &["resident", "--config", control_config, "--checkpoint"],
+    );
+    assert_eq!(last["logical_digest"], control["logical_digest"]);
+    assert_eq!(last["seat_passes"], control["seat_passes"]);
+    for report in [&first, &second, &last] {
+        let generation = report["selected_generation"].as_str().unwrap();
+        let receipt_path = root.join(run).join(format!(
+            "generation-receipt-{}.json",
+            generation.strip_prefix("gen-").unwrap()
+        ));
+        let receipt: Value = serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+        assert_eq!(
+            receipt["manifest"]["next_pass"],
+            report["last_durable_pass"]
+        );
+        assert_eq!(
+            receipt["manifest"]["logical_digest"],
+            report["logical_digest"]
+        );
+        assert_eq!(receipt["identity"], report["checkpoint"]["identity"]);
+        let streets = receipt["street_measurements"].as_array().unwrap();
+        assert_eq!(streets.len(), 4);
+        let rows: u64 = streets
+            .iter()
+            .map(|street| street["rows"].as_u64().unwrap())
+            .sum();
+        let prefixes: u64 = streets
+            .iter()
+            .map(|street| street["prefixes"].as_u64().unwrap())
+            .sum();
+        let widths: u64 = streets
+            .iter()
+            .map(|street| {
+                let histogram = street["action_widths"].as_array().unwrap();
+                assert_eq!(histogram[0], 0);
+                assert_eq!(
+                    histogram
+                        .iter()
+                        .map(|count| count.as_u64().unwrap())
+                        .sum::<u64>(),
+                    street["rows"].as_u64().unwrap()
+                );
+                histogram
+                    .iter()
+                    .enumerate()
+                    .map(|(width, count)| width as u64 * count.as_u64().unwrap())
+                    .sum::<u64>()
+            })
+            .sum();
+        assert_eq!(rows, receipt["store"]["rows"].as_u64().unwrap());
+        assert_eq!(prefixes, receipt["store"]["prefix_count"].as_u64().unwrap());
+        assert_eq!(widths, receipt["store"]["payload_slots"].as_u64().unwrap());
+    }
+    let retired = root
+        .join(run)
+        .join("checkpoints")
+        .join(first["selected_generation"].as_str().unwrap());
+    assert!(
+        !retired.exists(),
+        "first generation should be rotated after its receipt is sealed"
+    );
+}
+
+#[test]
 fn r1_native_epoch_resume_and_policy_identity() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

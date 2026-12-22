@@ -14,10 +14,10 @@ use serde::Serialize;
 use crate::{
     ResidentStore,
     codec::{
-        AVERAGING_DIRECTORY, AverageBlob, CodecError, ParentIdentity, PinnedDirectory,
-        average_blob_identity, baseline_persistence, forecast_bytes, validate_average_blobs,
-        verify_average_blobs_in, verify_integrity_in, verify_segments_with_digest_in,
-        write_manifest_in, write_segments_in,
+        AVERAGING_DIRECTORY, AverageBlob, CodecError, MANIFEST_MAX_BYTES, ParentIdentity,
+        PinnedDirectory, average_blob_identity, baseline_persistence, forecast_bytes,
+        validate_average_blobs, verify_average_blobs_in, verify_integrity_in,
+        verify_segments_with_digest_in, write_manifest_in, write_segments_in,
     },
 };
 
@@ -469,8 +469,15 @@ pub fn publish_with_boundary_and_average_blobs(
 
     // Existing retained files already reduce available space. Only newly
     // written bytes are forecast here, with manifest and pointer allowances.
+    // The generation receipt duplicates the bounded manifest and includes
+    // two shard-indexed arrays. Reserve both it and filesystem rounding.
+    let receipt_allowance = (MANIFEST_MAX_BYTES as u64)
+        .checked_add(64 * 1024)
+        .and_then(|bytes| bytes.checked_add((store.limits.shard_count as u64).checked_mul(64)?))
+        .ok_or(CodecError::Invalid("generation receipt forecast overflow"))?;
     let forecast = forecast_bytes(store)?
-        .checked_add(POINTER_ALLOWANCE)
+        .checked_add(receipt_allowance)
+        .and_then(|bytes| bytes.checked_add(POINTER_ALLOWANCE))
         .and_then(|bytes| bytes.checked_add(STAGING_ALLOCATION_ALLOWANCE))
         .ok_or(CodecError::Invalid("checkpoint disk forecast overflow"))?;
     let required = forecast
@@ -515,8 +522,21 @@ pub fn publish_with_boundary_and_average_blobs(
     }
     let parent_verify_nanos = elapsed(parent_verify_started);
 
-    let generation = highest_generation_in(&directory, u64::MAX)?
-        .unwrap_or(0)
+    let mut latest_generation = highest_generation_in(&directory, u64::MAX)?.unwrap_or(0);
+    // Receipts outlive generation directories. Never reuse their storage IDs,
+    // even if an operator has removed a damaged generation before resuming.
+    lock.directory.for_each_entry(|entry| {
+        if let Some(generation) = entry.to_str().and_then(|name| {
+            name.strip_prefix("generation-receipt-")?
+                .strip_suffix(".json")?
+                .parse::<u64>()
+                .ok()
+        }) {
+            latest_generation = latest_generation.max(generation);
+        }
+        Ok(())
+    })?;
+    let generation = latest_generation
         .checked_add(1)
         .ok_or(CodecError::Invalid("storage generation overflow"))?;
     // Names are exclusive and private to this publication attempt. Failed
@@ -621,6 +641,45 @@ pub fn publish_with_boundary_and_average_blobs(
     let bytes_written = generation_bytes
         .checked_add(bytes.len() as u64)
         .ok_or(CodecError::Invalid("written byte count overflow"))?;
+    // Seal the verified generation identity and measured inventory before any
+    // older generations may be removed. The root receipt survives rotation.
+    let receipt_result = (|| -> Result<(), CodecError> {
+        let receipt_floor = min_free_bytes
+            .checked_add(receipt_allowance)
+            .ok_or(CodecError::Invalid("receipt disk floor overflow"))?;
+        check_floor(free_space(&checkpoints)?, receipt_floor)?;
+        let street_measurements = store.street_measurements()?;
+        let generation_receipt = serde_json::json!({
+            "schema": "resident-generation-receipt-v1",
+            "identity": identity,
+            "manifest": reopened,
+            "bytes_written": bytes_written,
+            "free_before": free_before,
+            "verify_nanos": verify_nanos,
+            "store": store.report_light(),
+            "street_measurements": street_measurements,
+        });
+        let receipt_name = format!("generation-receipt-{generation:06}.json");
+        let receipt_stage = unique_name(".generation-receipt");
+        let mut receipt_file = lock.directory.create_file(OsStr::new(&receipt_stage))?;
+        serde_json::to_writer(&mut receipt_file, &generation_receipt).map_err(io::Error::other)?;
+        receipt_file.write_all(b"\n")?;
+        let receipt_sync = Instant::now();
+        receipt_file.sync_all()?;
+        sync_nanos.set(sync_nanos.get().saturating_add(elapsed(receipt_sync)));
+        drop(receipt_file);
+        lock.directory
+            .rename_generation_noreplace(OsStr::new(&receipt_stage), OsStr::new(&receipt_name))?;
+        let receipt_sync = Instant::now();
+        lock.directory.sync()?;
+        sync_nanos.set(sync_nanos.get().saturating_add(elapsed(receipt_sync)));
+        Ok(())
+    })();
+    receipt_result.map_err(|error| CodecError::GenerationReceipt {
+        identity: identity.clone(),
+        next_pass: manifest.next_pass,
+        reason: error.to_string(),
+    })?;
     let retention_started = Instant::now();
     let retention_sync_before = sync_nanos.get();
     let cleanup = (|| {

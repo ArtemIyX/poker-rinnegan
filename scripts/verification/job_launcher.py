@@ -13,6 +13,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -134,6 +135,7 @@ def _snapshot_fields(record: _ExtendedLimitInformation) -> dict:
         ),
         "peak_job_memory_bytes": int(record.PeakJobMemoryUsed),
         "peak_process_memory_bytes": int(record.PeakProcessMemoryUsed),
+        "application_write_bytes": int(record.IoInfo.WriteTransferCount),
     }
 
 
@@ -149,7 +151,35 @@ def _verify_job(record: _ExtendedLimitInformation, cap_bytes: int) -> None:
         raise RuntimeError("job memory enforcement or process inheritance differs from request")
 
 
-def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict) -> None:
+def _wait_workload(child, receipt, deadline, stop_file, stop_after_seconds, observe):
+    """Poll without exceeding the deadline, issuing at most one stop request."""
+    request_at = (time.monotonic() + stop_after_seconds
+                  if stop_after_seconds is not None else None)
+    while True:
+        status = child.poll()
+        if status is not None:
+            return status
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            receipt["timed_out"] = True
+            return None
+        if request_at is not None and now >= request_at:
+            with stop_file.open("xb") as request:
+                request.write(b"stop\n")
+                request.flush()
+                os.fsync(request.fileno())
+            receipt["stop_requested"] = True
+            request_at = None
+        timeout = min([1.0] + [max(0.001, target - now) for target in
+                               (deadline, request_at) if target is not None])
+        try:
+            return child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            observe()
+
+
+def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
+                 deadline, stop_file, stop_after_seconds) -> None:
     api = _JobApi()
     job = api.check(api.create(None, None), "CreateJobObjectW")
     child = None
@@ -219,13 +249,8 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict) -> None:
         child.stdin.write(_GATE)
         child.stdin.close()
 
-        while True:
-            try:
-                status = child.wait(timeout=1.0)
-                break
-            except subprocess.TimeoutExpired:
-                observe()
-        receipt["exit"] = status
+        receipt["exit"] = _wait_workload(
+            child, receipt, deadline, stop_file, stop_after_seconds, observe)
         observe()
     finally:
         # Closing the parent's sole job handle also handles descendants on
@@ -240,7 +265,8 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict) -> None:
             child.wait()
 
 
-def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES) -> dict:
+def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES, *,
+            deadline=None, stop_file=None, stop_after_seconds=None) -> dict:
     """Return a machine-readable launch receipt and preserve child output.
 
     A Windows setup error never starts the workload and returns launch_error
@@ -252,6 +278,14 @@ def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES) -> dict:
         raise ValueError("the process argv must not be empty")
     if type(cap_bytes) is not int or not 0 < cap_bytes <= ctypes.c_size_t(-1).value:
         raise ValueError("invalid job memory limit")
+    if (stop_after_seconds is None) != (stop_file is None):
+        raise ValueError("stop_file and stop_after_seconds must be supplied together")
+    if stop_after_seconds is not None:
+        if not 0 <= stop_after_seconds < float("inf"):
+            raise ValueError("invalid stop request delay")
+        stop_file = Path(cwd).resolve() / Path(stop_file)
+        if stop_file.exists():
+            raise ValueError("stop request file must not already exist")
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     receipt = {
@@ -269,18 +303,33 @@ def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES) -> dict:
         "peak_job_memory_bytes": None,
         "peak_process_memory_bytes": None,
         "launch_error": None,
+        "application_write_bytes": None,
+        "timed_out": False,
+        "stop_requested": False,
     }
     started = time.monotonic()
     with log_path.open("wb") as stream:
         try:
-            if os.name == "nt":
-                _run_windows(argv, cwd, env, stream, cap_bytes, receipt)
+            if deadline is not None and time.monotonic() >= deadline:
+                receipt["timed_out"] = True
+            elif os.name == "nt":
+                _run_windows(argv, cwd, env, stream, cap_bytes, receipt,
+                             deadline, stop_file, stop_after_seconds)
             elif sys.platform.startswith("linux"):
-                process = subprocess.run(
+                process = subprocess.Popen(
                     argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                    stdout=stream, stderr=subprocess.STDOUT, check=False,
+                    stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
                 )
-                receipt["exit"] = process.returncode
+                try:
+                    receipt["exit"] = _wait_workload(
+                        process, receipt, deadline, stop_file, stop_after_seconds, lambda: None)
+                finally:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    process.wait()
             else:
                 raise RuntimeError("job launcher only supports Windows and Linux")
         except (OSError, RuntimeError) as error:

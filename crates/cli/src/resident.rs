@@ -34,6 +34,7 @@ const CHECKPOINT_EXPANSION_FACTOR: usize = 32;
 pub struct ResidentOptions {
     pub until_pass: Option<u64>,
     pub checkpoint: bool,
+    pub stop_file: Option<PathBuf>,
     pub import_checkpoint: Option<PathBuf>,
     pub measure_only: bool,
     pub payload_slots: Option<usize>,
@@ -383,6 +384,14 @@ pub fn evaluate(
 pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, ResidentFailure> {
     if options.checkpoint {
         return native::start(config_path, options);
+    }
+    if options.stop_file.is_some() {
+        return Err(ResidentFailure::new(
+            "CONFIG",
+            2,
+            "stop file requires native checkpoint mode",
+            Boundary::default(),
+        ));
     }
     if options.averaging.is_some()
         || options.worker_variant.is_some()

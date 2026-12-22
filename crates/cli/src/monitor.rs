@@ -1,6 +1,8 @@
 //! Production memory qualification. Enforced capacity and current headroom are
 //! distinct observations; ordinary micro/doctor admission remains unchanged.
 use std::{
+    fs::{File, OpenOptions},
+    io::Write,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -53,6 +55,13 @@ pub struct HostSample {
     pub process_working_set_bytes: Option<u64>,
     pub process_peak_working_set_bytes: Option<u64>,
     pub process_peak_commit_bytes: Option<u64>,
+    /// Total process I/O writes requested, where available.
+    pub process_write_bytes: Option<u64>,
+    pub process_storage_write_bytes: Option<u64>,
+    pub process_page_faults: Option<u64>,
+    pub process_minor_faults: Option<u64>,
+    pub process_major_faults: Option<u64>,
+    pub process_swap_bytes: Option<u64>,
     pub environment_cap_bytes: Option<u64>,
     pub environment_current_bytes: Option<u64>,
     pub environment_peak_bytes: Option<u64>,
@@ -225,7 +234,26 @@ impl MonitorReceipt {
     }
 }
 
+fn journal_sample(
+    journal: &mut Option<File>,
+    stage: &str,
+    sample: &HostSample,
+) -> Result<(), ConfigError> {
+    if let Some(file) = journal {
+        serde_json::to_writer(
+            &mut *file,
+            &serde_json::json!({"stage": stage, "sample": sample}),
+        )
+        .map_err(|error| ConfigError::io(std::io::Error::other(error)))?;
+        file.write_all(b"\n")
+            .and_then(|_| file.sync_all())
+            .map_err(ConfigError::io)?;
+    }
+    Ok(())
+}
+
 pub struct HostMonitor {
+    journal: Arc<Mutex<Option<File>>>,
     state: Arc<Mutex<MonitorReceipt>>,
     stop: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
@@ -238,7 +266,14 @@ impl HostMonitor {
 
     pub fn start() -> Result<Self, ConfigError> {
         let sample = HostSample::detect()?;
+        let mut file = std::env::var_os("RINNEGAN_TELEMETRY_FILE")
+            .map(|path| OpenOptions::new().write(true).create_new(true).open(path))
+            .transpose()
+            .map_err(ConfigError::io)?;
+        journal_sample(&mut file, "start", &sample)?;
         sample.verify()?;
+        let journal = Arc::new(Mutex::new(file));
+        let background_journal = Arc::clone(&journal);
         let state = Arc::new(Mutex::new(MonitorReceipt::new(sample)));
         let background = Arc::clone(&state);
         let (stop, receiver) = mpsc::channel();
@@ -253,7 +288,13 @@ impl HostMonitor {
                     let Ok(mut receipt) = background.lock() else {
                         break;
                     };
-                    let result = result.and_then(|sample| receipt.observe("periodic", sample));
+                    let result = result.and_then(|sample| {
+                        let mut journal = background_journal.lock().map_err(|_| {
+                            ConfigError::HostLimit("telemetry journal failed".into())
+                        })?;
+                        journal_sample(&mut journal, "periodic", &sample)?;
+                        receipt.observe("periodic", sample)
+                    });
                     if let Err(error) = result {
                         receipt.failure.get_or_insert_with(|| error.to_string());
                     }
@@ -261,6 +302,7 @@ impl HostMonitor {
             })
             .map_err(ConfigError::io)?;
         Ok(Self {
+            journal,
             state,
             stop,
             thread: Some(thread),
@@ -286,6 +328,11 @@ impl HostMonitor {
             .lock()
             .map_err(|_| ConfigError::HostLimit("memory monitor failed".into()))?;
         let sample = result?;
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| ConfigError::HostLimit("telemetry journal failed".into()))?;
+        journal_sample(&mut journal, stage, &sample)?;
         receipt.observe(stage, sample.clone())?;
         if let Some(error) = &receipt.failure {
             return Err(ConfigError::HostLimit(error.clone()));
@@ -486,6 +533,15 @@ mod linux {
         let memory = fs::read_to_string("/proc/meminfo").map_err(ConfigError::io)?;
         let status = fs::read_to_string("/proc/self/status").map_err(ConfigError::io)?;
         let limits = fs::read_to_string("/proc/self/limits").map_err(ConfigError::io)?;
+        let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        // comm can contain spaces or parentheses; fields after its final ')' start with state.
+        let faults = |index| {
+            stat.rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().nth(index)?.parse::<u64>().ok())
+        };
+        let minor = faults(7);
+        let major = faults(9);
         let groups = groups()?;
         let environment_cap_bytes = groups.iter().filter_map(|group| group.cap_bytes).min();
         let enclosing = groups
@@ -514,6 +570,12 @@ mod linux {
             process_charge_bytes: kib(&status, "VmSize:"),
             process_working_set_bytes: kib(&status, "VmRSS:"),
             process_peak_working_set_bytes: kib(&status, "VmHWM:"),
+            process_swap_bytes: kib(&status, "VmSwap:"),
+            process_write_bytes: count(&io, "wchar:"),
+            process_storage_write_bytes: count(&io, "write_bytes:"),
+            process_minor_faults: minor,
+            process_major_faults: major,
+            process_page_faults: minor.zip(major).and_then(|(a, b)| a.checked_add(b)),
             cpu_affinity: status
                 .lines()
                 .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
@@ -545,7 +607,7 @@ fn platform_sample() -> Result<HostSample, ConfigError> {
         },
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-        Threading::{GetCurrentProcess, GetProcessAffinityMask},
+        Threading::{GetCurrentProcess, GetProcessAffinityMask, GetProcessIoCounters, IO_COUNTERS},
     };
 
     // SAFETY: all queried C structures have integer/pointer fields and are
@@ -568,6 +630,8 @@ fn platform_sample() -> Result<HostSample, ConfigError> {
         {
             return Err(ConfigError::io(std::io::Error::last_os_error()));
         }
+        let mut io: IO_COUNTERS = mem::zeroed();
+        let writes = (GetProcessIoCounters(process, &mut io) != 0).then_some(io.WriteTransferCount);
         let mut affinity = 0usize;
         let mut system_mask = 0usize;
         let cpu_affinity = (GetProcessAffinityMask(process, &mut affinity, &mut system_mask) != 0)
@@ -633,6 +697,8 @@ fn platform_sample() -> Result<HostSample, ConfigError> {
             process_working_set_bytes: Some(stats.WorkingSetSize as u64),
             process_peak_working_set_bytes: Some(stats.PeakWorkingSetSize as u64),
             process_peak_commit_bytes: process_peak,
+            process_page_faults: Some(u64::from(stats.PageFaultCount)),
+            process_write_bytes: writes,
             environment_cap_bytes: cap,
             environment_current_bytes: current,
             environment_peak_bytes: peak,

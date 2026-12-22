@@ -401,6 +401,27 @@ pub fn resume_profiled(
     checkpoint_every_epochs: Option<u64>,
     profile: ResumeProfile,
 ) -> Result<Value, LifecycleError> {
+    resume_profiled_with_stop(
+        directory,
+        additional_epochs,
+        workers,
+        checkpoint_every_epochs,
+        profile,
+        None,
+    )
+}
+
+pub fn resume_profiled_with_stop(
+    directory: &Path,
+    additional_epochs: u64,
+    workers: Option<u32>,
+    checkpoint_every_epochs: Option<u64>,
+    profile: ResumeProfile,
+    stop_file: Option<&Path>,
+) -> Result<Value, LifecycleError> {
+    if stop_file.is_some() && additional_epochs == 0 {
+        return Err(ConfigError::invalid("stop file requires mutable continuation").into());
+    }
     if crate::resident::native::is_native(directory)? {
         return Ok(crate::resident::native::resume(
             directory,
@@ -408,7 +429,11 @@ pub fn resume_profiled(
             workers,
             checkpoint_every_epochs,
             profile,
+            stop_file,
         )?);
+    }
+    if stop_file.is_some() {
+        return Err(ConfigError::invalid("stop file requires native checkpoint mode").into());
     }
     if profile.requested() {
         return Err(

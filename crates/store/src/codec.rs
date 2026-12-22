@@ -63,6 +63,14 @@ pub enum CodecError {
     DiskFloor { required: u64, available: u64 },
     #[error("controlled checkpoint interruption at {boundary}")]
     Interrupted { boundary: String },
+    #[error(
+        "verified checkpoint published at pass {next_pass}, but generation receipt failed: {reason}"
+    )]
+    GenerationReceipt {
+        identity: ParentIdentity,
+        next_pass: u64,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

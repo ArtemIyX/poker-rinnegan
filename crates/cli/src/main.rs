@@ -104,6 +104,9 @@ enum Command {
         /// Publish durable native resident checkpoints and enable native resume.
         #[arg(long, conflicts_with_all = ["import_checkpoint", "measure_only", "payload_slots", "slots_per_shard", "prefix_nodes", "prefix_slots"])]
         checkpoint: bool,
+        /// Check after each committed epoch and publish when this file exists.
+        #[arg(long, requires = "checkpoint")]
+        stop_file: Option<PathBuf>,
         /// Read only a verified legacy micro checkpoint as initial state.
         #[arg(long, value_name = "PATH")]
         import_checkpoint: Option<PathBuf>,
@@ -143,6 +146,9 @@ enum Command {
         run: PathBuf,
         #[arg(long)]
         additional_epochs: u64,
+        /// Check after each committed epoch and publish when this file exists.
+        #[arg(long)]
+        stop_file: Option<PathBuf>,
         /// Override physical workers for mutable R1 continuation.
         #[arg(long)]
         workers: Option<u32>,
@@ -356,6 +362,7 @@ fn main() -> ExitCode {
             config,
             until_pass,
             checkpoint,
+            stop_file,
             import_checkpoint,
             measure_only,
             payload_slots,
@@ -379,6 +386,7 @@ fn main() -> ExitCode {
             let options = ResidentOptions {
                 until_pass,
                 checkpoint,
+                stop_file,
                 import_checkpoint,
                 measure_only,
                 payload_slots,
@@ -402,6 +410,7 @@ fn main() -> ExitCode {
         Command::Resume {
             run,
             additional_epochs,
+            stop_file,
             workers,
             checkpoint_every_epochs,
             warmup_epochs,
@@ -421,7 +430,7 @@ fn main() -> ExitCode {
                 }
             };
             let worker_variant = worker_variant.as_deref().map(parse_worker_variant);
-            write_lifecycle(rinnegan_cli::training::resume_profiled(
+            write_lifecycle(rinnegan_cli::training::resume_profiled_with_stop(
                 &run,
                 additional_epochs,
                 workers,
@@ -436,6 +445,7 @@ fn main() -> ExitCode {
                     averaging,
                     disable_averaging,
                 },
+                stop_file.as_deref(),
             ))
         }
         Command::RegretConvert { source, config } => {

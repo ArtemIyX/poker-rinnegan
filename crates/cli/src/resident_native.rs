@@ -115,6 +115,21 @@ fn native_failure(error: NativeError, boundary: Boundary) -> ResidentFailure {
             receipt.receipt["available"] = json!(available);
             receipt
         }
+        NativeError::GenerationReceipt {
+            ref identity,
+            next_pass,
+            ..
+        } => {
+            let boundary = Boundary {
+                durable: Some(next_pass),
+                ..boundary
+            };
+            let mut receipt = ResidentFailure::new("CHECKPOINT_IO", 4, &error, boundary);
+            receipt.receipt["checkpoint_published"] = json!(true);
+            receipt.receipt["checkpoint_identity"] = json!(identity);
+            receipt.receipt["generation_receipt_published"] = json!(false);
+            receipt
+        }
         NativeError::Interrupted {
             boundary: ref stage,
         } => {
@@ -521,6 +536,7 @@ pub(super) fn start(
     {
         return Err(invalid("numeric tracing requires R1", boundary));
     }
+    peak.stop_file = options.stop_file.clone();
     peak.resume_profile.numeric_trace_bytes = options.numeric_trace_bytes;
     peak.resume_profile.choice_trace_bytes = options.choice_trace_bytes;
     peak.resume_profile.worker_variant = options.worker_variant;
@@ -628,6 +644,7 @@ pub(crate) fn resume(
     override_workers: Option<u32>,
     override_cadence: Option<u64>,
     profile: ResumeProfile,
+    stop_file: Option<&Path>,
 ) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let lock = if additional_epochs == 0 {
@@ -676,6 +693,7 @@ pub(crate) fn resume(
     }
     let workers = override_workers.unwrap_or(config.spec.training.workers);
     let mut peak = Peak::new(&config, boundary)?;
+    peak.stop_file = stop_file.map(Path::to_path_buf);
     peak.resume_profile = profile;
     peak.configured_workers = workers;
     peak.profile.startup_nanos = startup_nanos;
@@ -804,6 +822,8 @@ struct Peak {
     averaging: Option<WindowState>,
     new_averaging_window: bool,
     average_peak: usize,
+    stop_file: Option<PathBuf>,
+    cooperative_stop: bool,
 }
 
 /// Separate coordinator wall time from aggregate worker timings, which overlap.
@@ -1793,7 +1813,13 @@ fn execute(
             event(directory, &receipt, boundary)?;
             peak.sample_host("after-averaging", boundary)?;
         }
-        let scheduled = run.next_pass() == target
+        if let Some(path) = &peak.stop_file {
+            peak.cooperative_stop = path
+                .try_exists()
+                .map_err(|error| io_failure(error, boundary))?;
+        }
+        let scheduled = peak.cooperative_stop
+            || run.next_pass() == target
             || (run.next_pass() / config.spec.training.epoch_passes)
                 .is_multiple_of(peak.checkpoint_every_epochs);
         let mut stop = None;
@@ -1807,7 +1833,7 @@ fn execute(
                 "store": run.store().report_light(), "epoch": step_report}),
                 boundary,
             )?;
-            if run.next_pass() < target && samples.len() >= 5 {
+            if !peak.cooperative_stop && run.next_pass() < target && samples.len() >= 5 {
                 let forecast = project(
                     &samples,
                     target - run.next_pass(),
@@ -1976,11 +2002,21 @@ fn execute(
             if let Some(forecast) = stop {
                 return Err(forecast_refusal(&forecast, boundary));
             }
+            // A request during checkpoint I/O can stop at the boundary just
+            // published, without starting an additional epoch.
+            if let Some(path) = &peak.stop_file {
+                peak.cooperative_stop |= path
+                    .try_exists()
+                    .map_err(|error| io_failure(error, boundary))?;
+            }
         }
         let phase = peak.profile.phase(warming);
         phase.epochs += 1;
         phase.passes += run.next_pass() - pass;
         phase.elapsed_nanos += epoch_started.elapsed().as_nanos();
+        if peak.cooperative_stop {
+            break;
+        }
     }
     let teardown_started = Instant::now();
     drop(executor);
@@ -1994,7 +2030,7 @@ fn execute(
         directory,
         limits,
         started,
-        target - first_pass,
+        run.next_pass() - first_pass,
         &logical,
         parent,
         saved,
@@ -2017,7 +2053,7 @@ fn finish_report(
     saved: Option<PublishReceipt>,
     recovery: Option<Value>,
     restore_nanos: Option<String>,
-    peak: Peak,
+    mut peak: Peak,
 ) -> Result<Value, ResidentFailure> {
     let boundary = Boundary {
         committed: run.next_pass(),
@@ -2067,6 +2103,7 @@ fn finish_report(
         report["average_peak_bytes"] = json!(peak.average_peak);
     }
     report["status"] = json!("ok");
+    report["cooperative_stop"] = json!(peak.cooperative_stop);
     report["process_cpu_nanos"] =
         json!(process_cpu_nanos().map_err(|error| io_failure(error, boundary))?);
     report["backend"] = json!(match config.regret_format() {
@@ -2150,6 +2187,7 @@ fn finish_report(
         report["resident_geometry"] = json!(config.spec.resident_geometry);
         report["forecast"] = json!(peak.forecast);
         report["capacity_diagnostic_only"] = json!(peak.capacity_diagnostic_only);
+        peak.sample_host("finish", boundary)?;
         if let Some(monitor) = &peak.monitor {
             report["host_monitor"] = json!(
                 monitor

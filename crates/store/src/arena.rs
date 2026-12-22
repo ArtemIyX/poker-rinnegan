@@ -313,6 +313,13 @@ impl F32EpochStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct StreetMeasurement {
+    pub rows: u64,
+    pub prefixes: u64,
+    pub action_widths: [u64; MAX_WIDTH + 1],
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StoreReport {
     pub generation: u64,
@@ -1525,6 +1532,49 @@ impl ResidentStore {
             RegretView::I32 { units, .. } => crate::digest_bytes::signed_words(&mut hash, units),
         }
         hash.finalize().to_hex().to_string()
+    }
+
+    /// Count all occupied rows and prefix nodes by street at a durable boundary.
+    /// A width histogram uses indices 0 through MAX_WIDTH; width 0 is unused.
+    /// Prefix street is the most recent street edge in its root-to-node path.
+    /// The scan uses fixed counters and bounded parent walks, independent of store size.
+    pub fn street_measurements(&self) -> Result<[StreetMeasurement; 4], StoreError> {
+        let mut streets = [StreetMeasurement::default(); 4];
+        for entry in self.index.slots().iter().filter(|entry| entry.key != 0) {
+            let key = PackedKey::decode(entry.key, self.namespace.buckets)?;
+            let width = Descriptor::decode(entry.descriptor)?.width();
+            let street = &mut streets[usize::from(key.street())];
+            street.rows += 1;
+            street.action_widths[width] += 1;
+        }
+        let nodes = self.prefixes.nodes();
+        for index in 0..nodes.len() {
+            let mut current = index;
+            let street = loop {
+                let ancestor = nodes[current];
+                match ancestor.edge {
+                    Edge::Street(street) => break street,
+                    Edge::Action(_) => {
+                        let parent = usize::try_from(
+                            ancestor
+                                .parent
+                                .checked_sub(1)
+                                .ok_or(StoreError::Invalid("missing prefix parent"))?,
+                        )
+                        .map_err(|_| StoreError::Invalid("missing prefix parent"))?;
+                        if parent >= current {
+                            return Err(StoreError::Invalid("invalid prefix parent"));
+                        }
+                        current = parent;
+                    }
+                }
+            };
+            streets
+                .get_mut(usize::from(street))
+                .ok_or(StoreError::Invalid("invalid prefix street"))?
+                .prefixes += 1;
+        }
+        Ok(streets)
     }
 
     /// Full live range scan, explicitly separate from the constant-size epoch receipt.
