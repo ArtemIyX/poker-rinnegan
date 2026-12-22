@@ -1,0 +1,120 @@
+{
+  "schema": "targeted-branch-pilot-v1",
+  "baseline": "30c34dd14440ccbed4b26c088b733bb087a24104",
+  "selection": {
+    "manifest": "target/verification/m18/study-7582556/selection.json",
+    "sha256": "050ca0b16d818723840fbd3c4875b4f6b41d3fbbd331f6dbf51c5a21b4f41924",
+    "paths": "target/verification/m18/study-7582556/selected-branches.json",
+    "paths_sha256": "9c29ac77499653a907c295e2ac44d16384b4e3c3183d7a0c01738ed448c27f7e",
+    "count": 32,
+    "namespace": "exact-public-path-v1",
+    "require_all": true
+  },
+  "discovery": {
+    "blueprint": "target/verification/m16-5/learning/r1-10042368.blueprint",
+    "sha256": "3f1114f710a4a11d21a1d9ac877ff3fae1dd0a750e4442a5518e2b4009e7c0e6",
+    "boundary": 10042368,
+    "epoch_passes": 384,
+    "rows": 4728411
+  },
+  "parent": {
+    "release": "target/verification/m17/releases/local12-r1-17-ed3e1e3a40e5e33f",
+    "manifest_sha256": "f9a2af33e0a1714706978678d065bd4035e8de552d8efeb76bf9d98c46e6adc4",
+    "approval_sha256": "9c1cfe1e0b21a3fffe922af8daf47572852a87371ae679409e492747f01fe4e7",
+    "contract_sha256": "2bd1060c87936bebd29f6ace6d97142a01af644b63a570c9d5c53945a551f155",
+    "blueprint": "bundle/candidate/highest-export.blueprint",
+    "blueprint_sha256": "289108dfcccf66f63397b9f901891ea458fc31a1d8fcda6ad2bb221c35826e9e",
+    "generations": {
+      "79": "4928ee5b037f4b7f45a0e9cc5a2e158f5279d9c39624bcce5352d7870d546f9c",
+      "80": "5a8f36f33059a848f5fbe1ba176d124ba0b5ea39ee058fcde38402dfb2762b3c"
+    },
+    "boundary": 1000032,
+    "epoch_passes": 96,
+    "logical_digest": "0225a3458eab64fcfeeb61d19341838c64ce87a2cd58052e68699c2feb3825e8",
+    "schedule": "be936d982011a12dbb341768666df69a792121f864e26640efa8fd1946711070"
+  },
+  "identity": {
+    "variant": "R1",
+    "regrets": "f64",
+    "inference": "f32",
+    "policy": "current-v1",
+    "rules": "sixmax-v1",
+    "menu": "M-small-v1",
+    "model": "af42bcdf47a3716efd75a81d0cda42479ef14e779386d0e6fcf4987ecb4a0bd4",
+    "seed": 17,
+    "buckets": [
+      12,
+      12,
+      12
+    ],
+    "seat_order": "BTN-SB-BB-UTG-HJ-CO",
+    "bind_executable": true
+  },
+  "estimator": {
+    "version": "targeted-prefix-v1",
+    "alpha": {
+      "numerator": 1,
+      "denominator": 5
+    },
+    "depth_cap": 8,
+    "grid_bits": 53,
+    "baseline": "ordered CDF with last-positive fallback",
+    "allocation": "ceil(4*C/5) reserve then exact largest remainder selected proportional tickets; ties canonical action order",
+    "factor_max": 1.25,
+    "weight_max": 5.9604644775390625,
+    "mixture_l1_max": 1e-12,
+    "upstream": "regret delta",
+    "downstream": "returned continuation",
+    "terminal": "unweighted",
+    "rng": "absolute R1 pass, unchanged chance, six target rotations"
+  },
+  "work": {
+    "unit": "evaluated nonforced traverser child, including zero strategy probability",
+    "control_first": true,
+    "max_epochs": 125,
+    "max_passes": 12000,
+    "max_endpoint": 1012032,
+    "mismatch_max": 0.01,
+    "treatment_stop": "first complete epoch meeting sealed control count or cap",
+    "periodic_checkpoint_epochs": 250,
+    "final_zero_work_restore": true
+  },
+  "resources": {
+    "job_commit_bytes": 51539607552,
+    "internal_bytes": 42949672960,
+    "availability_guard_bytes": 3221225472,
+    "free_disk_floor_bytes": 53687091200,
+    "growth_margin": 0.2,
+    "arm_seconds": 120,
+    "arm_application_write_bytes": 2147483648,
+    "cumulative": true
+  },
+  "evaluation": {
+    "domain": "m19-targeted-v1",
+    "diagnostic_seeds": [
+      190001,
+      190002
+    ],
+    "deck_seed": 190003,
+    "action_seed": 190004,
+    "seed_derivation": "first 8 BLAKE3 bytes LE of domain bytes || diagnostic_seed LE64 || component_seed LE64 || stratum ordinal U8",
+    "hands_per_stratum": 256,
+    "batches": 2,
+    "strata": 4,
+    "bootstrap_seed": 190005,
+    "replicates": 10000,
+    "bootstrap": "SplitMix64 rejection sampled; paired whole hands within batch and stratum; pooled ratios; linear interpolation (n-1)p",
+    "safety_groups": 256,
+    "safety_hands": 3072,
+    "safety_lineup": "frozen Phase 23 five opponents"
+  },
+  "decision": {
+    "lower_pooled_pp_strictly_greater": 2,
+    "nonpassive_positive_each_batch": true,
+    "both_streets_nonnegative": true,
+    "safety_upper_nonnegative": true,
+    "all_integrity_and_resource_checks_required": true,
+    "undefined_blocks": true,
+    "trigger_failure": "trigger-only deferral; no mutable training; register follow-up only"
+  }
+}
