@@ -4,13 +4,14 @@ use rinnegan_abstraction::{
     cache::AssignmentCache,
 };
 use rinnegan_cfr::sample::choose_weighted;
+use rinnegan_trainer::{DecisionKey, Row, serial::TraceEvent};
 use rinnegan_trainer::{
     PathEdge, RunIdentity, RunLimits, SerialRun, adapter,
     digest::logical_digest,
     targeted::{GRID, TargetTrie, Targeting, baseline_tickets, proposal},
 };
 use serde_json::json;
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 #[path = "targeted_branch/pilot.rs"]
 mod pilot;
@@ -194,6 +195,20 @@ fn weighted_oracle() {
                 .all(|(a, b)| (a - b).abs() <= 1e-10)
         );
     }
+    // Independent chance outcomes, each followed by an opponent and a target
+    // whose second action has zero strategy mass but is still evaluated. The
+    // exact counterfactual regret of that action is
+    // (1/2) * ((1/4) * 8 + (3/4) * (-4)) = -1/2.
+    let q = proposal(&[0.5, 0.5], 1).unwrap().unwrap();
+    let mut zero_reach = [0.0, 0.0];
+    for (chance, values) in [(0.25, [2.0, 10.0]), (0.75, [6.0, 2.0])] {
+        let reach = chance * q.probability(0);
+        let upstream = q.ratio(0).unwrap();
+        for (regret, value) in zero_reach.iter_mut().zip(values) {
+            *regret += reach * upstream * (value - values[0]);
+        }
+    }
+    assert_eq!(zero_reach, [0.0, -0.5]);
     let controls = [
         ("omitted_upstream", Weighting::MissingPrefix),
         ("omitted_downstream", Weighting::MissingSuffix),
@@ -219,7 +234,7 @@ fn weighted_oracle() {
         .collect();
     println!(
         "M19_ORACLE {}",
-        json!({"baseline":baseline,"corrected":corrected,"negative_controls":negative_controls})
+        json!({"baseline":baseline,"corrected":corrected,"negative_controls":negative_controls,"chance_zero_reach":zero_reach})
     );
 }
 
@@ -286,6 +301,140 @@ fn r1_noop() {
     );
 }
 
+// Search the original R1 sampler's monotone grid selection directly, without
+// relying on the production CDF-ticket implementation.
+fn independent_tickets(policy: &[f64], action: usize) -> u64 {
+    let boundary = |ordinal| {
+        let (mut low, mut high) = (0, GRID);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if choose_weighted(policy, mid as f64 / GRID as f64).unwrap() >= ordinal {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    };
+    boundary(action + 1) - boundary(action)
+}
+
+type TracePath = Vec<(u8, u8)>;
+
+struct TraceOracle<'a> {
+    nodes: BTreeMap<TracePath, &'a TraceEvent>,
+    frozen: &'a BTreeMap<DecisionKey, Row>,
+    seat: usize,
+    weighted_targets: usize,
+    unit_targets: usize,
+}
+
+impl TraceOracle<'_> {
+    fn child(&mut self, path: &[(u8, u8)], edge: (u8, u8), upstream: f64) -> f64 {
+        let mut next = path.to_vec();
+        next.push(edge);
+        self.visit(&next, upstream)
+    }
+
+    fn visit(&mut self, path: &[(u8, u8)], upstream: f64) -> f64 {
+        let event = *self.nodes.get(path).unwrap();
+        match event {
+            TraceEvent::Terminal { utilities, .. } => utilities[self.seat] as f64,
+            TraceEvent::Forced { .. } => self.child(path, (0, 0), upstream),
+            TraceEvent::Reveal { .. } => {
+                let next_street = 1 + path.iter().filter(|(tag, _)| *tag == 1).count() as u8;
+                self.child(path, (1, next_street), upstream)
+            }
+            TraceEvent::Opponent {
+                key,
+                policy,
+                selected,
+                unit53,
+                ..
+            } => {
+                let baseline = self.frozen.get(key).map_or_else(
+                    || vec![1.0 / policy.len() as f64; policy.len()],
+                    |row| rinnegan_cfr::full::regret_matching(&row.regrets).unwrap(),
+                );
+                let unit = unit53.unwrap();
+                assert_eq!(
+                    choose_weighted(policy, unit as f64 / GRID as f64).unwrap(),
+                    *selected
+                );
+                let p = independent_tickets(&baseline, *selected);
+                let q = independent_tickets(policy, *selected);
+                assert!(p > 0 && q > 0);
+                let ratio = p as f64 / q as f64;
+                assert!(ratio <= 1.25);
+                ratio * self.child(path, (0, *selected as u8), upstream * ratio)
+            }
+            TraceEvent::Target {
+                key,
+                policy,
+                action_values,
+                utility,
+                delta,
+                ..
+            } => {
+                let frozen = self.frozen.get(key).map_or_else(
+                    || vec![1.0 / policy.len() as f64; policy.len()],
+                    |row| rinnegan_cfr::full::regret_matching(&row.regrets).unwrap(),
+                );
+                assert_eq!(frozen, *policy);
+                let values: Vec<_> = (0..policy.len())
+                    .map(|i| self.child(path, (0, i as u8), upstream))
+                    .collect();
+                for (&actual, &expected) in action_values.iter().zip(&values) {
+                    assert!((actual - expected).abs() <= 1e-10);
+                }
+                let node = frozen.iter().zip(&values).map(|(p, v)| p * v).sum::<f64>();
+                assert!((*utility - node).abs() <= 1e-10);
+                for (&actual, &value) in delta.iter().zip(&values) {
+                    assert!((actual - upstream * (value - node)).abs() <= 1e-10);
+                }
+                if upstream != 1.0 {
+                    self.weighted_targets += 1;
+                } else {
+                    self.unit_targets += 1;
+                }
+                node
+            }
+            TraceEvent::PrunedTarget { .. } => panic!("targeted walker cannot prune"),
+        }
+    }
+}
+
+fn trace_oracle(
+    frozen: &BTreeMap<DecisionKey, Row>,
+    report: &rinnegan_trainer::PassReport,
+) -> (usize, usize) {
+    let mut nodes = BTreeMap::new();
+    for event in &report.trace {
+        let path = match event {
+            TraceEvent::Opponent { key, .. }
+            | TraceEvent::Target { key, .. }
+            | TraceEvent::PrunedTarget { key, .. } => &key.path,
+            TraceEvent::Forced { path, .. }
+            | TraceEvent::Reveal { path }
+            | TraceEvent::Terminal { path, .. } => path,
+        };
+        let encoded = path
+            .iter()
+            .map(|edge| edge.encoded())
+            .collect::<TracePath>();
+        assert!(nodes.insert(encoded, event).is_none());
+    }
+    let mut oracle = TraceOracle {
+        nodes,
+        frozen,
+        seat: report.target.index(),
+        weighted_targets: 0,
+        unit_targets: 0,
+    };
+    assert!((oracle.visit(&[], 1.0) - report.utility).abs() <= 1e-10);
+    (oracle.weighted_targets, oracle.unit_targets)
+}
+
 #[test]
 fn sibling_isolation() {
     let rules = adapter::reference_rules().unwrap();
@@ -300,10 +449,16 @@ fn sibling_isolation() {
         treatment: true,
     };
     let mut sampled = 0;
+    let mut weighted = 0;
+    let mut unit = 0;
     for _ in 0..6 {
+        let frozen = run.rows.clone();
         let report = run
-            .run_targeted_pass(&rules, model(), &mut cache, false, &targets)
+            .run_targeted_pass(&rules, model(), &mut cache, true, &targets)
             .unwrap();
+        let (weighted_targets, unit_targets) = trace_oracle(&frozen, &report);
+        weighted += weighted_targets;
+        unit += unit_targets;
         let telemetry = report.targeted.unwrap();
         telemetry.validate(&targets).unwrap();
         sampled += telemetry.traces.len();
@@ -312,5 +467,10 @@ fn sibling_isolation() {
         assert!(telemetry.traces.iter().all(|e| e.depth <= 2));
     }
     assert!(sampled > 0);
+    assert!(weighted > 0 && unit > 0);
     assert!(!run.rows.is_empty());
+    println!(
+        "M19_TRACE_ORACLE {}",
+        json!({"sampled_examples":sampled,"weighted_targets":weighted,"unit_targets":unit})
+    );
 }
