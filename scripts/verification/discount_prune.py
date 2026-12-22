@@ -223,13 +223,14 @@ def sampled_chunk_imbalance(run, start, end):
     return spread(samples)
 
 
-def validate_pruning(state):
+def validate_pruning(state, *, warmup_epochs=96, interval_epochs=16):
     """Check committed R3 pass fairness and exact legal/evaluated accounting."""
     total = state["next_pass"]
     counters = state["counters"]
     passes = counters["pruning_passes"]
-    warmup_per_seat = min(total, WARMUP) // 6
-    forced_epochs = max(0, (total // EPOCH - 112) // 16 + 1)
+    warmup = warmup_epochs * EPOCH
+    warmup_per_seat = min(total, warmup) // 6
+    forced_epochs = max(0, (total // EPOCH - warmup_epochs) // interval_epochs)
     v.require_matching(passes["warmup"], [warmup_per_seat] * 6, "absolute pruning warmup")
     v.require_matching(passes["forced"], [forced_epochs] * 6, "forced six-seat schedule")
     for seat in range(6):
@@ -249,7 +250,7 @@ def validate_pruning(state):
         v.require_matching(classified, legal, "classified target actions")
         if skipped > pruning.get("eligible", 0) or (street == 3 and skipped):
             raise RuntimeError("pruning protection invariant failed")
-        if total <= WARMUP and skipped:
+        if total <= warmup and skipped:
             raise RuntimeError("warmup pruned target actions")
         counts["legal"] += legal
         for key in counts.keys() - {"legal"}:
@@ -283,7 +284,7 @@ def example_identity(example):
     return v.canonical_json([logical, token])
 
 
-def diagnostic_revisits(run, end):
+def diagnostic_revisits(run, end, *, forced_epoch=112):
     """Fixed skipped cohort and exact later epoch-level mask evidence."""
     examples = []
     for path in sorted((run / "pruning-examples").glob("pass-*.json")):
@@ -341,7 +342,7 @@ def diagnostic_revisits(run, end):
                     raise RuntimeError("duplicate full-pass example coverage")
                 coverage[row["pass"]] = row
     if coverage:
-        forced_block = range((112 - 1) * EPOCH, (112 - 1) * EPOCH + 6)
+        forced_block = range((forced_epoch - 1) * EPOCH, (forced_epoch - 1) * EPOCH + 6)
         if not all(p in coverage for p in forced_block):
             raise RuntimeError("missing forced full-pass diagnostic coverage")
     return dict(observed_examples=len(examples), selected=len(cohort),
