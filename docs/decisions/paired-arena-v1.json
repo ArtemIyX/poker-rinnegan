@@ -1,0 +1,632 @@
+{
+  "version": "paired-arena-v1",
+  "baseline": "a3cab63b8ba36fdb32a1f127e1d7effeb62f64c0",
+  "inventory": "target/verification/m15/qualification/blueprint-inventory.json",
+  "source_inventory": "target/verification/m15/qualification/source-inventory.json",
+  "rules": {
+    "seats": 6,
+    "stack_chips": 10000,
+    "big_blind_chips": 100,
+    "rotations": 6,
+    "arms": 2
+  },
+  "rng": {
+    "pilot": 23001,
+    "evaluation": 23002,
+    "strategy": 23003,
+    "bootstrap": 23004,
+    "probes": 23005,
+    "attacker_fitting": 23006,
+    "challenge": 23007
+  },
+  "primary_admission": {
+    "minimum_groups": 1024,
+    "maximum_groups": 8192,
+    "pilot_groups": 256,
+    "target_half_width_bb_per_hand": 0.01,
+    "z": 1.96
+  },
+  "statistics": {
+    "bootstrap_resamples": 10000,
+    "percentiles": [
+      0.025,
+      0.975
+    ],
+    "interpolation": "linear",
+    "superiority_margin_mbb_per_hand": 5,
+    "compression_margin_mbb_per_hand": -5
+  },
+  "coverage": {
+    "minimum_common_distinct_exact_keys_per_street": 32,
+    "minimum_seats_per_street": 6,
+    "actual_exact_fraction_strictly_greater_than": 0.5,
+    "archived_queries": 1303,
+    "diagnostic_hands": 1024,
+    "pot_categories": [
+      "unopened",
+      "limped",
+      "single-raised",
+      "multi-raised"
+    ],
+    "spr_bands": [
+      1,
+      3,
+      6,
+      12
+    ]
+  },
+  "attacker": {
+    "target": "primary-R1-17-1-f32",
+    "hands": 2048,
+    "rules": [
+      "passive",
+      "uniform",
+      "aggressive"
+    ],
+    "tie_break": [
+      "passive",
+      "uniform",
+      "aggressive"
+    ]
+  },
+  "resources": {
+    "arena_bytes": 536870912,
+    "docker_bytes": 2147483648,
+    "free_disk_floor_bytes": 53687091200,
+    "concurrent_groups": 1
+  },
+  "studies": [
+    {
+      "id": "primary-pilot",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 256,
+      "deck_seed": 23001,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "primary",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": null,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "replication-29",
+      "candidate": "replicate-R3-29-1-f32",
+      "incumbent": "replicate-R1-29-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "replication-43",
+      "candidate": "replicate-R3-43-1-f32",
+      "incumbent": "replicate-R1-43-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "discounting-17",
+      "candidate": "primary-R2-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "discounting-29",
+      "candidate": "replicate-R2-29-1-f32",
+      "incumbent": "replicate-R1-29-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "discounting-43",
+      "candidate": "replicate-R2-43-1-f32",
+      "incumbent": "replicate-R1-43-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "compression-r1",
+      "candidate": "primary-R1-17-1-u8",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "compression-r2",
+      "candidate": "primary-R2-17-1-u8",
+      "incumbent": "primary-R2-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "compression-r3",
+      "candidate": "primary-R3-17-1-u8",
+      "incumbent": "primary-R3-17-1-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "averaging-preflop-only",
+      "candidate": "micro-preflop-only-average-f32",
+      "incumbent": "micro-disabled-current-f32",
+      "opponents": [
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "micro",
+      "layout": "single"
+    },
+    {
+      "id": "averaging-postflop-only",
+      "candidate": "micro-postflop-only-average-f32",
+      "incumbent": "micro-disabled-current-f32",
+      "opponents": [
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "micro",
+      "layout": "single"
+    },
+    {
+      "id": "averaging-combined",
+      "candidate": "micro-combined-average-f32",
+      "incumbent": "micro-disabled-current-f32",
+      "opponents": [
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32",
+        "micro-disabled-current-f32"
+      ],
+      "groups": 512,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "micro",
+      "layout": "single"
+    },
+    {
+      "id": "self-play-r1",
+      "candidate": "primary-R1-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "primary-R1-17-1-f32",
+        "primary-R1-17-1-f32",
+        "primary-R1-17-1-f32",
+        "primary-R1-17-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "self-play-r3",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R3-17-1-f32",
+      "opponents": [
+        "primary-R3-17-1-f32",
+        "primary-R3-17-1-f32",
+        "primary-R3-17-1-f32",
+        "primary-R3-17-1-f32",
+        "primary-R3-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "diagnostic-uniform",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "uniform",
+        "uniform",
+        "uniform",
+        "uniform",
+        "uniform"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "diagnostic-passive",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "passive",
+        "passive",
+        "passive",
+        "passive",
+        "passive"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "diagnostic-heuristic",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "heuristic",
+        "heuristic",
+        "heuristic",
+        "heuristic",
+        "heuristic"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "direct-substitution",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "primary-R1-17-1-f32",
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "direct"
+    },
+    {
+      "id": "balanced-teams",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "team"
+    },
+    {
+      "id": "progression-r1-17",
+      "candidate": "primary-R1-17-1-f32",
+      "incumbent": "earlier-R1-17-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r1-29",
+      "candidate": "replicate-R1-29-1-f32",
+      "incumbent": "earlier-R1-29-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r1-43",
+      "candidate": "replicate-R1-43-1-f32",
+      "incumbent": "earlier-R1-43-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r2-17",
+      "candidate": "primary-R2-17-1-f32",
+      "incumbent": "earlier-R2-17-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r2-29",
+      "candidate": "replicate-R2-29-1-f32",
+      "incumbent": "earlier-R2-29-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r2-43",
+      "candidate": "replicate-R2-43-1-f32",
+      "incumbent": "earlier-R2-43-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r3-17",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "earlier-R3-17-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r3-29",
+      "candidate": "replicate-R3-29-1-f32",
+      "incumbent": "earlier-R3-29-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "progression-r3-43",
+      "candidate": "replicate-R3-43-1-f32",
+      "incumbent": "earlier-R3-43-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "calibration-r1-17",
+      "candidate": "primary-R1-17-1-f32",
+      "incumbent": "calibration-R1-17-f32",
+      "opponents": [
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32",
+        "primary-R1-17-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23002,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    },
+    {
+      "id": "attacker-challenge",
+      "candidate": "primary-R3-17-1-f32",
+      "incumbent": "primary-R1-17-1-f32",
+      "opponents": [
+        "attacker-frozen",
+        "replicate-R1-29-1-f32",
+        "replicate-R1-43-1-f32",
+        "replicate-R2-29-1-f32",
+        "replicate-R2-43-1-f32"
+      ],
+      "groups": 128,
+      "deck_seed": 23007,
+      "strategy_seed": 23003,
+      "bootstrap_seed": 23004,
+      "profile": "local12",
+      "layout": "single"
+    }
+  ]
+}
