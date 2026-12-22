@@ -7,6 +7,7 @@ mod averaging;
 pub(super) mod replay;
 use crate::{
     config::{TrainingConfig, read_bounded, resident_training_config},
+    manifest::SavePolicy,
     training::{self, CHECKPOINTS, LifecycleError, ResumeProfile, SNAPSHOT},
 };
 use averaging::WindowState;
@@ -178,6 +179,201 @@ pub(crate) fn is_native(directory: &Path) -> Result<bool, ResidentFailure> {
     }
 }
 
+const BLUEPRINT_SCRATCH: usize = 8 << 20;
+const BLUEPRINT_MAX_FILE: u64 = 2 << 30;
+const APPLICATION_WRITE_CAP: u64 = 150 << 30;
+
+// Canonical path tokens occupy two bytes each, each action is nine bytes,
+// and each probability four. Charge 1 KiB per row plus both envelopes.
+fn blueprint_staging_bytes(
+    run: &ResidentRun,
+    config: &TrainingConfig,
+    boundary: Boundary,
+) -> Result<u64, ResidentFailure> {
+    if !config.spec.storage.exports_blueprint() {
+        return Ok(0);
+    }
+    let one_file = (run.store().row_count() as u64)
+        .checked_mul(1024)
+        .and_then(|bytes| bytes.checked_add(1 << 20))
+        .ok_or_else(|| numeric(boundary))?;
+    if one_file > BLUEPRINT_MAX_FILE {
+        return Err(ResidentFailure::capacity(
+            "blueprint_file",
+            None,
+            one_file,
+            BLUEPRINT_MAX_FILE,
+            boundary,
+        ));
+    }
+    Ok(one_file * 2)
+}
+
+fn persistence_admission(
+    run: &ResidentRun,
+    config: &TrainingConfig,
+    directory: &Path,
+    limits: ResidentLimits,
+    peak: &mut Peak,
+    boundary: Boundary,
+) -> Result<(), ResidentFailure> {
+    let store = run.store().report_light();
+    let scratch = other_allowance(limits, boundary)?;
+    let compression = if config.spec.storage.zstd_level.is_some() {
+        rinnegan_store::codec::COMPRESSION_SCRATCH_BYTES
+    } else {
+        0
+    };
+    let blueprint_index = if config.spec.storage.exports_blueprint() {
+        let index = store
+            .rows
+            .checked_mul(40)
+            .ok_or_else(|| numeric(boundary))?;
+        admit_category("arena_index", index, 256 << 20, boundary)?;
+        checked_sum(&[BLUEPRINT_SCRATCH, index], boundary)?
+    } else {
+        0
+    };
+    peak.persistence_extra_other = peak
+        .persistence_extra_other
+        .max(compression.max(blueprint_index));
+    admit_category(
+        "other",
+        checked_sum(
+            &[store.allocated.other, scratch, peak.persistence_extra_other],
+            boundary,
+        )?,
+        limits.ledger.other,
+        boundary,
+    )?;
+    let checkpoint = if config.spec.storage.policy() == SavePolicy::MemoryOnly {
+        0
+    } else {
+        rinnegan_store::codec::forecast_bytes_with_codec(run.store(), config.spec.storage.codec())
+            .map_err(|error| native_failure(error, boundary))?
+    };
+    let staging = checkpoint
+        .checked_add(blueprint_staging_bytes(run, config, boundary)?)
+        .ok_or_else(|| numeric(boundary))?;
+    let required = config
+        .spec
+        .storage
+        .min_free_bytes
+        .checked_add(staging)
+        .ok_or_else(|| numeric(boundary))?;
+    check_floor(directory, required, boundary)?;
+    let writes = peak
+        .checkpoint_bytes_written
+        .checked_add(staging)
+        .ok_or_else(|| numeric(boundary))?;
+    if writes > APPLICATION_WRITE_CAP {
+        return Err(ResidentFailure::capacity(
+            "application_writes",
+            None,
+            writes,
+            APPLICATION_WRITE_CAP,
+            boundary,
+        ));
+    }
+    Ok(())
+}
+
+fn export_blueprint(
+    run: &ResidentRun,
+    config: &TrainingConfig,
+    directory: &Path,
+    writer: &WriterLock,
+    limits: ResidentLimits,
+    logical: &str,
+    boundary: Boundary,
+) -> Result<Value, ResidentFailure> {
+    use rinnegan_arena::{
+        Encoding, ReaderLimits,
+        export::{self, ExportOptions},
+    };
+    let staging_bytes = blueprint_staging_bytes(run, config, boundary)?;
+    check_floor(
+        directory,
+        config
+            .spec
+            .storage
+            .min_free_bytes
+            .checked_add(staging_bytes)
+            .ok_or_else(|| numeric(boundary))?,
+        boundary,
+    )?;
+    let parent = directory.join("blueprints");
+    fs::create_dir_all(&parent).map_err(|error| io_failure(error, boundary))?;
+    let staging = tempfile::tempdir_in(&parent).map_err(|error| io_failure(error, boundary))?;
+    let source = staging.path().join("policy.bin");
+    let policy = export_resident_policy(&source, run).map_err(|error| match error {
+        PolicyError::Capacity => ResidentFailure::new("CAPACITY", 3, error, boundary),
+        PolicyError::Io(error) => io_failure(error, boundary),
+        _ => ResidentFailure::new("POLICY", 2, error, boundary),
+    })?;
+    let source_bytes = fs::metadata(&source)
+        .map_err(|error| io_failure(error, boundary))?
+        .len();
+    let name = format!("pass-{:012}.bp", run.next_pass());
+    let path = parent.join(&name);
+    let row_count = run.store().row_count();
+    let index_bytes = row_count.checked_mul(40).ok_or_else(|| numeric(boundary))?;
+    let available = limits
+        .ledger
+        .other
+        .saturating_sub(run.store().report_light().allocated.other)
+        .saturating_sub(other_allowance(limits, boundary)?);
+    admit_category(
+        "other",
+        checked_sum(&[BLUEPRINT_SCRATCH, index_bytes], boundary)?,
+        available,
+        boundary,
+    )?;
+    let reader = ReaderLimits {
+        max_file_bytes: staging_bytes / 2,
+        max_rows: row_count as u64,
+        max_slots: run.store().payload_slots() as u64,
+        index_bytes,
+        scratch_bytes: BLUEPRINT_SCRATCH,
+        ..ReaderLimits::default()
+    };
+    let receipt = export::export(
+        &source,
+        &path,
+        &ExportOptions {
+            limits: reader,
+            buckets: config.buckets(),
+            variant: config.spec.training.variant.clone(),
+            variant_fingerprint: config
+                .spec
+                .learning_fingerprint
+                .clone()
+                .ok_or_else(|| invalid("missing learning fingerprint", boundary))?,
+            generation: format!("resident-{}-{}", run.next_pass(), logical),
+            encoding: Encoding::F32,
+            expected_source_digest: Some(policy.policy_digest),
+            buffer_bytes: 64 << 10,
+        },
+    )
+    .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
+    let record = json!({
+        "path": path, "file": name, "digest": receipt.digest,
+        "next_pass": run.next_pass(), "logical_digest": logical,
+        "learning_fingerprint": config.spec.learning_fingerprint,
+        "file_bytes": receipt.file_bytes, "source_bytes_written": source_bytes,
+        "policy_digest": receipt.metadata.source.policy_digest,
+        "index_bytes": receipt.index_bytes,
+    });
+    let mut pointer = serde_json::to_vec(&record)
+        .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
+    pointer.push(b'\n');
+    // Seal the independently verified immutable file before replacing the
+    // authoritative pointer through the store's platform durability rules.
+    publish::publish_run_pointer(writer, "blueprints", "BLUEPRINT_CURRENT", &pointer)
+        .map_err(|error| native_failure(error, boundary))?;
+    Ok(record)
+}
+
 // Save/restore and report temporaries may overlap with the resident store.
 // The codec and trainer separately constrain their own allocations; preflight
 // the sum here before either can allocate from the Other category.
@@ -197,6 +393,15 @@ fn other_allowance(limits: ResidentLimits, boundary: Boundary) -> Result<usize, 
         boundary,
     )?;
     Ok(scratch)
+}
+
+fn next_opponent_words(run: &ResidentRun) -> [u64; 8] {
+    let mut opponent = rinnegan_cards::Stream::new(
+        run.identity().seed,
+        run.next_pass(),
+        rinnegan_cards::StreamDomain::Opponent,
+    );
+    std::array::from_fn(|_| opponent.next_u64())
 }
 
 fn state_report(run: &ResidentRun, logical: &str) -> Value {
@@ -278,6 +483,16 @@ fn metadata(
             "digest": street.component_hash,
         })).collect::<Vec<_>>(),
     });
+    if config.spec.schema == 2 {
+        metadata["storage"]["persistence"] = json!({
+            "save_policy": config.spec.storage.policy(),
+            "interval_seconds": config.spec.storage.save_interval_seconds,
+            "codec": config.spec.storage.checkpoint_codec,
+            "zstd_level": config.spec.storage.zstd_level,
+            "export_blueprint": config.spec.storage.exports_blueprint(),
+            "observation_every_epochs": config.spec.storage.observation_every_epochs,
+        });
+    }
     if config.is_r1() {
         metadata["experiment_fingerprint"] = json!(config.spec.experiment_fingerprint);
         metadata["learning_fingerprint"] = json!(config.spec.learning_fingerprint);
@@ -385,12 +600,13 @@ fn recover_run(
         ));
     }
     let average_peak = std::cell::Cell::new(0);
-    restore::recover_with_format(
+    restore::recover_with_format_and_retention(
         &directory.join(CHECKPOINTS),
         namespace_with_buckets(config.identity, config.buckets())
             .map_err(|error| ResidentFailure::trainer(error, Boundary::default()))?,
         limits,
         config.regret_format(),
+        config.spec.storage.keep_generations as usize,
         |manifest| {
             ResidentRun::validate_checkpoint_metadata_with_variant(
                 state_metadata(manifest, config)?,
@@ -482,6 +698,25 @@ pub(super) fn start(
     }
     let config = resident_training_config(config_path)
         .map_err(|error| ResidentFailure::config(error, boundary))?;
+    if config.spec.schema == 1 && config.spec.storage.keep_generations < 2 {
+        return Err(invalid(
+            "legacy resident publication requires at least two generations",
+            boundary,
+        ));
+    }
+    if options.import_run.is_some() && config.spec.schema != 2 {
+        return Err(invalid("resident import requires schema 2", boundary));
+    }
+    if config.spec.schema == 2
+        && (options.averaging.is_some()
+            || options.worker_variant.is_some()
+            || options.aggregate_cache_bytes.is_some())
+    {
+        return Err(invalid(
+            "schema 2 excludes averaging and worker experiments",
+            boundary,
+        ));
+    }
     if config.spec.training.diagnostic_source.is_some() {
         return Err(invalid(
             "diagnostic source configurations require regret-convert",
@@ -562,6 +797,33 @@ pub(super) fn start(
         .find(|ancestor| ancestor.is_dir())
         .ok_or_else(|| invalid("run root has no existing parent directory", boundary))?;
     check_floor(parent, config.spec.storage.min_free_bytes, boundary)?;
+    if config.spec.schema == 2 {
+        let planned = json!({
+            "save_policy": config.spec.storage.policy(),
+            "export_blueprint": config.spec.storage.exports_blueprint(),
+            "retention": config.spec.storage.keep_generations,
+            "loss_warning": "Unexpected termination can lose all work after the last verified checkpoint. Blueprint files cannot resume training."
+        });
+        eprintln!("{planned}");
+        let reserve = if config.spec.storage.zstd_level.is_some() {
+            rinnegan_store::codec::COMPRESSION_SCRATCH_BYTES
+        } else if config.spec.storage.exports_blueprint() {
+            12 << 20
+        } else {
+            0
+        };
+        if reserve > 0 {
+            admit_category(
+                "persistence_scratch",
+                reserve,
+                limits
+                    .ledger
+                    .other
+                    .saturating_sub(other_allowance(limits, boundary)?),
+                boundary,
+            )?;
+        }
+    }
     let directory = config.run_root.join(&config.spec.run_id);
     fs::create_dir_all(&config.run_root)
         .and_then(|_| fs::create_dir(&directory))
@@ -600,24 +862,71 @@ pub(super) fn start(
         return Err(invalid("snapshotted experiment identity differs", boundary));
     }
     peak.sample_host("before-allocation", boundary)?;
-    let run = if config.is_r1() {
-        ResidentRun::new_r1_with_profile_format_and_variant(
-            config.identity,
-            config.limits,
-            limits,
-            config.spec.training.epoch_passes,
-            config.buckets(),
-            config.regret_format(),
-            config.learning_variant(),
-        )
-    } else {
-        ResidentRun::new(config.identity, config.limits, limits)
-    }
-    .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    let run =
+        if let Some(source) = &options.import_run {
+            let _source_reader = WriterLock::acquire_reader(source).map_err(lock_error)?;
+            let source_config = resident_training_config(&source.join(SNAPSHOT))
+                .map_err(|error| ResidentFailure::config(error, boundary))?;
+            if source_config.identity != config.identity
+                || source_config.limits != config.limits
+                || source_config.spec.resident_geometry != config.spec.resident_geometry
+                || source_config.spec.learning_fingerprint != config.spec.learning_fingerprint
+            {
+                return Err(invalid(
+                    "imported run learning identity, schedule or geometry differs",
+                    boundary,
+                ));
+            }
+            let overlapping_cards = checked_sum(
+                &[
+                    config.model.model_bytes(),
+                    source_config.model.model_bytes(),
+                ],
+                boundary,
+            )?;
+            admit_category("cards", overlapping_cards, limits.ledger.cards, boundary)?;
+            peak.cards = peak.cards.max(overlapping_cards);
+            let restored = recover_run(source, &source_config, limits)?;
+            let (run, timings, _) = restored.value;
+            if WindowState::decode(&restored.manifest, &source_config)
+                .map_err(|error| native_failure(error, boundary))?
+                .is_some()
+                || run.next_pass() >= target
+            {
+                return Err(invalid(
+                    "import requires unaveraged state before target",
+                    boundary,
+                ));
+            }
+            peak.profile.restore_digest = timings;
+            let mut copied_samples = Vec::new();
+            for sample in read_capacity_samples(source, run.next_pass(), boundary)? {
+                record_capacity_sample(&directory, &sample, &mut copied_samples, boundary)?;
+            }
+            training::write_json(&directory.join("import.json"), &json!({
+            "source": source, "receipt": restored.receipt,
+            "next_pass": run.next_pass(), "logical_digest": restored.manifest.logical_digest,
+            "learning_fingerprint": config.spec.learning_fingerprint,
+        })).map_err(|error| lifecycle_failure(error, boundary))?;
+            Ok(run)
+        } else if config.is_r1() {
+            ResidentRun::new_r1_with_profile_format_and_variant(
+                config.identity,
+                config.limits,
+                limits,
+                config.spec.training.epoch_passes,
+                config.buckets(),
+                config.regret_format(),
+                config.learning_variant(),
+            )
+        } else {
+            ResidentRun::new(config.identity, config.limits, limits)
+        }
+        .map_err(|error| ResidentFailure::trainer(error, boundary))?;
     peak.sample_host("after-allocation", boundary)?;
     event(
         &directory,
-        &json!({"event": "start", "run_id": config.spec.run_id, "next_pass": 0}),
+        &json!({"event": "start", "run_id": config.spec.run_id, "next_pass": run.next_pass()}),
         boundary,
     )?;
     execute(
@@ -659,6 +968,14 @@ pub(crate) fn resume(
     let startup_nanos = started.elapsed().as_nanos();
     let admission_started = Instant::now();
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    if config.spec.schema == 2
+        && (override_workers.is_some() || override_cadence.is_some() || profile.requested())
+    {
+        return Err(invalid(
+            "schema 2 requires fixed execution and persistence settings",
+            boundary,
+        ));
+    }
     if profile.averaging.is_some() && config.learning_variant() != LearningVariant::R1 {
         return Err(invalid("averaging is unsupported with R2 or R3", boundary));
     }
@@ -753,6 +1070,7 @@ pub(crate) fn resume(
         ));
     }
     peak.sample_host("after-restore", boundary)?;
+    peak.durable_pass = boundary.durable;
     if additional_epochs == 0 {
         return finish_report(
             &run,
@@ -795,6 +1113,57 @@ pub(crate) fn resume(
     )
 }
 
+/// Monotonic time is supplied by the coordinator. A successful save starts
+/// a fresh interval; missed deadlines cannot cause a burst of saves.
+struct SaveSchedule<C> {
+    policy: SavePolicy,
+    cadence: u64,
+    interval: Option<std::time::Duration>,
+    last_save: Instant,
+    now: C,
+}
+
+impl<C: Fn() -> Instant> SaveSchedule<C> {
+    fn new(policy: SavePolicy, cadence: u64, interval_seconds: Option<u64>, now: C) -> Self {
+        Self {
+            policy,
+            cadence,
+            interval: interval_seconds.map(std::time::Duration::from_secs),
+            last_save: now(),
+            now,
+        }
+    }
+
+    fn due(&self, epoch: u64, final_boundary: bool) -> bool {
+        match self.policy {
+            SavePolicy::MemoryOnly => false,
+            SavePolicy::OnExit => final_boundary,
+            SavePolicy::Periodic => final_boundary || epoch.is_multiple_of(self.cadence),
+            SavePolicy::Interval => {
+                final_boundary
+                    || self.interval.is_some_and(|interval| {
+                        (self.now)().duration_since(self.last_save) >= interval
+                    })
+            }
+        }
+    }
+
+    fn interval_observation(&self) -> Option<Value> {
+        self.interval.map(|interval| {
+            let elapsed = (self.now)().duration_since(self.last_save);
+            json!({
+                "target_seconds": interval.as_secs(),
+                "elapsed_nanos": elapsed.as_nanos().to_string(),
+                "overrun_nanos": elapsed.saturating_sub(interval).as_nanos().to_string()
+            })
+        })
+    }
+
+    fn saved(&mut self) {
+        self.last_save = (self.now)();
+    }
+}
+
 #[derive(Default)]
 struct Peak {
     integer_epoch_max: Option<[rinnegan_store::IntegerEpochStats; 4]>,
@@ -824,6 +1193,10 @@ struct Peak {
     average_peak: usize,
     stop_file: Option<PathBuf>,
     cooperative_stop: bool,
+    checkpoint_bytes_written: u64,
+    persistence_extra_other: usize,
+    durable_pass: Option<u64>,
+    blueprint: Option<Value>,
 }
 
 /// Separate coordinator wall time from aggregate worker timings, which overlap.
@@ -1154,7 +1527,11 @@ fn capacity_sample(
         (
             "other_bytes",
             checked_sum(
-                &[store.allocated.other, other_allowance(limits, boundary)?],
+                &[
+                    store.allocated.other,
+                    other_allowance(limits, boundary)?,
+                    peak.persistence_extra_other,
+                ],
                 boundary,
             )?,
             limits.ledger.other,
@@ -1173,19 +1550,27 @@ fn capacity_sample(
     let disk_limit = current_disk
         .checked_add(retained)
         .ok_or_else(|| numeric(boundary))?;
-    let generation = rinnegan_store::codec::forecast_bytes(run.store())
-        .map_err(|error| native_failure(error, boundary))?;
+    let generation = if config.spec.storage.policy() == SavePolicy::MemoryOnly {
+        0
+    } else {
+        rinnegan_store::codec::forecast_bytes_with_codec(run.store(), config.spec.storage.codec())
+            .map_err(|error| native_failure(error, boundary))?
+    };
     let staging = generation
         .checked_add(1 << 20)
         .ok_or_else(|| numeric(boundary))?;
+    let blueprint_bytes = blueprint_staging_bytes(run, config, boundary)?;
     let disk_used = staging
         .checked_mul(u64::from(config.spec.storage.keep_generations) + 1)
+        .and_then(|bytes| bytes.checked_add(blueprint_bytes))
         .ok_or_else(|| numeric(boundary))?;
     add("disk_generations_bytes".into(), disk_used, disk_limit);
-    if staging > current_disk {
+    if staging.saturating_add(blueprint_bytes) > current_disk {
         return Err(native_failure(
             NativeError::DiskFloor {
-                required: staging.saturating_add(config.spec.storage.min_free_bytes),
+                required: staging
+                    .saturating_add(blueprint_bytes)
+                    .saturating_add(config.spec.storage.min_free_bytes),
                 available,
             },
             boundary,
@@ -1491,6 +1876,14 @@ fn execute(
         attempted_pass: None,
     };
     let mut saved = None;
+    peak.durable_pass = boundary.durable;
+    let policy = config.spec.storage.policy();
+    let mut save_schedule = SaveSchedule::new(
+        policy,
+        peak.checkpoint_every_epochs,
+        config.spec.storage.save_interval_seconds,
+        Instant::now,
+    );
     let mut logical = String::new();
     let local12 = config.is_local12();
     let mut samples = if local12 {
@@ -1526,6 +1919,9 @@ fn execute(
             peak.capacity_diagnostic_only |= forecast.diagnostic_recommended;
             peak.forecast = Some(forecast);
         }
+    }
+    if config.spec.schema == 2 {
+        persistence_admission(&run, config, directory, limits, &mut peak, boundary)?;
     }
     let warmup_end = first_pass + peak.resume_profile.warmup_epochs * run.epoch_passes();
     let mut executor = if config.is_r1() {
@@ -1818,12 +2214,16 @@ fn execute(
                 .try_exists()
                 .map_err(|error| io_failure(error, boundary))?;
         }
-        let scheduled = peak.cooperative_stop
-            || run.next_pass() == target
-            || (run.next_pass() / config.spec.training.epoch_passes)
-                .is_multiple_of(peak.checkpoint_every_epochs);
+        if config.spec.schema == 2 {
+            persistence_admission(&run, config, directory, limits, &mut peak, boundary)?;
+        }
+        let final_boundary = peak.cooperative_stop || run.next_pass() == target;
+        let scheduled = save_schedule.due(
+            run.next_pass() / config.spec.training.epoch_passes,
+            final_boundary,
+        );
         let mut stop = None;
-        if local12 && (scheduled || run.generation().is_multiple_of(25)) {
+        if local12 && (final_boundary || scheduled || run.generation().is_multiple_of(25)) {
             peak.sample_host("committed-interval", boundary)?;
             let sample = capacity_sample(&run, directory, config, limits, &peak, boundary)?;
             record_capacity_sample(directory, &sample, &mut samples, boundary)?;
@@ -1855,7 +2255,14 @@ fn execute(
         }
         let warmup_digest =
             warming && run.next_pass() == warmup_end && peak.resume_profile.warmup_digest;
-        if !local12 || scheduled || stop.is_some() || warmup_digest {
+        let observe = config
+            .spec
+            .storage
+            .observation_every_epochs
+            .is_some_and(|cadence| {
+                final_boundary || (run.next_pass() / run.epoch_passes()).is_multiple_of(cadence)
+            });
+        if !local12 || final_boundary || scheduled || stop.is_some() || warmup_digest || observe {
             let digest_started = Instant::now();
             let (digest, timings) = run
                 .logical_digest_timed()
@@ -1866,6 +2273,16 @@ fn execute(
             phase.canonical_digest_nanos += timings.canonical_nanos;
             if warmup_digest {
                 peak.warmup_logical_digest = Some(logical.clone());
+            }
+            if observe {
+                let mut receipt = state_report(&run, &logical);
+                receipt["event"] = json!("observation");
+                receipt["next_opponent_words"] = json!(next_opponent_words(&run));
+                receipt["policy_digest"] = json!(
+                    rinnegan_trainer::policy::resident_policy_digest(&run)
+                        .map_err(|error| ResidentFailure::new("POLICY", 2, error, boundary))?
+                );
+                event(directory, &receipt, boundary)?;
             }
             if !local12 {
                 let mut diagnostic = state_report(&run, &logical);
@@ -1911,7 +2328,7 @@ fn execute(
                     .map_err(|error| lifecycle_failure(error, boundary))?;
             }
         }
-        if scheduled || stop.is_some() {
+        if scheduled || (stop.is_some() && policy != SavePolicy::MemoryOnly) {
             if let Some(executor) = &executor {
                 peak.checkpoint_retained_stack_bytes = peak
                     .checkpoint_retained_stack_bytes
@@ -1926,6 +2343,7 @@ fn execute(
                     .map_err(|error| native_failure(error, boundary))?,
             );
             let checkpoint_started = Instant::now();
+            let interval_observation = save_schedule.interval_observation();
             let save_failure = |mut failure: ResidentFailure| {
                 failure.receipt["operation"] = json!("publish_checkpoint");
                 failure
@@ -1937,16 +2355,22 @@ fn execute(
             } else {
                 Vec::new()
             };
-            let receipt = publish::publish_with_average_blobs(
+            let receipt = publish::publish_with_options(
                 writer,
                 run.store(),
                 checkpoint_metadata,
                 logical.clone(),
                 parent,
                 config.spec.storage.keep_generations as usize,
-                config.spec.storage.min_free_bytes,
+                config
+                    .spec
+                    .storage
+                    .min_free_bytes
+                    .checked_add(blueprint_staging_bytes(&run, config, boundary)?)
+                    .ok_or_else(|| numeric(boundary))?,
                 free_space,
                 &references,
+                config.spec.storage.codec(),
             )
             .map_err(|error| {
                 save_failure(match error {
@@ -1960,6 +2384,12 @@ fn execute(
             })?;
             parent = Some(receipt.identity.clone());
             boundary.durable = Some(run.next_pass());
+            peak.durable_pass = boundary.durable;
+            peak.checkpoint_bytes_written = peak
+                .checkpoint_bytes_written
+                .checked_add(receipt.bytes_written)
+                .ok_or_else(|| numeric(boundary))?;
+            save_schedule.saved();
             let checkpoint_nanos = checkpoint_started.elapsed().as_nanos();
             let phase = peak.profile.phase(warming);
             phase.checkpoint_nanos += checkpoint_nanos;
@@ -1984,6 +2414,7 @@ fn execute(
                     "event": "checkpoint", "next_pass": run.next_pass(),
                     "last_durable_pass": boundary.durable, "elapsed_nanos": checkpoint_nanos.to_string(),
                     "logical_digest": logical, "trainer_generation": run.generation(),
+                    "interval": interval_observation,
                     "receipt": receipt,
                 }),
                 boundary,
@@ -1999,9 +2430,6 @@ fn execute(
                 let sample = capacity_sample(&run, directory, config, limits, &peak, boundary)?;
                 record_capacity_sample(directory, &sample, &mut samples, boundary)?;
             }
-            if let Some(forecast) = stop {
-                return Err(forecast_refusal(&forecast, boundary));
-            }
             // A request during checkpoint I/O can stop at the boundary just
             // published, without starting an additional epoch.
             if let Some(path) = &peak.stop_file {
@@ -2009,6 +2437,9 @@ fn execute(
                     .try_exists()
                     .map_err(|error| io_failure(error, boundary))?;
             }
+        }
+        if let Some(forecast) = stop {
+            return Err(forecast_refusal(&forecast, boundary));
         }
         let phase = peak.profile.phase(warming);
         phase.epochs += 1;
@@ -2021,6 +2452,18 @@ fn execute(
     let teardown_started = Instant::now();
     drop(executor);
     peak.profile.executor_teardown_nanos = teardown_started.elapsed().as_nanos();
+    if config.spec.storage.exports_blueprint() {
+        peak.blueprint = Some(
+            export_blueprint(&run, config, directory, writer, limits, &logical, boundary).map_err(
+                |mut failure| {
+                    failure.receipt["operation"] = json!("export_blueprint");
+                    failure.receipt["checkpoint_published"] = json!(saved.is_some());
+                    failure.receipt["checkpoint"] = json!(saved);
+                    failure
+                },
+            )?,
+        );
+    }
     let (recovery, restore_nanos) = recovery.map_or((None, None), |(receipt, nanos)| {
         (Some(receipt), Some(nanos))
     });
@@ -2057,7 +2500,9 @@ fn finish_report(
 ) -> Result<Value, ResidentFailure> {
     let boundary = Boundary {
         committed: run.next_pass(),
-        durable: parent.as_ref().map(|_| run.next_pass()),
+        durable: peak
+            .durable_pass
+            .or_else(|| parent.as_ref().map(|_| run.next_pass())),
         attempted_pass: None,
     };
     let finish_started = Instant::now();
@@ -2088,7 +2533,11 @@ fn finish_report(
                 .map_err(|error| ResidentFailure::store(error, boundary))?,
         ),
         other: checked_sum(
-            &[store.allocated.other, other_allowance(limits, boundary)?],
+            &[
+                store.allocated.other,
+                other_allowance(limits, boundary)?,
+                peak.persistence_extra_other,
+            ],
             boundary,
         )?,
         ..store.allocated
@@ -2125,6 +2574,16 @@ fn finish_report(
             .map(|id| format!("gen-{:06}", id.generation))
     );
     report["checkpoint"] = json!(saved);
+    if config.spec.schema == 2 {
+        report["persistence_extra_other_bytes"] = json!(peak.persistence_extra_other);
+        report["last_exported_pass"] = peak
+            .blueprint
+            .as_ref()
+            .map_or(Value::Null, |v| v["next_pass"].clone());
+        report["blueprint"] = json!(peak.blueprint);
+        report["checkpoint_bytes_written"] = json!(peak.checkpoint_bytes_written);
+        report["save_policy"] = json!(config.spec.storage.policy());
+    }
     report["recovery"] = json!(recovery);
     report["native_state_digest"] = json!(store.physical_digest);
     report["store"] = json!(store);
@@ -2177,13 +2636,7 @@ fn finish_report(
         report["missing_passes"] = json!(0);
         report["duplicate_passes"] = json!(0);
         report["dropped_updates"] = json!(0);
-        let mut opponent = rinnegan_cards::Stream::new(
-            config.identity.seed,
-            run.next_pass(),
-            rinnegan_cards::StreamDomain::Opponent,
-        );
-        let words: [u64; 8] = std::array::from_fn(|_| opponent.next_u64());
-        report["next_opponent_words"] = json!(words);
+        report["next_opponent_words"] = json!(next_opponent_words(run));
         report["resident_geometry"] = json!(config.spec.resident_geometry);
         report["forecast"] = json!(peak.forecast);
         report["capacity_diagnostic_only"] = json!(peak.capacity_diagnostic_only);
@@ -3117,6 +3570,27 @@ fn process_peak() -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interval_schedule_coalesces_deadlines() {
+        use super::{SavePolicy, SaveSchedule};
+        use std::{
+            cell::Cell,
+            time::{Duration, Instant},
+        };
+        let now = Cell::new(Instant::now());
+        let mut schedule = SaveSchedule::new(SavePolicy::Interval, 1, Some(2), || now.get());
+        assert!(!schedule.due(1, false));
+        now.set(now.get() + Duration::from_secs(3));
+        assert!(schedule.due(2, false));
+        assert!(schedule.due(2, true));
+        schedule.saved();
+        assert!(!schedule.due(3, false));
+        now.set(now.get() + Duration::from_secs(6));
+        assert!(schedule.due(4, false));
+        schedule.saved();
+        assert!(!schedule.due(5, false));
+    }
+
     #[test]
     fn timing_boundaries() {
         let phase = super::PhaseTiming {

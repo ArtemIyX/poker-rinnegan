@@ -17,8 +17,8 @@ use thiserror::Error;
 use crate::{
     limits::{BudgetLedger, HostLimits},
     manifest::{
-        self, ArtifactIdentity, GameSpec, ResidentGeometry, RunSpec, Schedule, StorageSpec,
-        TrainingSpec,
+        self, ArtifactIdentity, CodecSelection, ExportBlueprint, GameSpec, ResidentGeometry,
+        RunSpec, SavePolicy, Schedule, StorageSpec, TrainingSpec,
     },
 };
 
@@ -340,8 +340,63 @@ struct RawStorage {
     mode: String,
     run_root: String,
     keep_generations: u32,
+    #[serde(default)]
     checkpoint_every_epochs: u64,
     min_free_gib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_policy: Option<SavePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_codec: Option<CodecSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zstd_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export_blueprint: Option<ExportBlueprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_every_epochs: Option<u64>,
+}
+
+impl RawStorage {
+    fn validate(&self, schema: u32) -> Result<(), ConfigError> {
+        if schema == 1 {
+            if self.save_policy.is_some()
+                || self.save_interval_seconds.is_some()
+                || self.checkpoint_codec.is_some()
+                || self.zstd_level.is_some()
+                || self.export_blueprint.is_some()
+                || self.observation_every_epochs.is_some()
+                || self.checkpoint_every_epochs == 0
+            {
+                return Err(ConfigError::invalid(
+                    "schema 1 requires legacy storage settings",
+                ));
+            }
+            return Ok(());
+        }
+        let policy = self.save_policy.unwrap_or(SavePolicy::Periodic);
+        if !matches!(self.keep_generations, 1 | 2)
+            || self.observation_every_epochs == Some(0)
+            || (policy == SavePolicy::Periodic && self.checkpoint_every_epochs == 0)
+            || (policy == SavePolicy::Interval) != self.save_interval_seconds.is_some()
+            || self
+                .save_interval_seconds
+                .is_some_and(|seconds| seconds == 0)
+            || match self
+                .checkpoint_codec
+                .unwrap_or(CodecSelection::Uncompressed)
+            {
+                CodecSelection::Uncompressed => self.zstd_level.is_some(),
+                CodecSelection::Zstd => !matches!(self.zstd_level, Some(1 | 3)),
+            }
+            || (policy == SavePolicy::MemoryOnly && self.zstd_level.is_some())
+        {
+            return Err(ConfigError::invalid(
+                "contradictory or invalid schema 2 storage settings",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct ValidatedConfig {
@@ -551,8 +606,8 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         && raw.training.epoch_passes == 96
         && raw.training.logical_chunk == 6
         && raw.training.stop_after_passes == 288
-        && raw.storage.checkpoint_every_epochs == 1
-        && raw.storage.keep_generations == 2
+        && (raw.schema == 2
+            || raw.storage.checkpoint_every_epochs == 1 && raw.storage.keep_generations == 2)
         && config.ledger.shards == 4;
     let local12 = allow_r1
         && raw.profile == "local12"
@@ -561,7 +616,7 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         && matches!(raw.training.epoch_passes, 96 | 384)
         && raw.training.logical_chunk == 6
         && raw.training.workers <= 32
-        && raw.storage.keep_generations == 2
+        && (raw.schema == 2 || raw.storage.keep_generations == 2)
         && config.ledger.shards == 256;
     if !(local12 || raw.profile == "micro" && (r0 || r1)) {
         return Err(ConfigError::invalid(if allow_r1 {
@@ -699,7 +754,7 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     let bytes = read_bounded(path, 256 * 1024)?;
     let input_digest = blake3::hash(&bytes).to_hex().to_string();
     let raw: RawConfig = parse_toml(&bytes)?;
-    if raw.schema != 1 {
+    if !matches!(raw.schema, 1 | 2) {
         return Err(ConfigError::invalid("unsupported configuration schema"));
     }
     if raw.run_id.is_empty()
@@ -756,6 +811,18 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     }
 
     let training = &raw.training;
+    raw.storage.validate(raw.schema)?;
+    if raw.schema == 2
+        && (training.variant != "R1"
+            || training.regret != "f64"
+            || training.pruning
+            || training.epoch_passes != 96
+            || training.logical_chunk != 6)
+    {
+        return Err(ConfigError::invalid(
+            "schema 2 requires unpruned f64 R1 with 96-pass epochs",
+        ));
+    }
     if training.algorithm != "external-sampling" || training.policy != "current-v1" {
         return Err(ConfigError::invalid(
             "unsupported reference training settings",
@@ -801,7 +868,6 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     if raw.storage.mode != "resident"
         || raw.storage.run_root.trim().is_empty()
         || raw.storage.keep_generations == 0
-        || raw.storage.checkpoint_every_epochs == 0
         || raw.storage.min_free_gib == 0
     {
         return Err(ConfigError::invalid("invalid resident storage settings"));
@@ -818,7 +884,11 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
             training.stop_after_passes / 6
                 + u64::from((seat as u64) < training.stop_after_passes % 6)
         }),
-        scheduled_checkpoints: epochs / raw.storage.checkpoint_every_epochs,
+        scheduled_checkpoints: match raw.storage.save_policy.unwrap_or(SavePolicy::Periodic) {
+            SavePolicy::Periodic => epochs / raw.storage.checkpoint_every_epochs,
+            SavePolicy::OnExit => 1,
+            SavePolicy::Interval | SavePolicy::MemoryOnly => 0,
+        },
     };
     let ledger = raw.memory.ledger()?;
     if let Some(geometry) = raw.resident_geometry {
@@ -975,6 +1045,12 @@ impl ValidatedConfig {
                     run_root: raw.storage.run_root,
                     keep_generations: raw.storage.keep_generations,
                     checkpoint_every_epochs: raw.storage.checkpoint_every_epochs,
+                    save_policy: raw.storage.save_policy,
+                    save_interval_seconds: raw.storage.save_interval_seconds,
+                    checkpoint_codec: raw.storage.checkpoint_codec,
+                    zstd_level: raw.storage.zstd_level,
+                    export_blueprint: raw.storage.export_blueprint,
+                    observation_every_epochs: raw.storage.observation_every_epochs,
                     min_free_bytes: raw.storage.min_free_gib.checked_mul(1 << 30).ok_or_else(
                         || ConfigError::invalid("storage minimum free space overflows bytes"),
                     )?,

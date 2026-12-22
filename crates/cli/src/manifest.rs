@@ -161,6 +161,29 @@ pub struct ResidentGeometry {
     pub certified: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavePolicy {
+    Periodic,
+    Interval,
+    OnExit,
+    MemoryOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportBlueprint {
+    None,
+    OnSuccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodecSelection {
+    Uncompressed,
+    Zstd,
+}
+
 #[derive(Debug, Serialize)]
 pub struct StorageSpec {
     pub(crate) mode: String,
@@ -168,6 +191,37 @@ pub struct StorageSpec {
     pub(crate) keep_generations: u32,
     pub(crate) checkpoint_every_epochs: u64,
     pub(crate) min_free_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) save_policy: Option<SavePolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) save_interval_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_codec: Option<CodecSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) zstd_level: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) export_blueprint: Option<ExportBlueprint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observation_every_epochs: Option<u64>,
+}
+
+impl StorageSpec {
+    pub(crate) fn policy(&self) -> SavePolicy {
+        self.save_policy.unwrap_or(SavePolicy::Periodic)
+    }
+
+    pub(crate) fn codec(&self) -> rinnegan_store::codec::CheckpointCodec {
+        use rinnegan_store::codec::CheckpointCodec;
+        match self.zstd_level {
+            Some(1) => CheckpointCodec::Zstd1,
+            Some(3) => CheckpointCodec::Zstd3,
+            _ => CheckpointCodec::Uncompressed,
+        }
+    }
+
+    pub(crate) fn exports_blueprint(&self) -> bool {
+        self.export_blueprint == Some(ExportBlueprint::OnSuccess)
+    }
 }
 
 /// Schema 3 retains the schema-2 field order and appends the lowercase menu
@@ -327,6 +381,20 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
             });
             hash.push(u8::from(geometry.certified));
         }
+    }
+    if !learning && spec.schema == 2 {
+        string(&mut hash, "resident-persistence-v2");
+        let storage = &spec.storage;
+        hash.push(match storage.policy() {
+            SavePolicy::Periodic => 0,
+            SavePolicy::Interval => 1,
+            SavePolicy::OnExit => 2,
+            SavePolicy::MemoryOnly => 3,
+        });
+        hash.extend_from_slice(&storage.save_interval_seconds.unwrap_or(0).to_le_bytes());
+        hash.push(storage.zstd_level.unwrap_or(0));
+        hash.push(u8::from(storage.exports_blueprint()));
+        hash.extend_from_slice(&storage.observation_every_epochs.unwrap_or(0).to_le_bytes());
     }
     let chance = spec.chance;
     for value in [

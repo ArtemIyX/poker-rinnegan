@@ -36,6 +36,7 @@ pub struct ResidentOptions {
     pub checkpoint: bool,
     pub stop_file: Option<PathBuf>,
     pub import_checkpoint: Option<PathBuf>,
+    pub import_run: Option<PathBuf>,
     pub measure_only: bool,
     pub payload_slots: Option<usize>,
     pub slots_per_shard: Option<usize>,

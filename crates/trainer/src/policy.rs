@@ -269,6 +269,31 @@ pub fn export_resident_policy(
     )
 }
 
+/// Hash the canonical current f32 policy preimage without publishing a file.
+pub fn resident_policy_digest(run: &ResidentRun) -> Result<String, PolicyError> {
+    let rows = u64::try_from(run.store().row_count()).map_err(|_| PolicyError::Capacity)?;
+    let counts = run.counters().streets.map(|counter| counter.new_rows);
+    if checked_sum(counts)? != rows {
+        return Err(PolicyError::Invalid("resident policy row counts"));
+    }
+    let mut writer = HashWriter {
+        inner: io::sink(),
+        hasher: blake3::Hasher::new(),
+    };
+    write_policy_header(
+        &mut writer,
+        &run.identity(),
+        run.next_pass(),
+        rows,
+        counts,
+        run.regret_format(),
+    )?;
+    run.visit_typed_rows(|key, actions, regrets| {
+        write_policy_row(&mut writer, key, actions, regrets)
+    })?;
+    Ok(writer.hasher.finalize().to_hex().to_string())
+}
+
 /// Stream the selected averaged and unchanged current-policy streets in one
 /// canonical merge. Unknown preflop rows from the resident table carry an
 /// explicit undefined marker; snapshot-only unseen rows remain absent.

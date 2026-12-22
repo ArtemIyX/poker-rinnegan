@@ -119,15 +119,18 @@ enum Command {
         /// End at this committed pass boundary (default: configured stop).
         #[arg(long)]
         until_pass: Option<u64>,
-        /// Publish durable native resident checkpoints and enable native resume.
+        /// Run the native resident lifecycle; schema 2 selects save and export policies.
         #[arg(long, conflicts_with_all = ["import_checkpoint", "measure_only", "payload_slots", "slots_per_shard", "prefix_nodes", "prefix_slots"])]
         checkpoint: bool,
-        /// Check after each committed epoch and publish when this file exists.
+        /// Stop after the next committed epoch when this file exists.
         #[arg(long, requires = "checkpoint")]
         stop_file: Option<PathBuf>,
         /// Read only a verified legacy micro checkpoint as initial state.
         #[arg(long, value_name = "PATH")]
         import_checkpoint: Option<PathBuf>,
+        /// Import verified resident learning state into a fresh schema-2 run.
+        #[arg(long, requires = "checkpoint", conflicts_with = "import_checkpoint")]
+        import_run: Option<PathBuf>,
         /// Omit endpoint reference expansion and policy export from the memory experiment.
         #[arg(long)]
         measure_only: bool,
@@ -451,6 +454,7 @@ fn main() -> ExitCode {
             checkpoint,
             stop_file,
             import_checkpoint,
+            import_run,
             measure_only,
             payload_slots,
             slots_per_shard,
@@ -475,6 +479,7 @@ fn main() -> ExitCode {
                 checkpoint,
                 stop_file,
                 import_checkpoint,
+                import_run,
                 measure_only,
                 payload_slots,
                 slots_per_shard,
