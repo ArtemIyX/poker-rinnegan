@@ -9,6 +9,7 @@
 !docs/
 !docs/decisions/
 !docs/decisions/release-qualification-v1.json
+!docs/decisions/paired-arena-v1.json
 **/target/
 **/.git/
 **/.env*
