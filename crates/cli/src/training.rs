@@ -463,13 +463,31 @@ pub fn export(
     encoding: &str,
     output: Option<&Path>,
 ) -> Result<Value, LifecycleError> {
+    export_with_semantic_digest(directory, policy_id, encoding, output, false)
+}
+
+pub fn export_with_semantic_digest(
+    directory: &Path,
+    policy_id: &str,
+    encoding: &str,
+    output: Option<&Path>,
+    semantic_digest: bool,
+) -> Result<Value, LifecycleError> {
     if encoding != "f32" {
         return Err(ConfigError::invalid("policy export requires f32 encoding").into());
     }
     if crate::resident::native::is_native(directory)? {
         return Ok(crate::resident::native::export(
-            directory, policy_id, output,
+            directory,
+            policy_id,
+            output,
+            semantic_digest,
         )?);
+    }
+    if semantic_digest {
+        return Err(
+            ConfigError::invalid("semantic digest requires native epoch checkpoint").into(),
+        );
     }
     if policy_id != "current-v1" {
         return Err(ConfigError::invalid("reference export requires current-v1").into());

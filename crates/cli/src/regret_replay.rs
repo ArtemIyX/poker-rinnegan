@@ -56,8 +56,11 @@ fn row_bits(
             .iter()
             .map(|value| u64::from(value.to_bits()))
             .collect(),
-        Some(RegretView::I32 { .. }) => {
-            return Err(trace_error("replay requires floating regrets", boundary));
+        Some(RegretView::I32 { .. } | RegretView::DiscountedF64 { .. }) => {
+            return Err(trace_error(
+                "replay requires ordinary floating R1 regrets",
+                boundary,
+            ));
         }
     })
 }
@@ -75,6 +78,7 @@ pub(crate) fn run(
     let format = config.regret_format();
     let passes = config.spec.training.epoch_passes;
     if !config.is_r1()
+        || config.learning_variant() != rinnegan_trainer::variant::LearningVariant::R1
         || !matches!(format, RegretFormat::F64 | RegretFormat::F32)
         || config.spec.training.diagnostic_source.is_some()
         || durable_pass == 0
@@ -304,7 +308,9 @@ pub(crate) fn run(
                 let old = match format {
                     RegretFormat::F32 => f64::from(f32::from_bits(prior_bits as u32)),
                     RegretFormat::F64 => f64::from_bits(prior_bits),
-                    RegretFormat::I32 { .. } => unreachable!("checked replay format"),
+                    RegretFormat::I32 { .. } | RegretFormat::DiscountedF64 => {
+                        unreachable!("checked replay format")
+                    }
                 };
                 let delta_bits = record.aggregate_bits[index];
                 let candidate_bits = (old + f64::from_bits(delta_bits)).to_bits();

@@ -19,6 +19,7 @@ use rinnegan_trainer::{
     epoch::{EpochExecutor, EpochReport, WorkerVariant},
     policy::{PolicyError, export_resident_policy},
     resident::{DigestTimings, RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace_with_buckets},
+    variant::LearningVariant,
 };
 use std::io::Write;
 
@@ -26,6 +27,18 @@ const FORMAT_FILE: &str = "checkpoint-format";
 const FORMAT: &[u8] = b"resident-v1\n";
 const INTEGER_FORMAT: &[u8] = b"resident-v2\n";
 const F32_FORMAT: &[u8] = b"resident-v3\n";
+const R2_FORMAT: &[u8] = b"resident-v4\n";
+const R3_FORMAT: &[u8] = b"resident-v5\n";
+
+fn format_marker(config: &TrainingConfig) -> &'static [u8] {
+    match config.regret_format() {
+        rinnegan_store::RegretFormat::F64 if config.spec.training.variant == "R3" => R3_FORMAT,
+        rinnegan_store::RegretFormat::F64 => FORMAT,
+        rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
+        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
+        rinnegan_store::RegretFormat::DiscountedF64 => R2_FORMAT,
+    }
+}
 
 #[derive(serde::Serialize)]
 struct EpochTrace<'a, T> {
@@ -134,7 +147,9 @@ pub(crate) fn is_native(directory: &Path) -> Result<bool, ResidentFailure> {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let format = read_bounded(&path, FORMAT.len())
                 .map_err(|error| ResidentFailure::config(error, boundary))?;
-            if format != FORMAT && format != INTEGER_FORMAT && format != F32_FORMAT {
+            if ![FORMAT, INTEGER_FORMAT, F32_FORMAT, R2_FORMAT, R3_FORMAT]
+                .contains(&format.as_slice())
+            {
                 return Err(invalid("unsupported run checkpoint format", boundary));
             }
             Ok(true)
@@ -194,6 +209,16 @@ fn state_report(run: &ResidentRun, logical: &str) -> Value {
         });
     }
     if run.is_r1() {
+        if run.learning_variant() != LearningVariant::R1 {
+            report["learning_variant"] = json!(run.learning_variant());
+            report["timestamp_allocated_bytes"] = json!(run.store().timestamp_allocated_bytes());
+            report["timestamp_live_bytes"] =
+                json!(if run.learning_variant() == LearningVariant::R2 {
+                    run.store().row_count() as u64 * u64::from(u32::BITS / 8)
+                } else {
+                    0
+                });
+        }
         report["committed_epoch"] = json!(run.next_pass() / run.epoch_passes());
         report["trainer_generation"] = json!(run.generation());
         report["learning_fingerprint"] = json!(
@@ -335,11 +360,7 @@ fn recover_run(
     limits: ResidentLimits,
 ) -> Result<Recovery<(ResidentRun, DigestTimings, usize)>, ResidentFailure> {
     let boundary = Boundary::default();
-    let expected_marker = match config.regret_format() {
-        rinnegan_store::RegretFormat::F64 => FORMAT,
-        rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
-        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
-    };
+    let expected_marker = format_marker(config);
     let marker = read_bounded(&directory.join(FORMAT_FILE), expected_marker.len())
         .map_err(|error| ResidentFailure::config(error, boundary))?;
     if marker != expected_marker {
@@ -356,11 +377,12 @@ fn recover_run(
         limits,
         config.regret_format(),
         |manifest| {
-            ResidentRun::validate_checkpoint_metadata_with_format(
+            ResidentRun::validate_checkpoint_metadata_with_variant(
                 state_metadata(manifest, config)?,
                 config.identity,
                 config.limits,
                 config.regret_format(),
+                config.learning_variant(),
             )
             .map_err(checkpoint_state_error)?;
             if let Some(window) = WindowState::decode(manifest, config)? {
@@ -386,6 +408,7 @@ fn recover_run(
             .map_err(checkpoint_state_error)?;
             if run.is_r1() != config.is_r1()
                 || run.epoch_passes() != config.spec.training.epoch_passes
+                || run.learning_variant() != config.learning_variant()
             {
                 return Err(NativeError::Incompatible(
                     "resident checkpoint training variant",
@@ -500,6 +523,16 @@ pub(super) fn start(
     }
     peak.resume_profile.numeric_trace_bytes = options.numeric_trace_bytes;
     peak.resume_profile.choice_trace_bytes = options.choice_trace_bytes;
+    peak.resume_profile.worker_variant = options.worker_variant;
+    peak.resume_profile.aggregate_cache_bytes = options.aggregate_cache_bytes;
+    if (options.worker_variant.is_some() || options.aggregate_cache_bytes.is_some())
+        && !config.is_r1()
+    {
+        return Err(invalid(
+            "worker experiment requires an epoch variant",
+            boundary,
+        ));
+    }
     admit_workers(&config, limits, workers, boundary, &mut peak)?;
     peak.profile.startup_nanos = startup_nanos;
     peak.profile.admission_nanos = admission_started.elapsed().as_nanos();
@@ -520,11 +553,7 @@ pub(super) fn start(
     let writer = WriterLock::acquire(&directory).map_err(lock_error)?;
     training::snapshot_inputs(&directory, &config)
         .map_err(|error| lifecycle_failure(error, boundary))?;
-    let format_marker = match config.regret_format() {
-        rinnegan_store::RegretFormat::F64 => FORMAT,
-        rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
-        rinnegan_store::RegretFormat::F32 => F32_FORMAT,
-    };
+    let format_marker = format_marker(&config);
     training::write_new_exact(&directory.join(FORMAT_FILE), format_marker)
         .map_err(|error| lifecycle_failure(error, boundary))?;
     // The portable snapshot lives under config/; the root copy is for direct
@@ -556,13 +585,14 @@ pub(super) fn start(
     }
     peak.sample_host("before-allocation", boundary)?;
     let run = if config.is_r1() {
-        ResidentRun::new_r1_with_profile_and_format(
+        ResidentRun::new_r1_with_profile_format_and_variant(
             config.identity,
             config.limits,
             limits,
             config.spec.training.epoch_passes,
             config.buckets(),
             config.regret_format(),
+            config.learning_variant(),
         )
     } else {
         ResidentRun::new(config.identity, config.limits, limits)
@@ -612,6 +642,9 @@ pub(crate) fn resume(
     let startup_nanos = started.elapsed().as_nanos();
     let admission_started = Instant::now();
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    if profile.averaging.is_some() && config.learning_variant() != LearningVariant::R1 {
+        return Err(invalid("averaging is unsupported with R2 or R3", boundary));
+    }
     if profile.requested() && (!config.is_r1() || additional_epochs == 0) {
         return Err(invalid(
             "profiling overrides require mutable R1 continuation",
@@ -1643,6 +1676,36 @@ fn execute(
                     },
                     boundary,
                 )?;
+                if !report.pruning_examples.is_empty() {
+                    write_epoch_trace(
+                        directory,
+                        "pruning-examples",
+                        trace_bytes,
+                        config.spec.storage.min_free_bytes,
+                        &EpochTrace {
+                            first_pass: pass,
+                            next_pass: run.next_pass(),
+                            generation: run.generation(),
+                            records: &report.pruning_examples,
+                        },
+                        boundary,
+                    )?;
+                }
+                if !report.pruning_full_coverage.is_empty() {
+                    write_epoch_trace(
+                        directory,
+                        "pruning-full-coverage",
+                        trace_bytes.min(64 << 10),
+                        config.spec.storage.min_free_bytes,
+                        &EpochTrace {
+                            first_pass: pass,
+                            next_pass: run.next_pass(),
+                            generation: run.generation(),
+                            records: &report.pruning_full_coverage,
+                        },
+                        boundary,
+                    )?;
+                }
             }
             peak.workers = peak.workers.max(report.peak_scratch_bytes);
             peak.active_workers = peak.active_workers.max(report.active_workers);
@@ -2004,7 +2067,11 @@ fn finish_report(
         report["average_peak_bytes"] = json!(peak.average_peak);
     }
     report["status"] = json!("ok");
+    report["process_cpu_nanos"] =
+        json!(process_cpu_nanos().map_err(|error| io_failure(error, boundary))?);
     report["backend"] = json!(match config.regret_format() {
+        rinnegan_store::RegretFormat::F64 if config.spec.training.variant == "R3" => "resident-v5",
+        rinnegan_store::RegretFormat::DiscountedF64 => "resident-v4",
         rinnegan_store::RegretFormat::F64 => "resident-v1",
         rinnegan_store::RegretFormat::I32 { .. } => "resident-v2",
         rinnegan_store::RegretFormat::F32 => "resident-v3",
@@ -2122,7 +2189,9 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     let _source_reader = WriterLock::acquire_reader(source).map_err(lock_error)?;
     let source_config = resident_training_config(&source.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
-    if source_config.regret_format() != rinnegan_store::RegretFormat::F64 || !source_config.is_r1()
+    if source_config.regret_format() != rinnegan_store::RegretFormat::F64
+        || !source_config.is_r1()
+        || source_config.learning_variant() != LearningVariant::R1
     {
         return Err(invalid(
             "conversion requires a verified f64 R1 source",
@@ -2151,7 +2220,10 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     let config = resident_training_config(config_path)
         .map_err(|error| ResidentFailure::config(error, boundary))?;
     let format = config.regret_format();
-    if format == rinnegan_store::RegretFormat::F64 {
+    if !matches!(
+        format,
+        rinnegan_store::RegretFormat::I32 { .. } | rinnegan_store::RegretFormat::F32
+    ) {
         return Err(invalid(
             "conversion destination must configure i32 or f32",
             boundary,
@@ -2199,7 +2271,9 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
                 limits,
             )
         }
-        rinnegan_store::RegretFormat::F64 => unreachable!("checked conversion destination"),
+        rinnegan_store::RegretFormat::F64 | rinnegan_store::RegretFormat::DiscountedF64 => {
+            unreachable!("checked conversion destination")
+        }
     }
     .map_err(|error| native_failure(error, boundary))?;
     let run = ResidentRun::from_diagnostic_conversion(
@@ -2232,7 +2306,9 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
     training::snapshot_inputs(&directory, &config)
         .map_err(|error| lifecycle_failure(error, boundary))?;
     let format_marker = match format {
-        rinnegan_store::RegretFormat::F64 => unreachable!("checked conversion destination"),
+        rinnegan_store::RegretFormat::F64 | rinnegan_store::RegretFormat::DiscountedF64 => {
+            unreachable!("checked conversion destination")
+        }
         rinnegan_store::RegretFormat::I32 { .. } => INTEGER_FORMAT,
         rinnegan_store::RegretFormat::F32 => F32_FORMAT,
     };
@@ -2276,6 +2352,131 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
         "checkpoint": receipt, "last_committed_pass": run.next_pass(),
         "last_durable_pass": run.next_pass(), "diagnostic_conversion": provenance,
     }))
+}
+
+pub(super) fn prune_calibrate(directory: &Path) -> Result<Value, ResidentFailure> {
+    use rinnegan_trainer::pruning::{PruningReason, classify, inspect_successor};
+    let boundary = Boundary::default();
+    let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
+    let config = resident_training_config(&directory.join(SNAPSHOT))
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
+    if config.learning_variant() != LearningVariant::R1
+        || !config.is_local12()
+        || config.identity.seed != 17
+        || config.regret_format() != rinnegan_store::RegretFormat::F64
+        || config.spec.training.epoch_passes != 96
+    {
+        return Err(invalid(
+            "calibration requires seed-17 local12 f64 R1 at 96-pass epochs",
+            boundary,
+        ));
+    }
+    let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
+    other_allowance(limits, boundary)?;
+    let mut peak = Peak::new(&config, boundary)?;
+    peak.sample_host("before-calibration-restore", boundary)?;
+    let recovered = recover_run(directory, &config, limits)?;
+    let run = recovered.value.0;
+    let boundary = Boundary {
+        committed: run.next_pass(),
+        durable: Some(run.next_pass()),
+        attempted_pass: None,
+    };
+    if run.next_pass() != 9_216 {
+        return Err(invalid(
+            "calibration requires the exact 9216-pass warmup boundary",
+            boundary,
+        ));
+    }
+    let scratch = run
+        .store()
+        .canonical_scratch_bound()
+        .map_err(|error| ResidentFailure::store(error, boundary))?;
+    let mut values = Vec::new();
+    let maximum = run.store().payload_slots();
+    let capacity_bytes = maximum
+        .checked_mul(size_of::<f64>())
+        .ok_or_else(|| numeric(boundary))?;
+    admit_category(
+        "merge",
+        checked_sum(&[scratch, capacity_bytes, 64 << 10], boundary)?,
+        limits.ledger.merge,
+        boundary,
+    )?;
+    values
+        .try_reserve_exact(maximum)
+        .map_err(|_| invalid("calibration reservation failed", boundary))?;
+    let actual_bytes = values
+        .capacity()
+        .checked_mul(size_of::<f64>())
+        .ok_or_else(|| numeric(boundary))?;
+    admit_category(
+        "merge",
+        checked_sum(&[scratch, actual_bytes, 64 << 10], boundary)?,
+        limits.ledger.merge,
+        boundary,
+    )?;
+    let mut input = blake3::Hasher::new();
+    input.update(b"r3-calibration-negative-eligible-v1\0");
+    input.update(recovered.manifest.logical_digest.as_bytes());
+    run.stream_numeric_rows(|row| {
+        let uniform = row.probability_bits.windows(2).all(|p| p[0] == p[1]);
+        if uniform || row.key.street == rinnegan_game::Street::River {
+            return Ok(());
+        }
+        let state = rinnegan_trainer::adapter::replay_state(row.key, &config.rules)?;
+        for (index, action) in row.actions.iter().enumerate() {
+            let regret = f64::from_bits(row.raw_regret_bits[index]);
+            // Calibration considers every strictly negative otherwise eligible slot.
+            // A zero threshold excludes nonnegative regrets using the same
+            // protection classifier the actual selective traversal uses.
+            if classify(
+                row.key.street,
+                true,
+                uniform,
+                f64::from_bits(row.probability_bits[index]),
+                regret,
+                0.0,
+            ) != PruningReason::Eligible
+            {
+                continue;
+            }
+            let successor = rinnegan_game::apply(&state, row.key.actor, *action)?;
+            if inspect_successor(&successor) != PruningReason::Eligible {
+                continue;
+            }
+            if values.len() == maximum {
+                return Err(TrainError::Limit("calibration candidate capacity"));
+            }
+            let encoded = serde_json::to_vec(&(row.key, index, row.raw_regret_bits[index]))?;
+            input.update(&(encoded.len() as u64).to_le_bytes());
+            input.update(&encoded);
+            values.push(regret);
+        }
+        Ok(())
+    })
+    .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    values.sort_unstable_by(f64::total_cmp);
+    peak.sample_host("after-calibration", boundary)?;
+    let input_digest = input.finalize().to_hex().to_string();
+    let mut report = json!({
+        "status": if values.is_empty() { "insufficient-evidence" } else { "ok" },
+        "count": values.len(),
+        "source_pass": run.next_pass(),
+        "source_logical_digest": recovered.manifest.logical_digest,
+        "source_manifest_digest": recovered.receipt.identity.manifest_digest,
+        "input_digest": input_digest,
+        "charged_merge_bytes": checked_sum(&[scratch, actual_bytes, 64 << 10], boundary)?,
+        "os_process_peak_bytes": process_peak().map_err(|error| io_failure(error, boundary))?,
+    });
+    if let Some(last) = values.len().checked_sub(1) {
+        let q = |index: usize| json!({"value": values[index], "bits": format!("{:016x}", values[index].to_bits())});
+        let quartile = last / 4;
+        report["threshold_bits"] = json!(format!("{:016x}", values[quartile].to_bits()));
+        report["threshold_chips"] = json!(values[quartile]);
+        report["quantiles"] = json!({"min": q(0), "q1": q(quartile), "median": q(last / 2), "q3": q(last - last.div_ceil(4)), "max": q(last)});
+    }
+    Ok(report)
 }
 
 fn drift_failure(
@@ -2628,12 +2829,19 @@ pub(crate) fn export(
     directory: &Path,
     policy_id: &str,
     output: Option<&Path>,
+    semantic_digest: bool,
 ) -> Result<Value, ResidentFailure> {
     let started = Instant::now();
     let _reader = WriterLock::acquire_reader(directory).map_err(lock_error)?;
     let boundary = Boundary::default();
     let config = resident_training_config(&directory.join(SNAPSHOT))
         .map_err(|error| ResidentFailure::config(error, boundary))?;
+    if policy_id != "current-v1" && config.learning_variant() != LearningVariant::R1 {
+        return Err(invalid(
+            "averaged policy export is unsupported with R2 or R3",
+            boundary,
+        ));
+    }
     let limits = make_limits(&config, &ResidentOptions::default(), boundary)?;
     other_allowance(limits, boundary)?;
     let mut peak = Peak::new(&config, boundary)?;
@@ -2700,6 +2908,28 @@ pub(crate) fn export(
     let mut result = serde_json::to_value(receipt)
         .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
     result["path"] = json!(path);
+    if semantic_digest && run.is_r1() {
+        result["semantic_digest"] = json!(
+            run.semantic_digest()
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?
+        );
+        if let LearningVariant::R3(parameters) = run.learning_variant() {
+            let first = parameters
+                .warmup_epochs
+                .checked_mul(run.epoch_passes())
+                .ok_or_else(|| numeric(boundary))?
+                .min(run.next_pass());
+            result["full_opportunity_gaps_post_warmup"] = json!(
+                rinnegan_trainer::pruning::full_opportunity_gaps(
+                    parameters,
+                    config.identity.seed,
+                    first,
+                    run.next_pass(),
+                )
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?
+            );
+        }
+    }
     result["selected_generation"] =
         json!(format!("gen-{:06}", recovered.receipt.identity.generation));
     result["recovery"] = json!(recovered.receipt);
@@ -2789,6 +3019,52 @@ fn process_peak() -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(counters.PeakWorkingSetSize as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_nanos() -> io::Result<u64> {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    let secs = u64::try_from(time.tv_sec).map_err(io::Error::other)?;
+    let nanos = u64::try_from(time.tv_nsec).map_err(io::Error::other)?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanos))
+        .ok_or_else(|| io::Error::other("process CPU time overflow"))
+}
+
+#[cfg(target_os = "windows")]
+fn process_cpu_nanos() -> io::Result<u64> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the pseudo-handle is valid; each FILETIME output has writable storage.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks =
+        |value: FILETIME| (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime);
+    ticks(kernel)
+        .checked_add(ticks(user))
+        .and_then(|value| value.checked_mul(100))
+        .ok_or_else(|| io::Error::other("process CPU time overflow"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn process_cpu_nanos() -> io::Result<u64> {
+    Err(io::Error::other("process CPU probing unsupported"))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

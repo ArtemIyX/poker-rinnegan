@@ -2,6 +2,7 @@ use rinnegan_cards::ChanceIdentity;
 use rinnegan_store::{
     ActionLayoutKind, INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING, RegretFormat,
 };
+use rinnegan_trainer::{pruning::PruningConfig, variant::LearningVariant};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{BudgetLedger, HostLimits};
@@ -98,6 +99,12 @@ pub struct TrainingSpec {
     pub(crate) diagnostic_source: Option<String>,
     pub(crate) policy: String,
     pub(crate) pruning: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prune_threshold_bits: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prune_warmup_epochs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prune_interval_epochs: Option<u64>,
     pub(crate) workers: u32,
     pub(crate) logical_chunk: u64,
     pub(crate) epoch_passes: u64,
@@ -105,11 +112,30 @@ pub struct TrainingSpec {
 }
 
 impl TrainingSpec {
+    pub fn learning_variant(&self) -> LearningVariant {
+        match self.variant.as_str() {
+            "R2" => LearningVariant::R2,
+            "R3" => LearningVariant::R3(PruningConfig {
+                threshold_bits: u64::from_str_radix(
+                    self.prune_threshold_bits
+                        .as_deref()
+                        .expect("validated threshold"),
+                    16,
+                )
+                .expect("validated bits"),
+                warmup_epochs: self.prune_warmup_epochs.unwrap_or(96),
+                forced_interval_epochs: self.prune_interval_epochs.unwrap_or(16),
+            }),
+            _ => LearningVariant::R1,
+        }
+    }
+
     /// This type is constructed only by validated configuration resolution.
     pub fn regret_format(&self) -> RegretFormat {
         match (self.regret.as_str(), self.units_per_chip) {
             ("f32", None) => RegretFormat::F32,
             ("i32", Some(units_per_chip)) => RegretFormat::I32 { units_per_chip },
+            ("f64", None) if self.variant == "R2" => RegretFormat::DiscountedF64,
             ("f64", None) => RegretFormat::F64,
             _ => unreachable!("validated regret format"),
         }
@@ -157,11 +183,14 @@ pub(crate) fn learning_fingerprint(spec: &RunSpec) -> Option<String> {
         || (spec.profile == "local12"
             && spec.resident_geometry.is_some()
             && matches!(spec.training.epoch_passes, 96 | 384));
-    (supported && spec.training.variant == "R1" && spec.training.logical_chunk == 6).then(|| {
-        blake3::hash(&identity_bytes(spec, true))
-            .to_hex()
-            .to_string()
-    })
+    (supported
+        && matches!(spec.training.variant.as_str(), "R1" | "R2" | "R3")
+        && spec.training.logical_chunk == 6)
+        .then(|| {
+            blake3::hash(&identity_bytes(spec, true))
+                .to_hex()
+                .to_string()
+        })
 }
 
 fn canonical_bytes(spec: &RunSpec) -> Vec<u8> {
@@ -173,6 +202,10 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
     let format = spec.training.regret_format();
     if learning {
         match format {
+            RegretFormat::F64 if spec.training.variant == "R3" => {
+                hash.extend_from_slice(b"rinnegan-learning-r3\0")
+            }
+            RegretFormat::DiscountedF64 => hash.extend_from_slice(b"rinnegan-learning-r2\0"),
             RegretFormat::F64 => hash.extend_from_slice(b"rinnegan-learning-r1\0"),
             RegretFormat::I32 { .. } => hash.extend_from_slice(b"rinnegan-learning-r1-i32\0"),
             RegretFormat::F32 => hash.extend_from_slice(b"rinnegan-learning-r1-f32\0"),
@@ -180,8 +213,12 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         hash.extend_from_slice(&1u32.to_le_bytes());
         string(
             &mut hash,
-            rinnegan_trainer::epoch::contract_for_format(spec.training.epoch_passes, format)
-                .expect("validated R1 schedule"),
+            &rinnegan_trainer::variant::contract_for_variant(
+                spec.training.epoch_passes,
+                format,
+                spec.training.learning_variant(),
+            )
+            .expect("validated epoch schedule"),
         );
     } else {
         hash.extend_from_slice(b"rinnegan-experiment\0");
@@ -233,6 +270,22 @@ fn identity_bytes(spec: &RunSpec, learning: bool) -> Vec<u8> {
         hash.extend_from_slice(&(format.stride() as u32).to_le_bytes());
     }
     hash.extend_from_slice(&[u8::from(training.pruning)]);
+    if !learning && training.learning_variant() != LearningVariant::R1 {
+        string(
+            &mut hash,
+            &rinnegan_trainer::variant::contract_for_variant(
+                training.epoch_passes,
+                format,
+                training.learning_variant(),
+            )
+            .expect("validated epoch schedule"),
+        );
+    }
+    if let LearningVariant::R3(parameters) = training.learning_variant() {
+        hash.extend_from_slice(&parameters.threshold_bits.to_le_bytes());
+        hash.extend_from_slice(&parameters.warmup_epochs.to_le_bytes());
+        hash.extend_from_slice(&parameters.forced_interval_epochs.to_le_bytes());
+    }
     if !learning {
         hash.extend_from_slice(&u64::from(training.workers).to_le_bytes());
     }

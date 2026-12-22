@@ -100,7 +100,10 @@ impl WindowState {
         warmup_end: u64,
         parent: Option<&ParentIdentity>,
     ) -> Result<Self, TrainError> {
-        if !config.is_r1() || config.regret_format() != rinnegan_store::RegretFormat::F64 {
+        if (!config.is_r1()
+            || config.learning_variant() != rinnegan_trainer::variant::LearningVariant::R1)
+            || config.regret_format() != rinnegan_store::RegretFormat::F64
+        {
             return Err(TrainError::Invalid("averaging requires native f64 R1"));
         }
         if request.warmup_end.is_some_and(|end| end < warmup_end) {
@@ -151,7 +154,8 @@ impl WindowState {
             return Ok(None);
         };
         let state: Self = serde_json::from_value(value.clone()).map_err(|_| invalid_state())?;
-        if !config.is_r1()
+        if (!config.is_r1()
+            || config.learning_variant() != rinnegan_trainer::variant::LearningVariant::R1)
             || config.regret_format() != rinnegan_store::RegretFormat::F64
             || state.contract != CONTRACT
             || state.rng_contract != PF_RNG_CONTRACT

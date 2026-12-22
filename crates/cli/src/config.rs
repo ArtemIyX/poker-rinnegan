@@ -10,7 +10,7 @@ use rinnegan_abstraction::{
 };
 use rinnegan_game::{RawRules, ValidatedRules};
 use rinnegan_store::{INTEGER_QUANTIZER, INTEGER_ROUNDING, RegretFormat};
-use rinnegan_trainer::{RunIdentity, RunLimits};
+use rinnegan_trainer::{RunIdentity, RunLimits, pruning::PruningConfig, variant::LearningVariant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -115,6 +115,12 @@ struct RawTraining {
     diagnostic_source: Option<String>,
     policy: String,
     pruning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prune_threshold_bits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prune_warmup_epochs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prune_interval_epochs: Option<u64>,
     workers: u32,
     logical_chunk: u64,
     epoch_passes: u64,
@@ -122,6 +128,67 @@ struct RawTraining {
 }
 
 impl RawTraining {
+    fn learning_variant(&self, profile: &str) -> Result<LearningVariant, ConfigError> {
+        let has_prune_parameters = self.prune_threshold_bits.is_some()
+            || self.prune_warmup_epochs.is_some()
+            || self.prune_interval_epochs.is_some();
+        let variant = match self.variant.as_str() {
+            "R0" | "R1" if !self.pruning && !has_prune_parameters => LearningVariant::R1,
+            "R2" if !self.pruning && !has_prune_parameters && self.regret == "f64" => {
+                LearningVariant::R2
+            }
+            "R3" if self.pruning && self.regret == "f64" => {
+                let threshold = self
+                    .prune_threshold_bits
+                    .as_deref()
+                    .ok_or_else(|| ConfigError::invalid("R3 requires prune_threshold_bits"))?;
+                if threshold.len() != 16
+                    || !threshold
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(ConfigError::invalid(
+                        "prune_threshold_bits requires 16 lowercase hex digits",
+                    ));
+                }
+                let warmup_epochs = self.prune_warmup_epochs.unwrap_or(96);
+                let forced_interval_epochs = self.prune_interval_epochs.unwrap_or(16);
+                if profile != "micro" && (warmup_epochs != 96 || forced_interval_epochs != 16) {
+                    return Err(ConfigError::invalid(
+                        "local12 R3 requires 96 warmup epochs and 16-epoch forced blocks",
+                    ));
+                }
+                LearningVariant::R3(PruningConfig {
+                    threshold_bits: u64::from_str_radix(threshold, 16)
+                        .map_err(|_| ConfigError::invalid("invalid pruning threshold bits"))?,
+                    warmup_epochs,
+                    forced_interval_epochs,
+                })
+            }
+            _ => {
+                return Err(ConfigError::invalid(
+                    "unsupported learning variant or pruning parameters",
+                ));
+            }
+        };
+        if variant != LearningVariant::R1 {
+            variant
+                .validate(self.epoch_passes, self.regret_format()?)
+                .map_err(|error| ConfigError::invalid(error.to_string()))?;
+        }
+        if variant != LearningVariant::R1 && (self.epoch_passes != 96 || self.logical_chunk != 6) {
+            return Err(ConfigError::invalid(
+                "R2 and R3 require 96-pass epochs and six-pass chunks",
+            ));
+        }
+        if variant == LearningVariant::R2 && self.stop_after_passes / 96 > u64::from(u32::MAX) {
+            return Err(ConfigError::invalid(
+                "R2 epoch horizon exceeds timestamp capacity",
+            ));
+        }
+        Ok(variant)
+    }
+
     fn regret_format(&self) -> Result<RegretFormat, ConfigError> {
         let format = match (
             self.regret.as_str(),
@@ -129,6 +196,7 @@ impl RawTraining {
             self.rounding.as_deref(),
             self.quantizer.as_deref(),
         ) {
+            ("f64", None, None, None) if self.variant == "R2" => RegretFormat::DiscountedF64,
             ("f64", None, None, None) => RegretFormat::F64,
             ("f32", None, None, None)
                 if self.variant == "R1"
@@ -151,7 +219,7 @@ impl RawTraining {
             }
         };
         if let Some(source) = &self.diagnostic_source
-            && (format == RegretFormat::F64
+            && (!matches!(format, RegretFormat::I32 { .. } | RegretFormat::F32)
                 || source.len() != 64
                 || !source
                     .bytes()
@@ -416,7 +484,11 @@ pub(crate) fn resident_training_config(path: &Path) -> Result<TrainingConfig, Co
 
 impl TrainingConfig {
     pub(crate) fn is_r1(&self) -> bool {
-        self.spec.training.variant == "R1"
+        matches!(self.spec.training.variant.as_str(), "R1" | "R2" | "R3")
+    }
+
+    pub(crate) fn learning_variant(&self) -> LearningVariant {
+        self.spec.training.learning_variant()
     }
 
     pub(crate) fn regret_format(&self) -> RegretFormat {
@@ -446,7 +518,7 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
         && raw.training.epoch_passes == 1
         && raw.training.logical_chunk == 1;
     let r1 = allow_r1
-        && raw.training.variant == "R1"
+        && matches!(raw.training.variant.as_str(), "R1" | "R2" | "R3")
         && raw.training.epoch_passes == 96
         && raw.training.logical_chunk == 6
         && raw.training.stop_after_passes == 288
@@ -456,7 +528,7 @@ fn checked_training_config(path: &Path, allow_r1: bool) -> Result<TrainingConfig
     let local12 = allow_r1
         && raw.profile == "local12"
         && raw.resident_geometry.is_some()
-        && raw.training.variant == "R1"
+        && matches!(raw.training.variant.as_str(), "R1" | "R2" | "R3")
         && matches!(raw.training.epoch_passes, 96 | 384)
         && raw.training.logical_chunk == 6
         && raw.training.workers <= 32
@@ -655,21 +727,19 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     }
 
     let training = &raw.training;
-    if training.algorithm != "external-sampling"
-        || training.policy != "current-v1"
-        || training.pruning
-    {
+    if training.algorithm != "external-sampling" || training.policy != "current-v1" {
         return Err(ConfigError::invalid(
             "unsupported reference training settings",
         ));
     }
+    training.learning_variant(&raw.profile)?;
     let format = training.regret_format()?;
     if format != RegretFormat::F64
         && !((raw.profile == "micro" && training.epoch_passes == 96)
             || (raw.profile == "local12" && raw.resident_geometry.is_some()))
     {
         return Err(ConfigError::invalid(
-            "i32 and f32 require micro R1 or local12 R1 with explicit resident geometry",
+            "typed resident formats require a micro 96-pass or explicit local12 geometry",
         ));
     }
     if training.workers == 0
@@ -681,8 +751,9 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     }
     match training.variant.as_str() {
         "R0" if training.epoch_passes == 1 => {}
-        "R1" if training.epoch_passes.is_multiple_of(6)
-            && training.logical_chunk.is_multiple_of(6) => {}
+        "R1" | "R2" | "R3"
+            if training.epoch_passes.is_multiple_of(6)
+                && training.logical_chunk.is_multiple_of(6) => {}
         _ => {
             return Err(ConfigError::invalid(
                 "R0 requires one pass per epoch; R1 requires full six-seat epoch cycles",
@@ -723,7 +794,7 @@ fn prepare(path: &Path) -> Result<ValidatedConfig, ConfigError> {
     let ledger = raw.memory.ledger()?;
     if let Some(geometry) = raw.resident_geometry {
         if raw.profile != "local12"
-            || raw.training.variant != "R1"
+            || !matches!(raw.training.variant.as_str(), "R1" | "R2" | "R3")
             || !matches!(raw.training.epoch_passes, 96 | 384)
             || raw.training.logical_chunk != 6
             || ledger.shards != 256
@@ -811,7 +882,9 @@ impl ValidatedConfig {
                 input_digest: self.input_digest,
                 experiment_fingerprint: String::new(),
                 learning_fingerprint: None,
-                fingerprint_schema: if raw.training.regret == "f32" {
+                fingerprint_schema: if matches!(raw.training.variant.as_str(), "R2" | "R3") {
+                    7
+                } else if raw.training.regret == "f32" {
                     6
                 } else if raw.training.regret == "i32" {
                     5
@@ -839,9 +912,16 @@ impl ValidatedConfig {
                 artifact,
                 training: TrainingSpec {
                     algorithm: raw.training.algorithm,
+                    update_contract: match (
+                        raw.training.variant.as_str(),
+                        raw.training.regret.as_str(),
+                    ) {
+                        ("R2", _) => Some(rinnegan_trainer::variant::R2_CONTRACT),
+                        ("R3", _) => Some(rinnegan_trainer::variant::R3_CONTRACT),
+                        (_, "f32") => Some(rinnegan_store::F32_UPDATE_CONTRACT),
+                        _ => None,
+                    },
                     variant: raw.training.variant,
-                    update_contract: (raw.training.regret == "f32")
-                        .then_some(rinnegan_store::F32_UPDATE_CONTRACT),
                     regret: raw.training.regret,
                     units_per_chip: raw.training.units_per_chip,
                     rounding: raw.training.rounding,
@@ -849,6 +929,9 @@ impl ValidatedConfig {
                     diagnostic_source: raw.training.diagnostic_source,
                     policy: raw.training.policy,
                     pruning: raw.training.pruning,
+                    prune_threshold_bits: raw.training.prune_threshold_bits,
+                    prune_warmup_epochs: raw.training.prune_warmup_epochs,
+                    prune_interval_epochs: raw.training.prune_interval_epochs,
                     workers: raw.training.workers,
                     logical_chunk: raw.training.logical_chunk,
                     epoch_passes: raw.training.epoch_passes,
@@ -939,6 +1022,61 @@ mod tests {
             "cca3bd4531ece0cd1c584781920222c3db1bd831adbcbf034a7346384b9b1ce0"
         );
         assert!(legacy.learning_fingerprint.is_none());
+    }
+
+    #[test]
+    fn learning_variant_contracts_are_distinct_and_validate_parameters() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/local12-pilot.toml");
+        let host = HostLimits::new(40 << 30, 48 << 30);
+        let fingerprint = |config: ValidatedConfig| {
+            config
+                .into_spec(
+                    &host,
+                    ArtifactIdentity {
+                        path: "fixture".into(),
+                        status: "verified",
+                        digest: Some("card-model".into()),
+                    },
+                )
+                .unwrap()
+                .learning_fingerprint
+                .unwrap()
+        };
+        let r1 = fingerprint(prepare(&path).unwrap());
+        let mut r2 = prepare(&path).unwrap();
+        r2.raw.training.variant = "R2".into();
+        assert_eq!(
+            r2.raw.training.learning_variant("local12").unwrap(),
+            LearningVariant::R2
+        );
+        assert_eq!(
+            r2.raw.training.regret_format().unwrap(),
+            RegretFormat::DiscountedF64
+        );
+        r2.raw.training.pruning = true;
+        assert!(r2.raw.training.learning_variant("local12").is_err());
+        r2.raw.training.pruning = false;
+        assert_ne!(fingerprint(r2), r1);
+
+        let mut r3 = prepare(&path).unwrap();
+        r3.raw.training.variant = "R3".into();
+        r3.raw.training.pruning = true;
+        assert!(r3.raw.training.learning_variant("local12").is_err());
+        r3.raw.training.prune_threshold_bits = Some(format!("{:016x}", 1.0f64.to_bits()));
+        assert!(r3.raw.training.learning_variant("local12").is_err());
+        r3.raw.training.prune_threshold_bits = Some(format!("{:016x}", (-1.0f64).to_bits()));
+        r3.raw.training.prune_warmup_epochs = Some(1);
+        assert!(r3.raw.training.learning_variant("local12").is_err());
+        assert!(r3.raw.training.learning_variant("micro").is_ok());
+        r3.raw.training.prune_warmup_epochs = None;
+        let first = fingerprint(r3);
+        assert_ne!(first, r1);
+
+        let mut changed = prepare(&path).unwrap();
+        changed.raw.training.variant = "R3".into();
+        changed.raw.training.pruning = true;
+        changed.raw.training.prune_threshold_bits = Some(format!("{:016x}", (-2.0f64).to_bits()));
+        assert_ne!(fingerprint(changed), first);
     }
 
     #[test]

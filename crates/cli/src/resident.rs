@@ -42,6 +42,8 @@ pub struct ResidentOptions {
     pub prefix_slots: Option<usize>,
     pub numeric_trace_bytes: Option<usize>,
     pub choice_trace_bytes: Option<usize>,
+    pub worker_variant: Option<rinnegan_trainer::epoch::WorkerVariant>,
+    pub aggregate_cache_bytes: Option<usize>,
     pub averaging: Option<rinnegan_trainer::averaging_window::AverageSchedule>,
 }
 
@@ -340,6 +342,10 @@ pub fn replay(
     native::replay::run(config, trace_directory, durable_pass, output)
 }
 
+pub fn prune_calibrate(run: &Path) -> Result<Value, ResidentFailure> {
+    native::prune_calibrate(run)
+}
+
 pub fn drift(
     reference: &Path,
     candidate: &Path,
@@ -378,11 +384,14 @@ pub fn execute(config_path: &Path, options: &ResidentOptions) -> Result<Value, R
     if options.checkpoint {
         return native::start(config_path, options);
     }
-    if options.averaging.is_some() {
+    if options.averaging.is_some()
+        || options.worker_variant.is_some()
+        || options.aggregate_cache_bytes.is_some()
+    {
         return Err(ResidentFailure::new(
             "CONFIG",
             2,
-            "averaging requires native checkpoint mode",
+            "averaging and worker experiments require native checkpoint mode",
             Boundary::default(),
         ));
     }

@@ -128,6 +128,12 @@ enum Command {
         /// Maximum per-epoch memory for ordered diagnostic opponent choices.
         #[arg(long, requires = "checkpoint")]
         choice_trace_bytes: Option<usize>,
+        /// Worker and assignment-cache lifetime experiment.
+        #[arg(long, requires = "checkpoint", value_parser = ["w0", "w1", "w2", "w3"])]
+        worker_variant: Option<String>,
+        /// Aggregate assignment-cache budget in bytes.
+        #[arg(long, requires = "checkpoint")]
+        aggregate_cache_bytes: Option<usize>,
         #[command(flatten)]
         averaging: AverageArguments,
     },
@@ -164,6 +170,11 @@ enum Command {
         #[command(flatten)]
         averaging: AverageArguments,
     },
+    /// Freeze the eligible negative-regret quartile from a verified R1 warmup.
+    PruneCalibrate {
+        #[arg(long)]
+        run: PathBuf,
+    },
     /// Fork a verified f64 checkpoint into a new diagnostic compact-regret run.
     RegretConvert {
         #[arg(long)]
@@ -192,6 +203,9 @@ enum Command {
         encoding: String,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Include canonical semantic-state digest for learning-variant comparisons.
+        #[arg(long)]
+        semantic_digest: bool,
     },
     /// Compare verified checkpoints by exact semantic decision keys.
     RegretDrift {
@@ -274,6 +288,17 @@ enum CardsCommand {
     },
 }
 
+fn parse_worker_variant(value: &str) -> rinnegan_trainer::epoch::WorkerVariant {
+    use rinnegan_trainer::epoch::WorkerVariant;
+    match value {
+        "w0" => WorkerVariant::W0,
+        "w1" => WorkerVariant::W1,
+        "w2" => WorkerVariant::W2,
+        "w3" => WorkerVariant::W3,
+        _ => unreachable!("validated worker variant"),
+    }
+}
+
 fn main() -> ExitCode {
     let args = match Cli::try_parse() {
         Ok(args) => args,
@@ -339,6 +364,8 @@ fn main() -> ExitCode {
             prefix_slots,
             numeric_trace_bytes,
             choice_trace_bytes,
+            worker_variant,
+            aggregate_cache_bytes,
             averaging,
         } => {
             use rinnegan_cli::resident::{ResidentOptions, execute};
@@ -360,6 +387,8 @@ fn main() -> ExitCode {
                 prefix_slots,
                 numeric_trace_bytes,
                 choice_trace_bytes,
+                worker_variant: worker_variant.as_deref().map(parse_worker_variant),
+                aggregate_cache_bytes,
                 averaging,
             };
             match execute(&config, &options) {
@@ -383,7 +412,6 @@ fn main() -> ExitCode {
             choice_trace_bytes,
             averaging,
         } => {
-            use rinnegan_trainer::epoch::WorkerVariant;
             let disable_averaging = averaging.average_mode.as_deref() == Some("disabled");
             let averaging = match averaging.schedule() {
                 Ok(schedule) => schedule,
@@ -392,13 +420,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let worker_variant = worker_variant.as_deref().map(|variant| match variant {
-                "w0" => WorkerVariant::W0,
-                "w1" => WorkerVariant::W1,
-                "w2" => WorkerVariant::W2,
-                "w3" => WorkerVariant::W3,
-                _ => unreachable!("validated worker variant"),
-            });
+            let worker_variant = worker_variant.as_deref().map(parse_worker_variant);
             write_lifecycle(rinnegan_cli::training::resume_profiled(
                 &run,
                 additional_epochs,
@@ -444,12 +466,21 @@ fn main() -> ExitCode {
             policy,
             encoding,
             output,
-        } => write_lifecycle(rinnegan_cli::training::export(
+            semantic_digest,
+        } => write_lifecycle(rinnegan_cli::training::export_with_semantic_digest(
             &run,
             &policy,
             &encoding,
             output.as_deref(),
+            semantic_digest,
         )),
+        Command::PruneCalibrate { run } => match rinnegan_cli::resident::prune_calibrate(&run) {
+            Ok(report) => write_report(&report),
+            Err(error) => {
+                eprintln!("{}: {}", error.code(), error.receipt());
+                ExitCode::from(error.exit_code())
+            }
+        },
         Command::RegretDrift {
             reference,
             candidate,
