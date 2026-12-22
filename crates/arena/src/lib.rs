@@ -7,7 +7,12 @@ pub mod export;
 pub mod lineup;
 pub mod lookup;
 pub mod probes;
+mod runtime_options;
+mod runtime_payload;
 
-pub use codec::{Blueprint, BlueprintError, Encoding, ReaderLimits};
+pub use codec::{
+    Blueprint, BlueprintError, CacheStrategy, Encoding, ReaderLimits, RuntimeBackend,
+    RuntimeOptions, WORKER_STACK_BYTES, WorkerSession,
+};
 pub use compact_index::{IndexLayout, ReadStatistics, ReaderMemory, ReaderOptions};
 pub use lookup::{Lookup, LookupError, VisibleQuery};

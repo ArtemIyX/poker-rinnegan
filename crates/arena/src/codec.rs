@@ -1,10 +1,14 @@
 //! Independent, checked blueprint format and indexed immutable reader.
 use std::{
     fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
     mem::size_of,
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 use rinnegan_abstraction::{MAX_MENU_WIDTH, MenuId};
@@ -22,6 +26,16 @@ use crate::compact_index::{
     BlockCache, CompactIndex, Index, IndexBuilder, MAX_ROW_BYTES, verify_block,
 };
 pub use crate::compact_index::{IndexLayout, ReadStatistics, ReaderMemory, ReaderOptions};
+use crate::runtime_payload::{Payload, same_file_identity};
+
+use crate::runtime_options::MIB;
+pub use crate::runtime_options::{
+    CacheStrategy, RuntimeBackend, RuntimeOptions, WORKER_STACK_BYTES,
+};
+const MAX_BATCH: usize = 128;
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 pub(crate) const MAGIC: &[u8; 8] = b"RNGBPL01";
 pub(crate) const FOOTER_BYTES: u64 = 72;
@@ -465,6 +479,17 @@ pub struct Blueprint {
     digest: String,
     limits: ReaderLimits,
     file_bytes: u64,
+    source_path: PathBuf,
+    expected_rows_hash: [u8; 32],
+    payload: Option<Payload>,
+    runtime: Option<RuntimeOptions>,
+    cache_shards: Vec<Mutex<BlockCache>>,
+    cache_epoch: AtomicU64,
+    lock_profiling: AtomicBool,
+    independent_cache_bytes: AtomicUsize,
+    peak_independent_cache_bytes: AtomicUsize,
+    active_workers: AtomicUsize,
+    worker_scratch_bytes: usize,
 }
 
 impl Blueprint {
@@ -476,6 +501,23 @@ impl Blueprint {
         path: &Path,
         limits: ReaderLimits,
         options: ReaderOptions,
+    ) -> Result<Self, BlueprintError> {
+        Self::open_inner(path, limits, options, None)
+    }
+
+    pub fn open_runtime(
+        path: &Path,
+        limits: ReaderLimits,
+        options: RuntimeOptions,
+    ) -> Result<Self, BlueprintError> {
+        Self::open_inner(path, limits, options.reader, Some(options))
+    }
+
+    fn open_inner(
+        path: &Path,
+        mut limits: ReaderLimits,
+        options: ReaderOptions,
+        runtime: Option<RuntimeOptions>,
     ) -> Result<Self, BlueprintError> {
         limits.validate()?;
         options.validate()?;
@@ -491,22 +533,83 @@ impl Blueprint {
         if !file.metadata()?.is_file() || file.metadata()?.len() != length {
             return Err(BlueprintError::Invalid("file changed before open"));
         }
+        let worker_scratch_bytes = if let Some(runtime) = runtime {
+            if !(1..=32).contains(&runtime.workers) || runtime.memory_bytes > 448 * MIB {
+                return Err(BlueprintError::Capacity("runtime worker or memory ceiling"));
+            }
+            if runtime.backend != RuntimeBackend::File && options.cache_mib != 0 {
+                return Err(BlueprintError::Invalid("snapshot cache must be zero"));
+            }
+            let block_bytes = if options.layout == IndexLayout::Legacy {
+                0
+            } else {
+                options.block_rows * MAX_ROW_BYTES
+            };
+            let primary_scratch = limits
+                .row_scratch()?
+                .checked_add(block_bytes)
+                .ok_or(BlueprintError::Capacity("reader scratch"))?;
+            // Bound retained rows, decoded action/probability vectors, search states and ids
+            // in a maximal ordered row/key batch independently of the scalar decode scratch.
+            let batch_scratch = MAX_BATCH
+                * (limits.max_path * size_of::<PathEdge>()
+                    + MAX_MENU_WIDTH * (size_of::<Action>() + size_of::<f32>() + size_of::<f64>())
+                    + 4 * size_of::<BlueprintRow>());
+            let scratch = primary_scratch
+                .checked_add(batch_scratch)
+                .ok_or(BlueprintError::Capacity("worker scratch"))?;
+            let worker_bytes = scratch
+                .checked_add(WORKER_STACK_BYTES)
+                .and_then(|bytes| bytes.checked_mul(runtime.workers))
+                .ok_or(BlueprintError::Capacity("worker reservation"))?;
+            let payload_bytes = if runtime.backend == RuntimeBackend::File {
+                0
+            } else {
+                usize::try_from(length).map_err(|_| BlueprintError::Capacity("payload"))?
+            };
+            let available = runtime
+                .memory_bytes
+                .checked_sub(payload_bytes)
+                .and_then(|bytes| bytes.checked_sub(worker_bytes))
+                .and_then(|bytes| bytes.checked_sub(primary_scratch))
+                .and_then(|bytes| bytes.checked_sub(options.cache_mib * MIB))
+                .and_then(|bytes| bytes.checked_sub(MAX_METADATA_BYTES * 2))
+                .ok_or(BlueprintError::Capacity("runtime reservation"))?;
+            limits.index_bytes = limits.index_bytes.min(available);
+            scratch
+        } else {
+            0
+        };
+        let payload = match runtime.map(|runtime| runtime.backend) {
+            Some(RuntimeBackend::Resident) => {
+                Some(Payload::resident(&mut file, length, length as usize)?)
+            }
+            Some(RuntimeBackend::Mapped) => {
+                Some(Payload::mapped(&file, path, length, length as usize)?)
+            }
+            _ => None,
+        };
+        let mut cursor = payload.as_ref().map(|payload| Cursor::new(payload.bytes()));
+        let input: &mut dyn ReadSeek = match cursor.as_mut() {
+            Some(cursor) => cursor,
+            None => &mut file,
+        };
         let footer_start = length
             .checked_sub(FOOTER_BYTES)
             .ok_or(BlueprintError::Invalid("truncated footer"))?;
         let mut magic = [0; 8];
-        file.read_exact(&mut magic)?;
+        input.read_exact(&mut magic)?;
         if &magic != MAGIC {
             return Err(BlueprintError::Incompatible("format version"));
         }
-        file.seek(SeekFrom::Start(footer_start))?;
+        input.seek(SeekFrom::Start(footer_start))?;
         let mut metadata_len = [0; 8];
-        file.read_exact(&mut metadata_len)?;
+        input.read_exact(&mut metadata_len)?;
         let metadata_len = u64::from_le_bytes(metadata_len);
         let mut expected_rows_hash = [0; 32];
         let mut metadata_hash = [0; 32];
-        file.read_exact(&mut expected_rows_hash)?;
-        file.read_exact(&mut metadata_hash)?;
+        input.read_exact(&mut expected_rows_hash)?;
+        input.read_exact(&mut metadata_hash)?;
         let row_end = footer_start
             .checked_sub(metadata_len)
             .filter(|&value| value >= MAGIC.len() as u64)
@@ -516,9 +619,9 @@ impl Blueprint {
         if metadata_size > MAX_METADATA_BYTES || metadata_size > limits.scratch_bytes / 4 {
             return Err(BlueprintError::Capacity("metadata"));
         }
-        file.seek(SeekFrom::Start(row_end))?;
+        input.seek(SeekFrom::Start(row_end))?;
         let mut json = vec![0; metadata_size];
-        file.read_exact(&mut json)?;
+        input.read_exact(&mut json)?;
         if blake3::hash(&json).as_bytes() != &metadata_hash {
             return Err(BlueprintError::Invalid("metadata checksum"));
         }
@@ -543,9 +646,9 @@ impl Blueprint {
             limits.index_bytes,
             block_scratch_budget,
         )?;
-        file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+        input.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         let mut reader = HashReader {
-            reader: BufReader::with_capacity(8192, (&mut file).take(row_bytes)),
+            reader: BufReader::with_capacity(8192, input.take(row_bytes)),
             hasher: blake3::Hasher::new(),
             row_bytes: [0; MAX_ROW_BYTES],
             row_len: 0,
@@ -597,14 +700,52 @@ impl Blueprint {
         scratch
             .try_reserve_exact(scratch_size)
             .map_err(|_| BlueprintError::Capacity("block scratch"))?;
-        if scratch.capacity() > block_scratch_budget {
+        if scratch.capacity() > block_scratch_budget
+            || (runtime.is_some() && scratch.capacity() > options.block_rows * MAX_ROW_BYTES)
+        {
             return Err(BlueprintError::Capacity("block scratch"));
         }
         scratch.resize(scratch_size, 0);
+        let block_count = match &offsets {
+            Index::Compact(index) => index.blocks.len(),
+            Index::Legacy(_) => 0,
+        };
+        let mut cache_shards = Vec::new();
+        let mut primary_cache_mib = options.cache_mib;
+        if let Some(runtime) = runtime {
+            let budget = options.cache_mib * MIB;
+            match runtime.cache_strategy {
+                CacheStrategy::LinearFifo => {}
+                CacheStrategy::WorkerLocal => {
+                    primary_cache_mib = 0;
+                    if budget != 0 && block_count * size_of::<u32>() > budget / runtime.workers {
+                        return Err(BlueprintError::Capacity("worker cache directory"));
+                    }
+                }
+                CacheStrategy::ShardedShared => {
+                    primary_cache_mib = 0;
+                    let shards = runtime.workers.min(8);
+                    for shard in 0..shards {
+                        let blocks = block_count.saturating_sub(shard).div_ceil(shards);
+                        cache_shards.push(Mutex::new(BlockCache::indexed(
+                            budget / shards,
+                            blocks,
+                            shards,
+                        )?));
+                    }
+                }
+            }
+        }
+        let independent_cache_bytes = cache_shards.iter_mut().try_fold(0, |sum, shard| {
+            shard
+                .get_mut()
+                .map(|cache| sum + cache.bytes())
+                .map_err(|_| BlueprintError::Invalid("cache lock"))
+        })?;
         Ok(Self {
             state: Mutex::new(ReadState {
                 file,
-                cache: BlockCache::new(options.cache_mib),
+                cache: BlockCache::new(primary_cache_mib),
                 scratch,
                 statistics: ReadStatistics::default(),
             }),
@@ -614,6 +755,17 @@ impl Blueprint {
             digest,
             limits,
             file_bytes: length,
+            source_path: path.canonicalize()?,
+            expected_rows_hash,
+            payload,
+            runtime,
+            cache_shards,
+            cache_epoch: AtomicU64::new(0),
+            lock_profiling: AtomicBool::new(false),
+            independent_cache_bytes: AtomicUsize::new(independent_cache_bytes),
+            peak_independent_cache_bytes: AtomicUsize::new(independent_cache_bytes),
+            active_workers: AtomicUsize::new(0),
+            worker_scratch_bytes,
         })
     }
 
@@ -634,11 +786,35 @@ impl Blueprint {
             .state
             .lock()
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        let cache_bytes =
+            state.cache.bytes() + self.independent_cache_bytes.load(Ordering::Acquire);
+        let runtime = self.runtime;
+        let backend = runtime.map_or(RuntimeBackend::File, |options| options.backend);
+        let payload = self.payload.as_ref().map_or(0, Payload::memory_bytes);
         Ok(ReaderMemory {
             index_bytes: self.index_bytes(),
-            cache_bytes: state.cache.bytes(),
+            cache_bytes,
             scratch_bytes: state.scratch.capacity() + self.limits.row_scratch()?,
-            peak_cache_bytes: state.statistics.peak_cache_bytes,
+            peak_cache_bytes: state
+                .statistics
+                .peak_cache_bytes
+                .max(self.peak_independent_cache_bytes.load(Ordering::Acquire)),
+            payload_bytes: if backend == RuntimeBackend::Resident {
+                payload
+            } else {
+                0
+            },
+            mapped_bytes: if backend == RuntimeBackend::Mapped {
+                payload
+            } else {
+                0
+            },
+            worker_stack_bytes: runtime.map_or(0, |runtime| runtime.workers * WORKER_STACK_BYTES),
+            worker_scratch_bytes: runtime
+                .map_or(0, |runtime| runtime.workers * self.worker_scratch_bytes),
+            worker_cache_budget: runtime
+                .filter(|r| r.cache_strategy != CacheStrategy::LinearFifo)
+                .map_or(0, |r| r.reader.cache_mib * MIB),
         })
     }
 
@@ -647,7 +823,11 @@ impl Blueprint {
             .state
             .lock()
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
-        Ok(state.statistics)
+        let mut statistics = state.statistics;
+        statistics.peak_cache_bytes = statistics
+            .peak_cache_bytes
+            .max(self.peak_independent_cache_bytes.load(Ordering::Acquire));
+        Ok(statistics)
     }
 
     pub fn file_bytes(&self) -> u64 {
@@ -664,6 +844,10 @@ impl Blueprint {
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
         if let Err(error) = self.verify_envelope(&mut state.file) {
             state.cache.clear();
+            drop(state);
+            if self.runtime.is_some() {
+                self.invalidate_caches()?;
+            }
             return Err(error);
         }
         state.statistics.bytes_read += self.file_bytes - self.row_end + MAGIC.len() as u64;
@@ -718,20 +902,212 @@ impl Blueprint {
         Ok(())
     }
 
+    pub fn runtime_options(&self) -> Option<RuntimeOptions> {
+        self.runtime
+    }
+
+    /// Bytes available to the caller for model, query buffers and other runtime state.
+    pub fn runtime_headroom_bytes(&self) -> Result<Option<usize>, BlueprintError> {
+        let Some(runtime) = self.runtime else {
+            return Ok(None);
+        };
+        let memory = self.memory_usage()?;
+        let headroom = runtime
+            .memory_bytes
+            .checked_sub(memory.index_bytes)
+            .and_then(|bytes| bytes.checked_sub(memory.payload_bytes))
+            .and_then(|bytes| bytes.checked_sub(memory.mapped_bytes))
+            .and_then(|bytes| bytes.checked_sub(memory.scratch_bytes))
+            .and_then(|bytes| bytes.checked_sub(memory.worker_stack_bytes))
+            .and_then(|bytes| bytes.checked_sub(memory.worker_scratch_bytes))
+            .and_then(|bytes| bytes.checked_sub(runtime.reader.cache_mib * MIB))
+            .and_then(|bytes| bytes.checked_sub(MAX_METADATA_BYTES * 2))
+            .ok_or(BlueprintError::Capacity("runtime headroom"))?;
+        Ok(Some(headroom))
+    }
+
+    pub fn set_lock_profiling(&self, enabled: bool) {
+        self.lock_profiling.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn worker(&self) -> Result<WorkerSession<'_>, BlueprintError> {
+        let runtime = self.runtime.unwrap_or(RuntimeOptions {
+            workers: 32,
+            ..RuntimeOptions::default()
+        });
+        self.active_workers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < runtime.workers).then_some(count + 1)
+            })
+            .map_err(|_| BlueprintError::Capacity("worker count"))?;
+        let mut worker = WorkerSession {
+            blueprint: self,
+            file: None,
+            scratch: Vec::new(),
+            cache: BlockCache::new(0),
+            epoch: self.cache_epoch.load(Ordering::Acquire),
+            statistics: ReadStatistics::default(),
+        };
+        if runtime.backend == RuntimeBackend::File
+            && runtime.cache_strategy != CacheStrategy::LinearFifo
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+            #[cfg(unix)]
+            let file = state.file.try_clone()?;
+            #[cfg(not(unix))]
+            let mut file = File::open(&self.source_path)?;
+            same_file_identity(&state.file, &file)?;
+            drop(state);
+            #[cfg(not(unix))]
+            self.verify_envelope(&mut file)?;
+            let (scratch, blocks) = match &self.offsets {
+                Index::Legacy(_) => (0, 0),
+                Index::Compact(index) => (index.max_block_bytes, index.blocks.len()),
+            };
+            worker
+                .scratch
+                .try_reserve_exact(scratch)
+                .map_err(|_| BlueprintError::Capacity("worker scratch"))?;
+            if worker.scratch.capacity() > runtime.reader.block_rows * MAX_ROW_BYTES {
+                return Err(BlueprintError::Capacity("worker scratch allocation"));
+            }
+            worker.scratch.resize(scratch, 0);
+            if runtime.cache_strategy == CacheStrategy::WorkerLocal {
+                worker.cache = BlockCache::indexed(
+                    runtime.reader.cache_mib * MIB / runtime.workers,
+                    blocks,
+                    1,
+                )?;
+                self.cache_changed(0, worker.cache.bytes());
+            }
+            worker.file = Some(file);
+        }
+        Ok(worker)
+    }
+
+    pub fn invalidate_caches(&self) -> Result<(), BlueprintError> {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.state
+            .lock()
+            .map_err(|_| BlueprintError::Invalid("reader lock"))?
+            .cache
+            .clear();
+        for cache in &self.cache_shards {
+            let mut cache = cache
+                .lock()
+                .map_err(|_| BlueprintError::Invalid("cache lock"))?;
+            let before = cache.bytes();
+            cache.clear();
+            self.cache_changed(before, cache.bytes());
+        }
+        Ok(())
+    }
+
+    fn cache_changed(&self, before: usize, after: usize) {
+        if after >= before {
+            let added = after - before;
+            if added != 0 {
+                let total = self
+                    .independent_cache_bytes
+                    .fetch_add(added, Ordering::AcqRel)
+                    + added;
+                self.peak_independent_cache_bytes
+                    .fetch_max(total, Ordering::AcqRel);
+            }
+        } else {
+            self.independent_cache_bytes
+                .fetch_sub(before - after, Ordering::AcqRel);
+        }
+    }
+
+    /// Check the currently named source without allocating a second index or payload.
+    pub fn audit_source(&self) -> Result<(), BlueprintError> {
+        let audit = || {
+            let mut file = File::open(&self.source_path)?;
+            self.verify_envelope(&mut file)?;
+            file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
+            let mut remaining = self.row_end - MAGIC.len() as u64;
+            let mut hash = blake3::Hasher::new();
+            let mut buffer = [0; 8192];
+            while remaining != 0 {
+                let size = remaining.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..size])?;
+                hash.update(&buffer[..size]);
+                remaining -= size as u64;
+            }
+            if hash.finalize().as_bytes() != &self.expected_rows_hash {
+                return Err(BlueprintError::Invalid("rows checksum"));
+            }
+            self.verify_envelope(&mut file)
+        };
+        let result = audit();
+        if result.is_err() {
+            self.invalidate_caches()?;
+        }
+        result
+    }
+
     pub fn row_at(&self, index: usize) -> Result<BlueprintRow, BlueprintError> {
-        self.read_indexed_row(index, false)
+        if let Some(payload) = &self.payload {
+            return self.snapshot_row(index, payload.bytes());
+        }
+        let result = self.read_indexed_row(index, false);
+        if result.is_err() && self.runtime.is_some() {
+            self.invalidate_caches()?;
+        }
+        result
+    }
+
+    fn snapshot_row(&self, row: usize, payload: &[u8]) -> Result<BlueprintRow, BlueprintError> {
+        let slice = |start: u64, end: u64| -> Result<&[u8], BlueprintError> {
+            let start =
+                usize::try_from(start).map_err(|_| BlueprintError::Invalid("snapshot offset"))?;
+            let end =
+                usize::try_from(end).map_err(|_| BlueprintError::Invalid("snapshot offset"))?;
+            payload
+                .get(start..end)
+                .ok_or(BlueprintError::Invalid("snapshot bounds"))
+        };
+        let bytes = match &self.offsets {
+            Index::Legacy(rows) => {
+                let entry = rows.get(row).ok_or(BlueprintError::Invalid("row index"))?;
+                let end = rows.get(row + 1).map_or(self.row_end, |entry| entry.offset);
+                slice(entry.offset, end)?
+            }
+            Index::Compact(index) => {
+                let ordinal = index.block_for(row)?;
+                let block = &index.blocks[ordinal];
+                index.row_bytes(ordinal, row, slice(block.base, block.end)?)?
+            }
+        };
+        self.decode_row(bytes)
     }
 
     /// Bypass the immutable verified cache and check bytes currently on the open file.
     pub fn row_at_strict(&self, index: usize) -> Result<BlueprintRow, BlueprintError> {
-        self.read_indexed_row(index, true)
+        let result = self.read_indexed_row(index, true);
+        if result.is_err() && self.runtime.is_some() {
+            self.invalidate_caches()?;
+        }
+        result
     }
 
     fn read_indexed_row(&self, row: usize, strict: bool) -> Result<BlueprintRow, BlueprintError> {
+        let start = self
+            .lock_profiling
+            .load(Ordering::Relaxed)
+            .then(Instant::now);
         let mut state = self
             .state
             .lock()
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        if let Some(start) = start {
+            state.statistics.lock_wait_ns +=
+                start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        }
         match &self.offsets {
             Index::Legacy(rows) => {
                 let entry = rows.get(row).ok_or(BlueprintError::Invalid("row index"))?;
@@ -886,7 +1262,18 @@ impl Blueprint {
     }
 
     /// Strict scan in file order, always bypassing cached blocks.
-    pub fn scan_rows(&self, mut visit: impl FnMut(&BlueprintRow)) -> Result<(), BlueprintError> {
+    pub fn scan_rows(&self, visit: impl FnMut(&BlueprintRow)) -> Result<(), BlueprintError> {
+        if self.payload.is_some() {
+            self.audit_source()?;
+        }
+        let result = self.scan_open_file(visit);
+        if result.is_err() && self.runtime.is_some() {
+            self.invalidate_caches()?;
+        }
+        result
+    }
+
+    fn scan_open_file(&self, mut visit: impl FnMut(&BlueprintRow)) -> Result<(), BlueprintError> {
         let mut state = self
             .state
             .lock()
@@ -933,22 +1320,353 @@ impl Blueprint {
     }
 
     pub fn find(&self, key: &DecisionKey) -> Result<RowMatch, BlueprintError> {
-        let mut low = 0;
-        let mut high = self.offsets.len();
-        let mut neighbor = None;
-        while low < high {
-            let index = low + (high - low) / 2;
-            let row = self.row_at(index)?;
-            match row.key.cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(RowMatch::Exact(row)),
-                std::cmp::Ordering::Less => low = index + 1,
-                std::cmp::Ordering::Greater => high = index,
+        find_row(self.row_count(), key, |index| self.row_at(index))
+    }
+}
+
+fn find_row(
+    count: usize,
+    key: &DecisionKey,
+    mut read: impl FnMut(usize) -> Result<BlueprintRow, BlueprintError>,
+) -> Result<RowMatch, BlueprintError> {
+    let mut low = 0;
+    let mut high = count;
+    let mut neighbor = None;
+    while low < high {
+        let index = low + (high - low) / 2;
+        let row = read(index)?;
+        match row.key.cmp(key) {
+            std::cmp::Ordering::Equal => return Ok(RowMatch::Exact(row)),
+            std::cmp::Ordering::Less => low = index + 1,
+            std::cmp::Ordering::Greater => high = index,
+        }
+        if same_decision(&row.key, key) {
+            neighbor = Some(row.actions);
+        }
+    }
+    Ok(neighbor.map_or(RowMatch::UnseenHistory, RowMatch::UnseenBucket))
+}
+
+/// A bounded session shares only validated metadata and indexes with other workers.
+#[derive(Debug)]
+pub struct WorkerSession<'a> {
+    blueprint: &'a Blueprint,
+    file: Option<File>,
+    scratch: Vec<u8>,
+    cache: BlockCache,
+    epoch: u64,
+    statistics: ReadStatistics,
+}
+
+fn read_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, bytes, offset);
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, bytes, offset);
+        #[cfg(not(any(unix, windows)))]
+        let read = (&*file)
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| (&*file).read(bytes));
+        match read {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(count) => {
+                offset = offset
+                    .checked_add(count as u64)
+                    .ok_or_else(|| io::Error::other("read offset overflow"))?;
+                bytes = &mut bytes[count..];
             }
-            if same_decision(&row.key, key) {
-                neighbor = Some(row.actions);
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+impl<'a> WorkerSession<'a> {
+    pub fn blueprint(&self) -> &'a Blueprint {
+        self.blueprint
+    }
+
+    pub fn statistics(&self) -> ReadStatistics {
+        self.statistics
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+
+    pub fn find(&mut self, key: &DecisionKey) -> Result<RowMatch, BlueprintError> {
+        find_row(self.blueprint.row_count(), key, |row| self.row_at(row))
+    }
+
+    pub fn row_at(&mut self, row: usize) -> Result<BlueprintRow, BlueprintError> {
+        self.read_row(row, &mut None)
+    }
+
+    /// Advance independent binary searches in rounds, grouping row checks by block.
+    pub fn find_batch(
+        &mut self,
+        keys: &[DecisionKey],
+    ) -> Result<Vec<Result<RowMatch, BlueprintError>>, BlueprintError> {
+        if keys.is_empty() || keys.len() > MAX_BATCH {
+            return Err(BlueprintError::Capacity("key batch"));
+        }
+        struct Search {
+            low: usize,
+            high: usize,
+            neighbor: Option<Vec<Action>>,
+            result: Option<Result<RowMatch, BlueprintError>>,
+        }
+        let count = self.blueprint.row_count();
+        let mut searches: Vec<_> = keys
+            .iter()
+            .map(|_| Search {
+                low: 0,
+                high: count,
+                neighbor: None,
+                result: None,
+            })
+            .collect();
+        let mut active = Vec::with_capacity(keys.len());
+        let mut rows = Vec::with_capacity(keys.len());
+        loop {
+            active.clear();
+            rows.clear();
+            for (id, search) in searches.iter_mut().enumerate() {
+                if search.result.is_some() {
+                    continue;
+                }
+                if search.low == search.high {
+                    search.result = Some(Ok(search
+                        .neighbor
+                        .take()
+                        .map_or(RowMatch::UnseenHistory, RowMatch::UnseenBucket)));
+                    continue;
+                }
+                active.push(id);
+                rows.push(search.low + (search.high - search.low) / 2);
+            }
+            if active.is_empty() {
+                break;
+            }
+            let results = self.rows_at(&rows)?;
+            for ((&id, &index), result) in active.iter().zip(&rows).zip(results) {
+                let search = &mut searches[id];
+                let row = match result {
+                    Ok(row) => row,
+                    Err(error) => {
+                        search.result = Some(Err(error));
+                        continue;
+                    }
+                };
+                match row.key.cmp(&keys[id]) {
+                    std::cmp::Ordering::Equal => {
+                        search.result = Some(Ok(RowMatch::Exact(row)));
+                        continue;
+                    }
+                    std::cmp::Ordering::Less => search.low = index + 1,
+                    std::cmp::Ordering::Greater => search.high = index,
+                }
+                if same_decision(&row.key, &keys[id]) {
+                    search.neighbor = Some(row.actions);
+                }
             }
         }
-        Ok(neighbor.map_or(RowMatch::UnseenHistory, RowMatch::UnseenBucket))
+        Ok(searches
+            .into_iter()
+            .map(|search| search.result.expect("all searches finished"))
+            .collect())
+    }
+
+    pub fn rows_at(
+        &mut self,
+        rows: &[usize],
+    ) -> Result<Vec<Result<BlueprintRow, BlueprintError>>, BlueprintError> {
+        if rows.is_empty() || rows.len() > MAX_BATCH {
+            return Err(BlueprintError::Capacity("row batch"));
+        }
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_unstable_by_key(|&index| rows[index]);
+        let mut results: Vec<_> = rows.iter().map(|_| None).collect();
+        let mut loaded = None;
+        for index in order {
+            results[index] = Some(self.read_row(rows[index], &mut loaded));
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("every request dispatched"))
+            .collect())
+    }
+
+    fn read_row(
+        &mut self,
+        row: usize,
+        loaded: &mut Option<usize>,
+    ) -> Result<BlueprintRow, BlueprintError> {
+        let blueprint = self.blueprint;
+        if self.file.is_none() {
+            return blueprint.row_at(row);
+        }
+        let epoch = blueprint.cache_epoch.load(Ordering::Acquire);
+        if epoch != self.epoch {
+            self.clear_local_cache();
+            *loaded = None;
+            self.epoch = epoch;
+        }
+        let result = self.read_independent(row, loaded);
+        if result.is_err() {
+            *loaded = None;
+            self.clear_local_cache();
+            blueprint.invalidate_caches()?;
+        }
+        result
+    }
+
+    fn clear_local_cache(&mut self) {
+        let before = self.cache.bytes();
+        self.cache.clear();
+        self.blueprint.cache_changed(before, self.cache.bytes());
+    }
+
+    fn read_independent(
+        &mut self,
+        row: usize,
+        loaded: &mut Option<usize>,
+    ) -> Result<BlueprintRow, BlueprintError> {
+        let blueprint = self.blueprint;
+        let file = self.file.as_ref().expect("independent handle");
+        let Index::Compact(index) = &blueprint.offsets else {
+            let Index::Legacy(rows) = &blueprint.offsets else {
+                unreachable!()
+            };
+            let entry = rows.get(row).ok_or(BlueprintError::Invalid("row index"))?;
+            let end = rows
+                .get(row + 1)
+                .map_or(blueprint.row_end, |entry| entry.offset);
+            let mut buffer = [0; MAX_ROW_BYTES];
+            let length = usize::try_from(end - entry.offset)
+                .map_err(|_| BlueprintError::Capacity("row buffer"))?;
+            let bytes = buffer
+                .get_mut(..length)
+                .ok_or(BlueprintError::Capacity("row buffer"))?;
+            read_at(file, bytes, entry.offset)?;
+            self.statistics.bytes_read += bytes.len() as u64;
+            if blake3::hash(bytes).as_bytes() != &entry.checksum {
+                return Err(BlueprintError::Invalid("row checksum"));
+            }
+            return blueprint.decode_row(bytes);
+        };
+        let ordinal = index.block_for(row)?;
+        let block = &index.blocks[ordinal];
+        let length = block.length()?;
+        if *loaded == Some(ordinal) {
+            return blueprint.decode_row(index.row_bytes(ordinal, row, &self.scratch[..length])?);
+        }
+        let shared = blueprint
+            .cache_shards
+            .get(ordinal % blueprint.cache_shards.len().max(1));
+        if let Some(shared) = shared {
+            let start = blueprint
+                .lock_profiling
+                .load(Ordering::Relaxed)
+                .then(Instant::now);
+            let cache = shared
+                .lock()
+                .map_err(|_| BlueprintError::Invalid("cache lock"))?;
+            if let Some(start) = start {
+                self.statistics.lock_wait_ns +=
+                    start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            if let Some(bytes) = cache.get(ordinal) {
+                let mut row_buffer = [0; MAX_ROW_BYTES];
+                let bytes = index.row_bytes(ordinal, row, bytes)?;
+                let target = row_buffer
+                    .get_mut(..bytes.len())
+                    .ok_or(BlueprintError::Capacity("row buffer"))?;
+                target.copy_from_slice(bytes);
+                drop(cache);
+                self.statistics.cache_hits += 1;
+                return blueprint.decode_row(target);
+            }
+        } else if let Some(bytes) = self.cache.get(ordinal) {
+            self.statistics.cache_hits += 1;
+            return blueprint.decode_row(index.row_bytes(ordinal, row, bytes)?);
+        }
+        self.statistics.cache_misses += 1;
+        let bytes = self
+            .scratch
+            .get_mut(..length)
+            .ok_or(BlueprintError::Capacity("block scratch"))?;
+        read_at(file, bytes, block.base)?;
+        self.statistics.bytes_read += length as u64;
+        self.statistics.block_checks += 1;
+        verify_block(
+            &blueprint.digest,
+            ordinal,
+            block,
+            index.row_end(ordinal) - block.first_row,
+            bytes,
+        )?;
+        let result = blueprint.decode_row(index.row_bytes(ordinal, row, bytes)?)?;
+        if let Some(shared) = shared {
+            let start = blueprint
+                .lock_profiling
+                .load(Ordering::Relaxed)
+                .then(Instant::now);
+            let mut cache = shared
+                .lock()
+                .map_err(|_| BlueprintError::Invalid("cache lock"))?;
+            if let Some(start) = start {
+                self.statistics.lock_wait_ns +=
+                    start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
+            if self.epoch != blueprint.cache_epoch.load(Ordering::Acquire) {
+                *loaded = None;
+                return Ok(result);
+            }
+            if cache.get(ordinal).is_some() {
+                self.statistics.duplicate_loads += 1;
+            } else {
+                let before = cache.bytes();
+                let insert = cache.insert(ordinal, bytes, &mut self.statistics);
+                blueprint.cache_changed(before, cache.bytes());
+                insert?;
+            }
+        } else {
+            if self.epoch != blueprint.cache_epoch.load(Ordering::Acquire) {
+                *loaded = None;
+                return Ok(result);
+            }
+            let before = self.cache.bytes();
+            let insert = self.cache.insert(ordinal, bytes, &mut self.statistics);
+            blueprint.cache_changed(before, self.cache.bytes());
+            insert?;
+        }
+        *loaded = Some(ordinal);
+        Ok(result)
+    }
+}
+
+impl Drop for WorkerSession<'_> {
+    fn drop(&mut self) {
+        let cache_bytes = self.cache.bytes();
+        self.cache = BlockCache::new(0);
+        self.scratch = Vec::new();
+        self.file = None;
+        self.blueprint.cache_changed(cache_bytes, 0);
+        if let Ok(mut state) = self.blueprint.state.lock() {
+            let stats = &mut state.statistics;
+            stats.bytes_read += self.statistics.bytes_read;
+            stats.block_checks += self.statistics.block_checks;
+            stats.cache_hits += self.statistics.cache_hits;
+            stats.cache_misses += self.statistics.cache_misses;
+            stats.cache_evictions += self.statistics.cache_evictions;
+            stats.duplicate_loads += self.statistics.duplicate_loads;
+            stats.lock_wait_ns += self.statistics.lock_wait_ns;
+            stats.peak_cache_bytes = stats.peak_cache_bytes.max(self.statistics.peak_cache_bytes);
+        }
+        self.blueprint.active_workers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

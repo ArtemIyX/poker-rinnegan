@@ -55,6 +55,8 @@ pub struct ReadStatistics {
     pub cache_misses: u64,
     pub cache_evictions: u64,
     pub peak_cache_bytes: usize,
+    pub duplicate_loads: u64,
+    pub lock_wait_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -63,6 +65,11 @@ pub struct ReaderMemory {
     pub cache_bytes: usize,
     pub scratch_bytes: usize,
     pub peak_cache_bytes: usize,
+    pub payload_bytes: usize,
+    pub mapped_bytes: usize,
+    pub worker_stack_bytes: usize,
+    pub worker_scratch_bytes: usize,
+    pub worker_cache_budget: usize,
 }
 
 #[derive(Debug)]
