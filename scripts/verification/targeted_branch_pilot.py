@@ -342,8 +342,10 @@ class ArmBudget:
                            sample_working_set=os.name == "nt",
                            resource_guard=guard if os.name == "nt" else None)
         io = measured["application_write_bytes"]
-        # Linux fixture accounting is conservative and explicitly uncertified.
-        self.writes += max(io if io is not None else reserve, log.stat().st_size)
+        # On an interrupted/failed measurement, the last Job snapshot may precede
+        # termination. Conservatively charge the entire admitted reservation.
+        fallback = reserve if io is None or measured["timed_out"] or measured["launch_error"] else 0
+        self.writes += max(io or 0, fallback, log.stat().st_size)
         self.cpu += sum(measured.get(k) or 0 for k in ("job_user_cpu_seconds", "job_kernel_cpu_seconds"))
         self.peak = max(self.peak, measured.get("peak_job_memory_bytes") or 0)
         record = {"request_sha256": v.sha256(directory / "request.json"),
@@ -354,24 +356,25 @@ class ArmBudget:
         self.commands.append({"directory": label, "sha256": v.sha256(directory / "measurement.json")})
         require(self.writes <= WRITES and (self.micro or measured["job_verified"] and io is not None),
                 "HOST_LIMIT uncertified write or job accounting")
-        require(measured["exit"] == 0 and not measured["timed_out"] and not measured["launch_error"]
-                and not measured.get("resource_guard_error"), f"{label} failed; see {log}")
+        require(not measured["timed_out"] and not (measured["launch_error"] and "HOST_LIMIT" in measured["launch_error"]),
+                f"HOST_LIMIT {label} exhausted resource envelope; see {log}")
+        require(measured["exit"] == 0 and not measured["launch_error"], f"{label} failed; see {log}")
         return parse_command_json(log.read_text(encoding="utf-8"))
 
-    def copy_parent(self, parent):
-        original = v.inventory(parent)
+    def copy_parent(self, parent, final_reserve):
         destination = self.path / "parent-copy"
         total = extent(parent)
-        self.admit((total * 6 + 4) // 5)
-        cpu_started = time.process_time()
-        shutil.copytree(parent, destination)
-        self.writes += total
-        require(v.inventory(destination) == original == v.inventory(parent), "parent copy verification failed")
-        copy_cpu = time.process_time() - cpu_started
-        self.cpu += copy_cpu
-        receipt = {"source": str(parent), "bytes": total, "inventory": original, "cpu_seconds": copy_cpu}
-        publish_checked(self.path / "parent-copy.json", receipt)
-        self.writes += (self.path / "parent-copy.json").stat().st_size
+        reserve = max((total * 6 + 4) // 5, 1 << 20)
+        remaining = self.start + SECONDS - FINAL_SECONDS - time.monotonic()
+        result = self.command("copy-parent", [sys.executable, Path(__file__).resolve(), "copy-parent",
+                              "--source", parent, "--destination", destination,
+                              "--binding", self.path.parent / "binding.json",
+                              "--max-bytes", total, "--seconds", remaining],
+                              ROOT, reserve, final_reserve=final_reserve)
+        require(result["bytes"] == total and result["destination"] == str(destination)
+                and result["inventory"] == read(self.path.parent / "binding.json")["parent_inventory"],
+                "parent copy receipt mismatch")
+        self.admit(final_reserve)
         return destination
 
     def summary(self):
@@ -383,12 +386,6 @@ class ArmBudget:
 
 def verify_receipts(path, summary):
     cumulative = 0
-    copy = path / "parent-copy.json"
-    if copy.exists():
-        record = read(copy)
-        require(v.inventory(path / "parent-copy") == record["inventory"]
-                and extent(path / "parent-copy") == record["bytes"], "parent copy receipt mismatch")
-        cumulative += record["bytes"] + copy.stat().st_size
     for command in summary["commands"]:
         directory = path / command["directory"]
         measured = directory / "measurement.json"
@@ -402,8 +399,12 @@ def verify_receipts(path, summary):
                 and request["argv"] == measurement["argv"] and request["cwd"] == measurement["cwd"],
                 "command measurement binding mismatch")
         io = measurement["application_write_bytes"]
-        cumulative += max(io if io is not None else request["reserve_bytes"],
-                          (directory / "command.log").stat().st_size)
+        fallback = request["reserve_bytes"] if io is None or measurement.get("timed_out") or measurement.get("launch_error") else 0
+        cumulative += max(io or 0, fallback, (directory / "command.log").stat().st_size)
+        if command["directory"] == "copy-parent" and measurement["exit"] == 0:
+            record = read(directory / "command.log")
+            require(v.inventory(path / "parent-copy") == record["inventory"]
+                    and extent(path / "parent-copy") == record["bytes"], "parent copy receipt mismatch")
         require(receipt["cumulative_write_bytes"] == cumulative, "write counter mismatch")
         cumulative += measured.stat().st_size + (directory / "request.json").stat().st_size
     require(summary["application_write_bytes"] == cumulative, "final write accounting mismatch")
@@ -444,7 +445,7 @@ def run_arm(root, manifest, arm, target_work, micro):
     try:
         # Keep export/recovery capacity available before the first mutable call.
         budget.admit(command_reserve * 2 + final_reserve)
-        copied_parent = budget.copy_parent(parent)
+        copied_parent = budget.copy_parent(parent, command_reserve + final_reserve)
         state = budget.command("fork", [trainer, "resident", "--config", config, "--checkpoint",
                                "--import-run", copied_parent, "--until-pass", activation, "--targeted-fork", fork_path],
                                ROOT, command_reserve, final_reserve=final_reserve)
@@ -812,6 +813,31 @@ def evaluate(args):
                     "safety_sha256": v.sha256(root / "safety-verification.json")})
 
 
+def copy_parent_command(args):
+    """Bounded child workload; its Job tracks writes/CPU, including aborted copies."""
+    source, destination = args.source.resolve(), args.destination.resolve()
+    require(source.is_dir() and not destination.exists() and source not in destination.parents,
+            "invalid isolated copy")
+    expected = read(args.binding)["parent_inventory"]
+    deadline = time.monotonic() + args.seconds
+    total = 0
+
+    def copy_file(src, dst):
+        nonlocal total
+        with open(src, "rb") as reader, open(dst, "xb") as writer:
+            while block := reader.read(1 << 20):
+                require(time.monotonic() < deadline and total + len(block) <= args.max_bytes,
+                        "HOST_LIMIT copy envelope")
+                writer.write(block)
+                total += len(block)
+        return dst
+
+    shutil.copytree(source, destination, copy_function=copy_file)
+    require(total == args.max_bytes and v.inventory(destination) == expected
+            and time.monotonic() < deadline, "parent copy verification or deadline failed")
+    print(json.dumps({"bytes": total, "destination": str(destination), "inventory": expected}))
+
+
 def prepare_micro(args):
     """Build a reproducible isolated R1 parent and freeze an exact absent edge."""
     root = args.out.resolve()
@@ -931,6 +957,12 @@ def main():
     run.add_argument("--manifest", type=Path, required=True)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--micro", action="store_true")
+    copy = sub.add_parser("copy-parent")
+    copy.add_argument("--source", type=Path, required=True)
+    copy.add_argument("--destination", type=Path, required=True)
+    copy.add_argument("--binding", type=Path, required=True)
+    copy.add_argument("--max-bytes", type=int, required=True)
+    copy.add_argument("--seconds", type=float, required=True)
     prepare = sub.add_parser("prepare-micro")
     prepare.add_argument("--out", type=Path, required=True)
     prepare.add_argument("--trainer", type=Path, required=True)
@@ -964,7 +996,7 @@ def main():
     args = parser.parse_args()
     {"run": pilot, "compare": compare, "prepare-micro": prepare_micro,
      "micro-search": micro_search, "freeze-corpus": freeze_corpus,
-     "seal-trigger": seal_trigger, "evaluate": evaluate}[args.command](args)
+     "seal-trigger": seal_trigger, "evaluate": evaluate, "copy-parent": copy_parent_command}[args.command](args)
 
 
 if __name__ == "__main__":

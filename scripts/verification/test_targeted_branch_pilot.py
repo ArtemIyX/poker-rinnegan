@@ -1,6 +1,7 @@
 """Independent M19 work, bootstrap, decision and receipt regressions."""
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import tempfile
@@ -64,6 +65,21 @@ class TargetedPilotTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "write counter mismatch"):
                 m19.verify_receipts(path, {"commands": [{"directory": "epoch", "sha256": v.sha256(measured)}],
                                            "application_write_bytes": 11})
+
+    def test_bounded_copy_refusal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source = path / "source"
+            source.mkdir()
+            (source / "file").write_bytes(b"example")
+            binding = path / "binding.json"
+            original = v.inventory(source)
+            binding.write_text(json.dumps({"parent_inventory": original}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "HOST_LIMIT copy envelope"):
+                m19.copy_parent_command(argparse.Namespace(source=source, destination=path / "partial",
+                                                          binding=binding, max_bytes=3, seconds=10.0))
+            self.assertEqual(v.inventory(source), original)
+            self.assertLessEqual(m19.extent(path / "partial"), 3)
 
     def test_forged_approval_cannot_admit(self):
         with tempfile.TemporaryDirectory() as temp:
