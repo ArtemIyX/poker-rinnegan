@@ -410,6 +410,15 @@ def export_policy(driver, label, run, state, reference):
            + blueprint_measurement["elapsed_seconds"] + audit_measurement["elapsed_seconds"])
 
 
+def resident_args(trainer, mode, config, stop, imported):
+    args = [trainer, "resident", "--config", config, "--checkpoint", "--until-pass", stop]
+    if mode.legacy:
+        args += ["--worker-variant", "w0"]
+    if imported is not None:
+        args += ["--import-run", imported[0]]
+    return args
+
+
 def training_trial(driver, mode, label, snapshot, *, boundaries=None, imported=None,
                    parity_reference=None, observation=False):
     settings = driver.protocol["training"]
@@ -435,10 +444,7 @@ def training_trial(driver, mode, label, snapshot, *, boundaries=None, imported=N
     previous = imported[1] if imported is not None else 0
     for i, stop in enumerate(steps):
         if i == 0:
-            args = [driver.trainer, "resident", "--config", config, "--checkpoint",
-                    "--until-pass", stop, "--worker-variant", "w0"]
-            if imported is not None:
-                args += ["--import-run", imported[0]]
+            args = resident_args(driver.trainer, mode, config, stop, imported)
         else:
             args = [driver.trainer, "resume", "--run", run, "--additional-epochs",
                     (stop - previous) // driver.protocol["identity"]["epoch_passes"]]
@@ -446,6 +452,8 @@ def training_trial(driver, mode, label, snapshot, *, boundaries=None, imported=N
                                               cooperative=True)
         require(state["status"] == "ok" and state["last_committed_pass"] == stop
                 and state["learning_fingerprint"] == driver.protocol["identity"]["learning_fingerprint"]
+                and state["configured_workers"] == driver.protocol["identity"]["workers"]
+                and state["worker_variant"].upper() == driver.protocol["identity"]["executor"]
                 and state["passes_this_invocation"] == stop - previous, "training boundary or identity changed")
         if stop == settings["control_passes"]:
             require(state["rows"] == settings["control_rows"], "control row count mismatch")

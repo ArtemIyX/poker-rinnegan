@@ -25,6 +25,14 @@ class PersistenceMemoryStudyTests(unittest.TestCase):
                     self.assertEqual(storage.get("zstd_level", 0), mode.zstd)
                     self.assertEqual(storage.get("save_interval_seconds"), 2 if mode.save == "interval" else None)
 
+    def test_schema2_launch_omits_cpu_override(self):
+        for mode in study.MODES:
+            imported = ("source", 1000032) if mode.name == "on-exit" else None
+            args = study.resident_args("trainer", mode, "config", 1012032, imported)
+            self.assertEqual("--worker-variant" in args, mode.legacy)
+            self.assertEqual("--import-run" in args, imported is not None)
+            self.assertIn("--checkpoint", args)
+
     def test_training_thresholds_and_parity(self):
         control = {"semantic": "state", "checkpoint_write_bytes": 1000, "checkpoint_bytes": 100,
                    "elapsed_seconds": 20, "restore_seconds": 10}
