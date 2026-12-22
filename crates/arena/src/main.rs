@@ -16,6 +16,7 @@ use rinnegan_arena::{
 use rinnegan_game::{RawRules, ValidatedRules};
 use serde::Serialize;
 
+mod coverage_commands;
 mod paired_commands;
 
 #[derive(Parser)]
@@ -116,6 +117,9 @@ impl Environment {
 
 #[derive(Subcommand)]
 enum Command {
+    SupplementalCorpus(coverage_commands::CorpusArgs),
+    CoverageDiagnostics(coverage_commands::DiagnosticArgs),
+    CoverageTransitions(coverage_commands::TransitionArgs),
     PairedValidate(paired_commands::StudyArgs),
     PairedExecute(paired_commands::StudyArgs),
     PairedResume(paired_commands::StudyArgs),
@@ -218,6 +222,9 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
+        Command::SupplementalCorpus(args) => coverage_commands::corpus(&args),
+        Command::CoverageDiagnostics(args) => coverage_commands::diagnostics(&args),
+        Command::CoverageTransitions(args) => coverage_commands::compare(&args),
         Command::PairedValidate(args) => paired_commands::validate(&args),
         Command::PairedExecute(args) | Command::PairedResume(args) => {
             paired_commands::execute(&args)

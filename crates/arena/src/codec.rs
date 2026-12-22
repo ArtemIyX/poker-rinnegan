@@ -596,6 +596,85 @@ impl Blueprint {
         Ok(row)
     }
 
+    /// Search for a public prefix regardless of the following decisions or buckets.
+    pub fn contains_prefix(&self, path: &[PathEdge]) -> Result<bool, BlueprintError> {
+        let mut low = 0;
+        let mut high = self.row_count();
+        while low < high {
+            let index = low + (high - low) / 2;
+            let row = self.row_at(index)?;
+            if row.key.path.starts_with(path) {
+                return Ok(true);
+            }
+            if row
+                .key
+                .path
+                .iter()
+                .map(|edge| edge.encoded())
+                .cmp(path.iter().map(|edge| edge.encoded()))
+                .is_lt()
+            {
+                low = index + 1;
+            } else {
+                high = index;
+            }
+        }
+        Ok(false)
+    }
+
+    /// All recorded buckets for the exact public decision, including undefined rows.
+    pub fn sibling_buckets(&self, key: &DecisionKey) -> Result<Vec<(u16, bool)>, BlueprintError> {
+        let mut first = key.clone();
+        first.bucket = 0;
+        let mut low = 0;
+        let mut high = self.row_count();
+        while low < high {
+            let index = low + (high - low) / 2;
+            if self.row_at(index)?.key < first {
+                low = index + 1;
+            } else {
+                high = index;
+            }
+        }
+        let mut siblings = Vec::new();
+        for index in low..self.row_count() {
+            let row = self.row_at(index)?;
+            if !same_decision(&row.key, key) {
+                break;
+            }
+            siblings.push((row.key.bucket, row.undefined_average));
+        }
+        Ok(siblings)
+    }
+
+    /// Scan the row section in file order independently of its offset index.
+    pub fn scan_rows(&self, mut visit: impl FnMut(&BlueprintRow)) -> Result<(), BlueprintError> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        let start = MAGIC.len() as u64;
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = HashReader {
+            reader: BufReader::with_capacity(8192, (&mut *file).take(self.row_end - start)),
+            hasher: blake3::Hasher::new(),
+            row_hasher: blake3::Hasher::new(),
+            consumed: 0,
+        };
+        for entry in &self.offsets {
+            reader.row_hasher.reset();
+            let row = read_row(&mut reader, &self.metadata, &self.limits)?;
+            if reader.row_hasher.finalize().as_bytes() != &entry.checksum {
+                return Err(BlueprintError::Invalid("sequential row checksum"));
+            }
+            visit(&row);
+        }
+        if reader.consumed != self.row_end - start || reader.read(&mut [0])? != 0 {
+            return Err(BlueprintError::Invalid("sequential row boundary"));
+        }
+        Ok(())
+    }
+
     pub fn find(&self, key: &DecisionKey) -> Result<RowMatch, BlueprintError> {
         let mut low = 0;
         let mut high = self.offsets.len();

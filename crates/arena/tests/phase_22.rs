@@ -49,6 +49,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_descendant(false)
+    }
+
+    fn with_descendant(descendant: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let rules = reference_rules().unwrap();
         fs::write(directory.path().join("rules.toml"), RULES).unwrap();
@@ -112,7 +116,8 @@ impl Fixture {
         }
         .write(&mut bytes)
         .unwrap();
-        for count in [2_u64, 2, 0, 0, 0] {
+        let row_count = 2 + u64::from(descendant);
+        for count in [row_count, row_count, 0, 0, 0] {
             bytes.extend_from_slice(&count.to_le_bytes());
         }
         let mut rows = [(buckets[0], false), (buckets[1], true)];
@@ -143,6 +148,30 @@ impl Fixture {
                 bytes.extend_from_slice(&probability.to_bits().to_le_bytes());
             }
             bytes.push(u8::from(undefined));
+        }
+        if descendant {
+            let query = &corpus[2];
+            let (state, path, input) = query.replay(&rules, 244).unwrap();
+            let menu = MenuId::SmallV1.generate(&state, query.actor).unwrap();
+            write_key(
+                &mut bytes,
+                &DecisionKey {
+                    path,
+                    street: query.street,
+                    actor: query.actor,
+                    bucket: model.assign(&input).unwrap().bucket,
+                },
+            )
+            .unwrap();
+            write_actions(&mut bytes, menu.actions()).unwrap();
+            for index in 0..menu.actions().len() {
+                bytes.extend_from_slice(
+                    &(if index == 0 { 1.0_f32 } else { 0.0 })
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+            }
+            bytes.push(0);
         }
         let checksum = blake3::hash(&bytes);
         bytes.extend_from_slice(checksum.as_bytes());
@@ -177,6 +206,180 @@ impl Fixture {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn miss_decomposition() {
+    use rinnegan_arena::coverage_progression::{Counts, PrefixAudit, diagnose};
+    let fixture = Fixture::with_descendant(true);
+    let path = fixture.directory.path().join("blueprint");
+    fixture.export(&path);
+    let blueprint = Blueprint::open(&path, ReaderLimits::default()).unwrap();
+    let corpus = generate_corpus(&fixture.rules, 1722, 1).unwrap();
+    let queries = [
+        &fixture.known,
+        &fixture.undefined,
+        &fixture.absent,
+        &fixture.new_history,
+        &corpus[3],
+    ];
+    let mut counts = Counts::default();
+    let mut audit = PrefixAudit::default();
+    for (index, query) in queries.into_iter().enumerate() {
+        let (classification, key) = diagnose(
+            &blueprint,
+            &fixture.rules,
+            &fixture.model,
+            query,
+            index,
+            None,
+            None,
+        )
+        .unwrap();
+        if index == 3 {
+            assert!(classification.missing_decision);
+            assert_eq!(classification.first_missing_edge, None);
+        }
+        if index == 4 {
+            assert!(!classification.missing_decision);
+            assert_eq!(classification.first_missing_edge, Some(2));
+        }
+        counts.record(&classification).unwrap();
+        audit.record(key, &classification);
+    }
+    assert_eq!(audit.validate(&blueprint).unwrap(), 5);
+    assert_eq!(counts.attempts, 5);
+    assert_eq!(counts.exact, 1);
+    assert_eq!(counts.undefined_average, 1);
+    assert_eq!(counts.unseen_bucket, 1);
+    assert_eq!(counts.missing_decision, 1);
+    assert_eq!(counts.missing_edge, 1);
+    assert_eq!(counts.rates().exact, Some(0.25));
+    assert_eq!(counts.rates().history, Some(0.5));
+    assert_eq!(counts.rates().conditional_bucket, Some(0.5));
+    assert_eq!(counts.rates().fallback_exposure, Some(0.8));
+    assert_eq!(Counts::default().rates().exact, None);
+    assert_eq!(Counts::default().rates().history, None);
+    assert_eq!(Counts::default().rates().conditional_bucket, None);
+}
+
+#[test]
+fn coverage_replay() {
+    use rinnegan_arena::coverage_progression::{
+        CorpusStratum, Counts, diagnose, supplemental_hand,
+    };
+    let fixture = Fixture::new();
+    let path = fixture.directory.path().join("blueprint");
+    fixture.export(&path);
+    let blueprint = Blueprint::open(&path, ReaderLimits::default()).unwrap();
+    let mut queries = generate_corpus(&fixture.rules, 1722, 8).unwrap();
+    queries.extend(rinnegan_arena::probes::diagnostic_hand(&fixture.rules, 0).unwrap());
+    let original = report_coverage(&blueprint, &fixture.rules, &fixture.model, &queries).unwrap();
+    let mut counts = Counts::default();
+    for (index, query) in queries.iter().enumerate() {
+        let (classification, _) = diagnose(
+            &blueprint,
+            &fixture.rules,
+            &fixture.model,
+            query,
+            index,
+            None,
+            None,
+        )
+        .unwrap();
+        counts.record(&classification).unwrap();
+    }
+    assert_eq!(counts.attempts as usize, original.total.attempts);
+    assert_eq!(counts.exact as usize, original.total.exact);
+    assert_eq!(
+        counts.undefined_average as usize,
+        original.total.undefined_average
+    );
+    assert_eq!(counts.unseen_bucket as usize, original.total.unseen_bucket);
+    assert_eq!(
+        (counts.missing_edge + counts.missing_decision) as usize,
+        original.total.unseen_history
+    );
+    assert_eq!(counts.rates().exact, original.total.coverage);
+
+    for stratum in CorpusStratum::ALL {
+        let first = supplemental_hand(&fixture.rules, stratum, 0).unwrap();
+        let same = supplemental_hand(&fixture.rules, stratum, 0).unwrap();
+        assert_eq!(first, same);
+        assert!(matches!(
+            first.terminal_history.last().unwrap(),
+            PublicEvent::Settlement { .. }
+        ));
+        let raises = first.terminal_history.iter().filter(|event| matches!(event,
+            PublicEvent::Action(action) if action.street == Street::Preflop && matches!(action.action, Action::RaiseTo(_))
+        )).count();
+        assert_eq!(
+            raises,
+            match stratum {
+                CorpusStratum::SingleRaised => 1,
+                CorpusStratum::MultiRaised => 2,
+                _ => 0,
+            }
+        );
+        if stratum == CorpusStratum::PassiveCheckDown {
+            assert_eq!(first.queries.len(), 24);
+            assert!(first.terminal_history.iter().all(|event| match event {
+                PublicEvent::Action(action) =>
+                    matches!(action.action, Action::Call | Action::Check),
+                _ => true,
+            }));
+        }
+    }
+}
+
+#[test]
+fn paired_transitions() {
+    use rinnegan_arena::coverage_progression::{Binding, diagnose, transitions};
+    use std::io::Write;
+    let before = Fixture::new();
+    let after = Fixture::with_descendant(true);
+    let first = before.directory.path().join("blueprint");
+    let second = after.directory.path().join("blueprint");
+    before.export(&first);
+    after.export(&second);
+    let first = Blueprint::open(&first, ReaderLimits::default()).unwrap();
+    let second = Blueprint::open(&second, ReaderLimits::default()).unwrap();
+    let queries = generate_corpus(&before.rules, 1722, 1).unwrap();
+    let receipt = |blueprint: &Blueprint| {
+        let mut bytes = serde_json::to_vec(&Binding::new(blueprint)).unwrap();
+        writeln!(bytes).unwrap();
+        for (index, query) in [&queries[2], &queries[2], &before.known, &before.absent]
+            .into_iter()
+            .enumerate()
+        {
+            let (classification, _) = diagnose(
+                blueprint,
+                &before.rules,
+                &before.model,
+                query,
+                index,
+                None,
+                None,
+            )
+            .unwrap();
+            serde_json::to_writer(&mut bytes, &classification).unwrap();
+            writeln!(bytes).unwrap();
+        }
+        bytes
+    };
+    let a = receipt(&first);
+    let b = receipt(&second);
+    let gains = transitions(&a[..], &b[..]).unwrap();
+    assert_eq!(gains.matched, 4);
+    assert_eq!(gains.gained, 2);
+    assert_eq!(gains.distinct_new_exact, [1, 0, 0, 0]);
+    assert_eq!(gains.lost, 0);
+    assert_eq!(gains.exact_both, 1);
+    assert_eq!(gains.nonexact_both, 1);
+    let losses = transitions(&b[..], &a[..]).unwrap();
+    assert_eq!(losses.lost, 2);
+    assert_eq!(losses.distinct_lost_exact, [1, 0, 0, 0]);
+    assert!(transitions(&a[..], &b[..b.len() - 1]).is_err());
 }
 
 #[test]

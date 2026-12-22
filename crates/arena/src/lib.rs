@@ -1,5 +1,6 @@
 pub mod bootstrap;
 pub mod codec;
+pub mod coverage_progression;
 pub mod export;
 pub mod lineup;
 pub mod lookup;

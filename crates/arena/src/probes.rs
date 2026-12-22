@@ -152,7 +152,7 @@ pub enum StackPotRatio {
     Undefined,
 }
 
-fn preflop_category(query: &VisibleQuery) -> PotCategory {
+pub(crate) fn preflop_category(query: &VisibleQuery) -> PotCategory {
     let (mut raises, mut calls) = (0, 0);
     for event in &query.history {
         if let PublicEvent::Action(event) = event
@@ -173,7 +173,7 @@ fn preflop_category(query: &VisibleQuery) -> PotCategory {
     }
 }
 
-fn stack_pot_ratio(query: &VisibleQuery, state: &PublicState) -> StackPotRatio {
+pub(crate) fn stack_pot_ratio(query: &VisibleQuery, state: &PublicState) -> StackPotRatio {
     let snapshot = state.snapshot();
     let actor = query.actor.index();
     let max_other = snapshot
@@ -476,44 +476,57 @@ impl CoverageReport {
 pub fn diagnostic_corpus(rules: &ValidatedRules) -> Result<Vec<VisibleQuery>, LookupError> {
     let mut queries = Vec::new();
     for hand in 0..DIAGNOSTIC_HANDS {
-        let context = HandContext::new("m16-diagnostic-corpus", deal(DIAGNOSTIC_SEED, hand))?;
-        let mut state = PublicState::with_context(rules, &context)?;
-        // Separate deck and strategy domains; no frozen policy is queried.
-        let mut stream = Stream::new(DIAGNOSTIC_SEED, hand, StreamDomain::Arena);
-        loop {
-            match &state.snapshot().phase {
-                Phase::Betting { actor } => {
-                    let query = VisibleQuery::from_hand(&state, &context)?;
-                    let menu = MenuId::SmallV1.generate(&state, *actor)?;
-                    let rule = match hand % 8 {
-                        0..=2 => DiagnosticRule::Passive,
-                        3..=5 => DiagnosticRule::Uniform,
-                        _ => DiagnosticRule::PositionAware,
-                    };
-                    let weights = rule.probabilities(&query, menu.actions())?;
-                    let action = if menu.is_forced() {
-                        menu.actions()[0]
-                    } else {
-                        let draw = (stream.next_u64() >> 11) as f64 / (1_u64 << 53) as f64;
-                        let mut sum = 0.0;
-                        menu.actions()
-                            .iter()
-                            .copied()
-                            .zip(weights.iter())
-                            .find_map(|(action, weight)| {
-                                sum += weight;
-                                (draw < sum).then_some(action)
-                            })
-                            .unwrap_or_else(|| {
-                                menu.actions()[weights.iter().rposition(|&w| w > 0.0).unwrap_or(0)]
-                            })
-                    };
-                    queries.push(query);
-                    state = apply(&state, *actor, action)?;
-                }
-                Phase::Chance { .. } => state = reveal_next(&state, &context)?,
-                Phase::Showdown | Phase::Terminal { .. } => break,
+        queries.extend(diagnostic_hand(rules, hand)?);
+    }
+    Ok(queries)
+}
+
+/// Generate one original Phase 23 hand with the unchanged frozen streams.
+pub fn diagnostic_hand(
+    rules: &ValidatedRules,
+    hand: u64,
+) -> Result<Vec<VisibleQuery>, LookupError> {
+    if hand >= DIAGNOSTIC_HANDS {
+        return Err(LookupError::Capacity);
+    }
+    let mut queries = Vec::new();
+    let context = HandContext::new("m16-diagnostic-corpus", deal(DIAGNOSTIC_SEED, hand))?;
+    let mut state = PublicState::with_context(rules, &context)?;
+    // Separate deck and strategy domains; no frozen policy is queried.
+    let mut stream = Stream::new(DIAGNOSTIC_SEED, hand, StreamDomain::Arena);
+    loop {
+        match &state.snapshot().phase {
+            Phase::Betting { actor } => {
+                let query = VisibleQuery::from_hand(&state, &context)?;
+                let menu = MenuId::SmallV1.generate(&state, *actor)?;
+                let rule = match hand % 8 {
+                    0..=2 => DiagnosticRule::Passive,
+                    3..=5 => DiagnosticRule::Uniform,
+                    _ => DiagnosticRule::PositionAware,
+                };
+                let weights = rule.probabilities(&query, menu.actions())?;
+                let action = if menu.is_forced() {
+                    menu.actions()[0]
+                } else {
+                    let draw = (stream.next_u64() >> 11) as f64 / (1_u64 << 53) as f64;
+                    let mut sum = 0.0;
+                    menu.actions()
+                        .iter()
+                        .copied()
+                        .zip(weights.iter())
+                        .find_map(|(action, weight)| {
+                            sum += weight;
+                            (draw < sum).then_some(action)
+                        })
+                        .unwrap_or_else(|| {
+                            menu.actions()[weights.iter().rposition(|&w| w > 0.0).unwrap_or(0)]
+                        })
+                };
+                queries.push(query);
+                state = apply(&state, *actor, action)?;
             }
+            Phase::Chance { .. } => state = reveal_next(&state, &context)?,
+            Phase::Showdown | Phase::Terminal { .. } => break,
         }
     }
     Ok(queries)
