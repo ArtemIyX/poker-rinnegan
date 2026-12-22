@@ -261,6 +261,15 @@ fn r1_noop() {
         logical_digest(&plain).unwrap(),
         logical_digest(&observed).unwrap()
     );
+    let exports = tempfile::tempdir().unwrap();
+    let baseline_path = exports.path().join("baseline.bin");
+    let observed_path = exports.path().join("observed.bin");
+    rinnegan_trainer::policy::export_policy(&baseline_path, &plain).unwrap();
+    rinnegan_trainer::policy::export_policy(&observed_path, &observed).unwrap();
+    assert_eq!(
+        std::fs::read(&baseline_path).unwrap(),
+        std::fs::read(&observed_path).unwrap()
+    );
     // Make the legal selected root action have zero effective support while
     // retaining a valid row count and layout in the trained reference state.
     let context = rinnegan_game::HandContext::new("no-match", plain.next_deal()).unwrap();
@@ -298,6 +307,14 @@ fn r1_noop() {
     assert_eq!(
         logical_digest(&plain).unwrap(),
         logical_digest(&no_match).unwrap()
+    );
+    let baseline_path = exports.path().join("no-match-baseline.bin");
+    let nonmatch_path = exports.path().join("no-match-targeted.bin");
+    rinnegan_trainer::policy::export_policy(&baseline_path, &plain).unwrap();
+    rinnegan_trainer::policy::export_policy(&nonmatch_path, &no_match).unwrap();
+    assert_eq!(
+        std::fs::read(&baseline_path).unwrap(),
+        std::fs::read(&nonmatch_path).unwrap()
     );
 }
 
