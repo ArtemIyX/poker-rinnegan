@@ -359,6 +359,35 @@ pub fn resolve_config(path: &Path, host: &HostLimits) -> Result<RunSpec, ConfigE
     prepare(path)?.admit(host)
 }
 
+/// Resolve the exact measured-run identity from the verified card artifact.
+/// This uses supplied ledger ceilings and makes no live host-admission claim.
+pub fn release_identity_config(path: &Path) -> Result<RunSpec, ConfigError> {
+    let host = HostLimits::new(40 << 30, 48 << 30);
+    let config = prepare(path)?;
+    config.ledger.admit(&host)?;
+    let raw = &config.raw;
+    let local12 = raw.profile == "local12";
+    let card_budget_bytes = usize::try_from(config.ledger.reservations.cards_bytes)
+        .map_err(|_| ConfigError::invalid("card reservation exceeds addressable size"))?;
+    let artifact_spec = ArtifactSpec {
+        seed: raw.artifact_seed(),
+        buckets: raw.abstraction.buckets.map(|value| value as u16),
+        training_count: if local12 { 10_000 } else { 128 },
+        held_out_count: if local12 { 2_000 } else { 32 },
+        card_budget_bytes,
+    };
+    let manifest = config.directory.join(&raw.abstraction.artifact);
+    let model = VerifiedArtifact::load(&manifest, artifact_spec).map_err(|error| {
+        ConfigError::invalid(format!("verified card artifact required: {error}"))
+    })?;
+    let artifact = ArtifactIdentity {
+        path: raw.abstraction.artifact.clone(),
+        status: "verified",
+        digest: Some(blake3::Hash::from(model.identity()).to_hex().to_string()),
+    };
+    config.into_spec(&host, artifact)
+}
+
 /// Actual CLI preflight; reject malformed input before probing host capacity.
 pub fn doctor_config(path: &Path) -> Result<RunSpec, ConfigError> {
     let config = prepare(path)?;

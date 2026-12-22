@@ -13,6 +13,10 @@ use rinnegan_store::policy::{
 };
 
 fn source(path: &Path) {
+    source_with_schedule(path, 96, [1; 32], f32::MIN_POSITIVE);
+}
+
+fn source_with_schedule(path: &Path, horizon: u64, experiment: [u8; 32], probability: f32) {
     let rules = reference_rules().unwrap();
     let context = HandContext::new("source fixture", deal(17, 0)).unwrap();
     let state = PublicState::with_context(&rules, &context).unwrap();
@@ -23,12 +27,12 @@ fn source(path: &Path) {
     write_identity(
         &mut bytes,
         &RunIdentity {
-            experiment: [1; 32],
+            experiment,
             rules: *rules.fingerprint().as_bytes(),
             menu: *MenuId::SmallV1.digest().as_bytes(),
             artifact: [2; 32],
             seed: 17,
-            stop_after_passes: 96,
+            stop_after_passes: horizon,
         },
     )
     .unwrap();
@@ -49,7 +53,7 @@ fn source(path: &Path) {
     for index in 0..menu.actions().len() {
         let probability = match index {
             0 => 1.0_f32,
-            1 => f32::MIN_POSITIVE,
+            1 => probability,
             _ => 0.0,
         };
         bytes.extend_from_slice(&probability.to_le_bytes());
@@ -149,6 +153,29 @@ fn complete_parity_and_support_audit() {
     let compressed = Blueprint::open(&u8_path, ReaderLimits::default()).unwrap();
     let parity = audit(&source_path, &reference).unwrap();
     let support = audit(&source_path, &compressed).unwrap();
+    reference.compare_f32_policy(&reference).unwrap();
+    assert!(reference.compare_f32_policy(&compressed).is_err());
+    let candidate_path = tmp.path().join("candidate");
+    let candidate_source = tmp.path().join("candidate-source");
+    source_with_schedule(&candidate_source, 192, [2; 32], f32::MIN_POSITIVE);
+    let mut candidate_options = options(Encoding::F32);
+    candidate_options.generation = "new-generation".into();
+    candidate_options.variant_fingerprint = "02".repeat(32);
+    export(&candidate_source, &candidate_path, &candidate_options).unwrap();
+    let candidate = Blueprint::open(&candidate_path, ReaderLimits::default()).unwrap();
+    reference.compare_f32_policy(&candidate).unwrap();
+    drop(candidate);
+    let changed_source = tmp.path().join("changed-source");
+    let changed_path = tmp.path().join("changed");
+    source_with_schedule(
+        &changed_source,
+        192,
+        [2; 32],
+        f32::from_bits(f32::MIN_POSITIVE.to_bits() + 1),
+    );
+    export(&changed_source, &changed_path, &candidate_options).unwrap();
+    let changed = Blueprint::open(&changed_path, ReaderLimits::default()).unwrap();
+    assert!(reference.compare_f32_policy(&changed).is_err());
     assert_eq!(parity.max_absolute_error, 0.0);
     assert_eq!(support.streets[0].rows_losing_support, 1);
     assert_eq!(support.streets[0].actions_losing_support, 1);

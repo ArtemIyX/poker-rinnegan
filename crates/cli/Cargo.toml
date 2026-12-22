@@ -15,6 +15,7 @@ worker-software-profile = ["rinnegan-trainer/worker-software-profile"]
 blake3.workspace = true
 clap.workspace = true
 rinnegan-abstraction = { path = "../abstraction" }
+rinnegan-arena = { path = "../arena" }
 rinnegan-game = { path = "../game" }
 rinnegan-cards = { path = "../cards" }
 rinnegan-trainer = { path = "../trainer" }

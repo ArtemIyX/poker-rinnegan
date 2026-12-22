@@ -561,6 +561,52 @@ impl Blueprint {
         self.offsets.len()
     }
 
+    /// Check deployment equivalence, retaining the distinct run provenance.
+    /// Callers must also verify the expected schedule and generation identities.
+    pub fn compare_f32_policy(&self, other: &Self) -> Result<(), BlueprintError> {
+        let mut reference = self.metadata.clone();
+        let candidate = &other.metadata;
+        if reference.encoding != Encoding::F32 || candidate.encoding != Encoding::F32 {
+            return Err(BlueprintError::Incompatible("f32 policy comparison"));
+        }
+        // These fields describe how the source was produced, rather than the
+        // policy that will be served. All other metadata must match.
+        reference.source.identity.experiment = candidate.source.identity.experiment;
+        reference.source.identity.stop_after_passes = candidate.source.identity.stop_after_passes;
+        reference
+            .source
+            .policy_digest
+            .clone_from(&candidate.source.policy_digest);
+        reference
+            .variant_fingerprint
+            .clone_from(&candidate.variant_fingerprint);
+        reference.generation.clone_from(&candidate.generation);
+        if &reference != candidate || self.row_count() != other.row_count() {
+            return Err(BlueprintError::Incompatible("policy comparison metadata"));
+        }
+        for index in 0..self.row_count() {
+            let left = self.row_at(index)?;
+            let right = other.row_at(index)?;
+            let (EncodedProbabilities::F32(left_bits), EncodedProbabilities::F32(right_bits)) =
+                (&left.probabilities, &right.probabilities)
+            else {
+                return Err(BlueprintError::Incompatible("policy comparison encoding"));
+            };
+            if left.key != right.key
+                || left.actions != right.actions
+                || left.undefined_average != right.undefined_average
+                || left_bits.len() != right_bits.len()
+                || left_bits
+                    .iter()
+                    .zip(right_bits)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                return Err(BlueprintError::Incompatible("policy comparison row"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn row_at(&self, index: usize) -> Result<BlueprintRow, BlueprintError> {
         let entry = self
             .offsets

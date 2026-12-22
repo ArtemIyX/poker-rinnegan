@@ -478,7 +478,7 @@ pub(crate) fn replay(args: &ReplayArgs) -> Result<(), Box<dyn Error>> {
     super::emit(&record)
 }
 
-pub(crate) fn analyze(args: &StudyArgs) -> Result<(), Box<dyn Error>> {
+pub(crate) fn analyze(args: &StudyArgs, publish_utilities: bool) -> Result<(), Box<dyn Error>> {
     let binding = Binding::load(args, false)?;
     let dir = args.out.join("groups");
     let ids = GroupRecord::committed_ids(&dir)?;
@@ -529,7 +529,9 @@ pub(crate) fn analyze(args: &StudyArgs) -> Result<(), Box<dyn Error>> {
             None,
         )?
     };
-    atomic_json(&args.out.join("group-utilities.json"), &utilities)?;
+    if publish_utilities {
+        atomic_json(&args.out.join("group-utilities.json"), &utilities)?;
+    }
     super::emit(
         &json!({"study_hash": binding.study_hash, "statistics": report, "coverage": coverage.finish()}),
     )

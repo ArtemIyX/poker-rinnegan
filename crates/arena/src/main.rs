@@ -125,6 +125,8 @@ enum Command {
     PairedResume(paired_commands::StudyArgs),
     PairedReplay(paired_commands::ReplayArgs),
     PairedAnalyze(paired_commands::StudyArgs),
+    /// Validate every archived group checksum and reconstruct statistics without writing to the archive.
+    PairedAudit(paired_commands::StudyArgs),
     PairedProbes(paired_commands::StudyArgs),
     PairedFitAttacker(paired_commands::StudyArgs),
     Export {
@@ -148,6 +150,13 @@ enum Command {
         buffer_bytes: usize,
     },
     Inspect(OpenArgs),
+    /// Check every key, ordered action and raw f32 probability bit.
+    ComparePolicy {
+        #[command(flatten)]
+        open: OpenArgs,
+        #[arg(long)]
+        reference: PathBuf,
+    },
     Audit {
         #[command(flatten)]
         open: OpenArgs,
@@ -230,7 +239,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             paired_commands::execute(&args)
         }
         Command::PairedReplay(args) => paired_commands::replay(&args),
-        Command::PairedAnalyze(args) => paired_commands::analyze(&args),
+        Command::PairedAnalyze(args) => paired_commands::analyze(&args, true),
+        Command::PairedAudit(args) => paired_commands::analyze(&args, false),
         Command::PairedProbes(args) => paired_commands::probes(&args),
         Command::PairedFitAttacker(args) => paired_commands::fit_attacker(&args),
         Command::Export {
@@ -267,6 +277,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "digest": blueprint.digest(),
                 "index_bytes": blueprint.index_bytes(),
                 "startup_nanos": start.elapsed().as_nanos(),
+            }))
+        }
+        Command::ComparePolicy { open, reference } => {
+            let candidate = open.open()?;
+            let reference = Blueprint::open(&reference, *candidate.limits())?;
+            reference.compare_f32_policy(&candidate)?;
+            emit(&serde_json::json!({
+                "schema": "f32-policy-equivalence-v1",
+                "equivalent": true,
+                "rows": reference.row_count(),
+                "reference_digest": reference.digest(),
+                "reference_metadata": reference.metadata(),
+                "candidate_digest": candidate.digest(),
+                "candidate_metadata": candidate.metadata(),
             }))
         }
         Command::Audit { open, source } => emit(&audit(&source, &open.open()?)?),

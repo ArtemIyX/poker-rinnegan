@@ -71,6 +71,24 @@ impl AverageArguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check a sealed release bundle and its measured evidence.
+    Verify {
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+    /// Independently derive qualification claims and identify missing gates.
+    Qualify {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Detached independent review decision.
+        #[arg(long)]
+        review: Option<PathBuf>,
+    },
+    /// Resolve qualification identities and seal immutable evidence inventories.
+    Evidence {
+        #[command(subcommand)]
+        command: EvidenceCommand,
+    },
     /// Inspect build identity or preflight an experiment configuration.
     #[command(group(ArgGroup::new("doctor_action").required(true).args(["version", "config"])))]
     Doctor {
@@ -275,6 +293,27 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum EvidenceCommand {
+    /// Resolve frozen experiment identity without certifying host admission.
+    Identity {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Compute an evidence file's exact length and BLAKE3 digest.
+    Digest {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Seal a bundle from an external identity draft and immutable files.
+    Seal {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        draft: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum CardsCommand {
     /// Fit models and publish a verified manifest.
     Build {
@@ -324,6 +363,54 @@ fn main() -> ExitCode {
     };
 
     match args.command {
+        Command::Verify { bundle } => match rinnegan_cli::verify::verify(&bundle) {
+            Ok(report) => write_report(&report),
+            Err(error) => {
+                eprintln!("EVIDENCE: {error}");
+                ExitCode::from(3)
+            }
+        },
+        Command::Qualify { bundle, review } => {
+            match rinnegan_cli::qualify::qualify(&bundle, review.as_deref()) {
+                Ok(report) => write_report(&report),
+                Err(error) => {
+                    eprintln!("EVIDENCE: {error}");
+                    ExitCode::from(3)
+                }
+            }
+        }
+        Command::Evidence { command } => {
+            use rinnegan_cli::evidence::{digest_file, seal};
+            match command {
+                EvidenceCommand::Identity { config } => {
+                    match rinnegan_cli::config::release_identity_config(&config) {
+                        Ok(spec) => write_report(
+                            &serde_json::json!({"status":"identity-only", "admission":false, "run_spec":spec}),
+                        ),
+                        Err(error) => {
+                            eprintln!("{}: {error}", error.code());
+                            ExitCode::from(error.exit_code())
+                        }
+                    }
+                }
+                EvidenceCommand::Digest { file } => match digest_file(&file) {
+                    Ok((bytes, blake3)) => {
+                        write_report(&serde_json::json!({"bytes":bytes, "blake3":blake3}))
+                    }
+                    Err(error) => {
+                        eprintln!("EVIDENCE: {error}");
+                        ExitCode::from(3)
+                    }
+                },
+                EvidenceCommand::Seal { bundle, draft } => match seal(&bundle, &draft) {
+                    Ok(report) => write_report(&report),
+                    Err(error) => {
+                        eprintln!("EVIDENCE: {error}");
+                        ExitCode::from(3)
+                    }
+                },
+            }
+        }
         Command::Doctor { version, config } => {
             if version {
                 write_report(&doctor::version())

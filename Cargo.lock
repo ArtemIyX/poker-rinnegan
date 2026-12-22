@@ -443,6 +443,7 @@ dependencies = [
  "blake3",
  "clap",
  "rinnegan-abstraction",
+ "rinnegan-arena",
  "rinnegan-cards",
  "rinnegan-game",
  "rinnegan-store",
