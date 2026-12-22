@@ -181,7 +181,7 @@ fn compact_index() {
             ReaderLimits::default(),
             ReaderOptions {
                 layout: IndexLayout::Relative16,
-                block_rows: 128,
+                block_rows: 12,
                 cache_mib: 0
             }
         )

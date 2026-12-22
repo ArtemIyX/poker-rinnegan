@@ -37,7 +37,7 @@ impl Default for ReaderOptions {
 
 impl ReaderOptions {
     pub(crate) fn validate(self) -> Result<(), BlueprintError> {
-        if !matches!(self.block_rows, 64 | 256)
+        if !matches!(self.block_rows, 8 | 16 | 32 | 64 | 128 | 256)
             || !matches!(self.cache_mib, 0 | 4 | 16)
             || (self.layout == IndexLayout::Legacy && self.cache_mib != 0)
         {
@@ -415,6 +415,9 @@ pub(crate) struct BlockCache {
     entries: VecDeque<CachedBlock>,
     payload_bytes: usize,
     budget: usize,
+    directory: Vec<u32>,
+    stride: usize,
+    head: u32,
 }
 
 impl BlockCache {
@@ -423,14 +426,41 @@ impl BlockCache {
             entries: VecDeque::new(),
             payload_bytes: 0,
             budget: cache_mib * MIB,
+            directory: Vec::new(),
+            stride: 1,
+            head: 0,
         }
     }
 
+    pub fn indexed(budget: usize, blocks: usize, stride: usize) -> Result<Self, BlueprintError> {
+        let mut cache = Self::new(0);
+        cache.budget = budget;
+        cache.stride = stride;
+        if budget != 0 {
+            cache.directory = reserve(blocks, budget)?;
+            cache.directory.resize(blocks, u32::MAX);
+        }
+        Ok(cache)
+    }
+
     pub fn bytes(&self) -> usize {
-        self.payload_bytes + self.entries.capacity() * size_of::<CachedBlock>()
+        self.payload_bytes
+            + self.entries.capacity() * size_of::<CachedBlock>()
+            + self.directory.capacity() * size_of::<u32>()
     }
 
     pub fn get(&self, ordinal: usize) -> Option<&[u8]> {
+        if !self.directory.is_empty() {
+            let ticket = *self.directory.get(ordinal / self.stride)?;
+            if ticket == u32::MAX {
+                return None;
+            }
+            return self
+                .entries
+                .get(ticket.wrapping_sub(self.head) as usize)
+                .filter(|entry| entry.ordinal == ordinal)
+                .map(|entry| entry.bytes.as_ref());
+        }
         self.entries
             .iter()
             .find(|entry| entry.ordinal == ordinal)
@@ -457,8 +487,8 @@ impl BlockCache {
                     .try_reserve_exact(extra)
                     .map_err(|_| BlueprintError::Capacity("cache directory"))?;
                 if self.bytes() > self.budget {
+                    self.clear();
                     self.entries = VecDeque::new();
-                    self.payload_bytes = 0;
                     return Err(BlueprintError::Capacity("cache directory"));
                 }
                 statistics.peak_cache_bytes = statistics.peak_cache_bytes.max(self.bytes());
@@ -471,11 +501,32 @@ impl BlockCache {
                 return Ok(());
             };
             self.payload_bytes -= entry.bytes.len();
+            if !self.directory.is_empty() {
+                self.directory[entry.ordinal / self.stride] = u32::MAX;
+                self.head = self.head.wrapping_add(1);
+            }
             statistics.cache_evictions += 1;
+        }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| BlueprintError::Capacity("cache payload"))?;
+        if payload.capacity() != bytes.len() {
+            return Err(BlueprintError::Capacity("cache payload allocation"));
+        }
+        payload.extend_from_slice(bytes);
+        if !self.directory.is_empty() {
+            let mut ticket = self.head.wrapping_add(self.entries.len() as u32);
+            // Avoid using the absent sentinel; reset the bounded cache upon wrap.
+            if ticket == u32::MAX {
+                self.clear();
+                ticket = 0;
+            }
+            self.directory[ordinal / self.stride] = ticket;
         }
         self.entries.push_back(CachedBlock {
             ordinal,
-            bytes: bytes.into(),
+            bytes: payload.into_boxed_slice(),
         });
         self.payload_bytes += bytes.len();
         statistics.peak_cache_bytes = statistics.peak_cache_bytes.max(self.bytes());
@@ -484,6 +535,8 @@ impl BlockCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.directory.fill(u32::MAX);
+        self.head = 0;
         self.payload_bytes = 0;
     }
 }
@@ -524,11 +577,42 @@ mod tests {
     }
 
     #[test]
+    fn indexed_cache_eviction_preserves_shard_ordinals() {
+        let mut cache = BlockCache::indexed(256, 32, 4).unwrap();
+        let mut stats = ReadStatistics::default();
+        for ordinal in (2..128).step_by(4) {
+            let bytes = [ordinal as u8; 45];
+            cache.insert(ordinal, &bytes, &mut stats).unwrap();
+            assert_eq!(cache.get(ordinal), Some(bytes.as_slice()));
+            assert!(cache.get(ordinal + 1).is_none());
+            assert!(cache.bytes() <= 256);
+        }
+        assert!(stats.cache_evictions > 0);
+        assert!(cache.get(2).is_none());
+        cache.clear();
+        assert!(cache.get(126).is_none());
+        assert!(BlockCache::indexed(127, 32, 4).is_err());
+    }
+
+    #[test]
+    fn indexed_cache_ticket_wrap_invalidates_old_slots() {
+        let mut cache = BlockCache::indexed(512, 16, 1).unwrap();
+        cache.head = u32::MAX - 1;
+        let mut stats = ReadStatistics::default();
+        cache.insert(2, &[2; 32], &mut stats).unwrap();
+        assert_eq!(cache.get(2), Some([2; 32].as_slice()));
+        cache.insert(3, &[3; 32], &mut stats).unwrap();
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.get(3), Some([3; 32].as_slice()));
+    }
+
+    #[test]
     fn cache_eviction_charges_capacity() {
         let mut cache = BlockCache {
             entries: VecDeque::new(),
             payload_bytes: 0,
             budget: 128,
+            ..BlockCache::new(0)
         };
         let mut stats = ReadStatistics::default();
         for ordinal in 0..20 {
