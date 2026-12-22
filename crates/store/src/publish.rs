@@ -16,7 +16,7 @@ use crate::{
     codec::{
         AVERAGING_DIRECTORY, AverageBlob, CheckpointCodec, CodecError, MANIFEST_MAX_BYTES,
         ParentIdentity, PinnedDirectory, admitted_scratch, average_blob_identity,
-        baseline_persistence, forecast_bytes_with_codec, validate_average_blobs,
+        baseline_persistence, forecast_bytes_with_codec, read_manifest_in, validate_average_blobs,
         verify_average_blobs_in, verify_integrity_in, verify_segments_with_digest_in,
         write_manifest_in, write_segments_in,
     },
@@ -218,6 +218,34 @@ fn require_writer(lock: &WriterLock) -> Result<(), CodecError> {
             "publication requires exclusive run ownership",
         ));
     }
+    Ok(())
+}
+
+/// Publish a small pointer to an already verified immutable artifact in a
+/// direct child directory of the owned run. The caller has flushed the
+/// artifact file; sync its directory before making the pointer authoritative.
+pub fn publish_run_pointer(
+    lock: &WriterLock,
+    subdir: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), CodecError> {
+    require_writer(lock)?;
+    if bytes.is_empty() || bytes.len() > MANIFEST_MAX_BYTES {
+        return Err(CodecError::Invalid("artifact pointer extent"));
+    }
+    let directory = lock.directory.open_child_dir(OsStr::new(subdir))?;
+    directory.sync()?;
+    lock.directory.sync()?;
+    let temporary_name = unique_name(".artifact-pointer");
+    let temporary_name = OsStr::new(&temporary_name);
+    let mut temporary = lock.directory.create_file(temporary_name)?;
+    temporary.write_all(bytes)?;
+    temporary.flush()?;
+    temporary.sync_all()?;
+    drop(temporary);
+    lock.directory.rename(temporary_name, OsStr::new(name))?;
+    lock.directory.sync()?;
     Ok(())
 }
 
@@ -576,12 +604,16 @@ pub fn publish_with_boundary_and_options(
         boundary("after-average-blob-verification")?;
     }
     if let Some(previous) = &parent {
+        if keep_generations == 1 && read_pointer_in(&directory)? != *previous {
+            return Err(CodecError::Invalid("latest-only parent is not CURRENT"));
+        }
         let (parent_dir, manifest, digest) = read_generation_in(&directory, previous.generation)?;
         if previous.manifest_digest != digest || manifest.next_pass > store.next_pass() {
             return Err(CodecError::Invalid(
                 "checkpoint parent identity or progress mismatch",
             ));
         }
+        admitted_scratch(store, manifest.checkpoint_codec())?;
         verify_integrity_in(&parent_dir, &manifest)?;
         // Parent blobs also remain complete. Shared immutable references have
         // just been verified together with the proposed generation.
@@ -693,7 +725,16 @@ pub fn publish_with_boundary_and_options(
     // changing CURRENT. The normal reader verifies them again after rename.
     if keep_generations == 1 || codec != CheckpointCodec::Uncompressed {
         boundary("before-staged-verification")?;
-        verify_segments_with_digest_in(&stage, &manifest, store, Some(&manifest.physical_digest))?;
+        let (staged_manifest, staged_digest) = read_manifest_in(&stage)?;
+        if staged_digest != manifest_digest {
+            return Err(CodecError::Invalid("staged manifest digest mismatch"));
+        }
+        verify_segments_with_digest_in(
+            &stage,
+            &staged_manifest,
+            store,
+            Some(&manifest.physical_digest),
+        )?;
         boundary("after-staged-verification")?;
     }
     let completed_name = generation_name(generation);
@@ -806,6 +847,7 @@ pub fn publish_with_boundary_and_options(
             &lock.directory,
             parent,
             keep_generations,
+            store,
             &mut boundary,
         )?;
         boundary("after-retention")?;
@@ -906,6 +948,7 @@ fn retain(
     run: &PinnedDirectory,
     mut parent: Option<ParentIdentity>,
     keep_generations: usize,
+    store: &ResidentStore,
     boundary: &mut impl FnMut(&str) -> Result<(), CodecError>,
 ) -> Result<(), CodecError> {
     let mut kept = 1usize;
@@ -922,6 +965,7 @@ fn retain(
             // also stops traversal so the evidence survives.
             _ => break,
         };
+        admitted_scratch(store, manifest.checkpoint_codec())?;
         if verify_integrity_in(&directory, &manifest).is_err()
             || verify_average_blobs_in(run, &manifest.average_blobs).is_err()
         {

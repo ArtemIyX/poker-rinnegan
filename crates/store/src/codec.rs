@@ -1320,6 +1320,13 @@ pub(crate) fn verify_integrity_in(
     manifest: &Manifest,
 ) -> Result<(), CodecError> {
     manifest.validate()?;
+    if manifest.major == 5 {
+        check(
+            "other",
+            CODEC_OTHER_SCRATCH_BYTES + manifest.checkpoint_codec().scratch_bytes(),
+            manifest.limits.ledger.other,
+        )?;
+    }
     for segment in &manifest.segments {
         read_segment(dir, segment, manifest.generation, |reader| {
             verify_payload(reader, segment.kind)

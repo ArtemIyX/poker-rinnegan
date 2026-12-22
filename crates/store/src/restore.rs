@@ -6,8 +6,8 @@ use serde::Serialize;
 use crate::{
     Namespace, RegretFormat, ResidentLimits, ResidentStore, StoreError,
     codec::{
-        CodecError, Manifest, ParentIdentity, PinnedDirectory, read_manifest_in,
-        restore_segments_in, verify_average_blobs, verify_integrity_in,
+        CODEC_OTHER_SCRATCH_BYTES, CodecError, Manifest, ParentIdentity, PinnedDirectory,
+        read_manifest_in, restore_segments_in, verify_average_blobs, verify_integrity_in,
     },
     publish::{POINTER_MAX_BYTES, pointer_version},
 };
@@ -231,6 +231,13 @@ fn candidate<T>(
         return Err(CodecError::Invalid("CURRENT manifest digest mismatch"));
     }
     *known_pass = Some(manifest.next_pass);
+    if manifest.major == 5 {
+        crate::capacity::check(
+            "other",
+            CODEC_OTHER_SCRATCH_BYTES + manifest.checkpoint_codec().scratch_bytes(),
+            limits.ledger.other,
+        )?;
+    }
     validate_parent(checkpoints, run, &manifest)?;
     // A generation with missing or corrupted averaging data is incomplete.
     // Verify every reference before allocating or activating its training arena.

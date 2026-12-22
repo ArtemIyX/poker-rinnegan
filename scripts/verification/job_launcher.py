@@ -252,7 +252,8 @@ def _job_working_set(api, job):
 
 
 def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
-                 deadline, stop_file, stop_after_seconds, sample_working_set) -> None:
+                 deadline, stop_file, stop_after_seconds, sample_working_set,
+                 resource_guard) -> None:
     api = _JobApi()
     job = api.check(api.create(None, None), "CreateJobObjectW")
     child = None
@@ -285,6 +286,8 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
                     receipt["sampled_peak_job_working_set_bytes"], total)
                 receipt["sampled_peak_process_working_set_bytes"] = max(
                     receipt["sampled_peak_process_working_set_bytes"], peak)
+            if resource_guard is not None:
+                resource_guard(dict(receipt))
 
         observe()
         # The isolated helper cannot execute the workload until the parent
@@ -348,13 +351,15 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
 
 def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES, *,
             deadline=None, stop_file=None, stop_after_seconds=None,
-            sample_working_set=False) -> dict:
+            sample_working_set=False, resource_guard=None) -> dict:
     """Return a machine-readable launch receipt and preserve child output.
 
     A Windows setup error never starts the workload and returns launch_error
     with job_verified false. Linux launches within its existing cgroup and
     leaves the job fields unknown; the caller must check platform admission.
     """
+    if resource_guard is not None and os.name != "nt":
+        raise RuntimeError("live Job resource guard requires Windows accounting")
     argv = [os.fspath(arg) for arg in args]
     if not argv:
         raise ValueError("the process argv must not be empty")
@@ -402,7 +407,8 @@ def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES, *,
                 receipt["timed_out"] = True
             elif os.name == "nt":
                 _run_windows(argv, cwd, env, stream, cap_bytes, receipt,
-                             deadline, stop_file, stop_after_seconds, sample_working_set)
+                             deadline, stop_file, stop_after_seconds, sample_working_set,
+                             resource_guard)
             elif sys.platform.startswith("linux"):
                 process = subprocess.Popen(
                     argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,

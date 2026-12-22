@@ -189,6 +189,45 @@ fn compressed_resume() {
 }
 
 #[test]
+fn corrupt_staged_manifest_preserves_current() {
+    use rinnegan_store::{codec::CheckpointCodec, publish::publish_with_boundary_and_options};
+    let run = tempfile::tempdir().unwrap();
+    let lock = WriterLock::acquire(run.path()).unwrap();
+    let mut store = new_store();
+    step(&mut store);
+    let first = save(&lock, &store, None);
+    let before = current(run.path());
+    step(&mut store);
+    let result = publish_with_boundary_and_options(
+        &lock,
+        &store,
+        json!({"fixture":"phase16"}),
+        logical(&store),
+        Some(first.identity),
+        1,
+        FLOOR,
+        |_| Ok(u64::MAX),
+        &[],
+        CheckpointCodec::Uncompressed,
+        |boundary| {
+            if boundary == "before-staged-verification" {
+                let staged = fs::read_dir(run.path().join("checkpoints"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(".stage-"))
+                    .unwrap();
+                fs::write(staged.path().join("manifest.json"), b"bad").unwrap();
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(current(run.path()), before);
+    drop(lock);
+    assert_eq!(load(run.path()).unwrap().receipt.next_pass, 1);
+}
+
+#[test]
 fn latest_only_atomic() {
     use rinnegan_store::publish::publish_with_boundary_and_options;
     let boundaries = [
@@ -284,8 +323,12 @@ fn latest_only_atomic() {
             result.unwrap();
             assert!(!path(run.path(), 1).exists());
         }
-        // Even when a complete superseded generation survives cleanup
-        // interruption, latest-only recovery must not select it.
+        // Even when a complete superseded or unreferenced generation
+        // survives an interruption, a corrupt CURRENT cannot select it.
+        let pointer = current(run.path());
+        fs::write(run.path().join("checkpoints/CURRENT"), b"bad").unwrap();
+        assert!(load(run.path()).is_err(), "{injected}");
+        fs::write(run.path().join("checkpoints/CURRENT"), pointer).unwrap();
         fs::write(active.join("regrets-0000.bin"), b"bad").unwrap();
         assert!(load(run.path()).is_err(), "{injected}");
     }

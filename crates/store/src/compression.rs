@@ -6,6 +6,7 @@ use zstd::zstd_safe::{self, CParameter, DParameter};
 
 use crate::{
     StoreError,
+    capacity::check,
     codec::{CodecError, HEADER_BYTES},
 };
 
@@ -13,6 +14,8 @@ pub const CHUNK_BYTES: usize = 1024 * 1024;
 /// Fixed reservation for raw and encoded buffers, Zstandard contexts and
 /// workspace for levels 1 and 3 with windowLog capped at 20.
 pub const COMPRESSION_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+// The diagnostic conversion path may hold two decoders simultaneously.
+const DECODER_SCRATCH_BYTES: usize = COMPRESSION_SCRATCH_BYTES / 2;
 const FRAME_PREFIX_BYTES: usize = 8;
 const WINDOW_LOG: u32 = 20;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -81,9 +84,13 @@ fn bounded_buffer(capacity: usize) -> Result<Vec<u8>, CodecError> {
     Ok(buffer)
 }
 
+fn codec_result(result: zstd_safe::SafeResult) -> Result<usize, CodecError> {
+    result.map_err(|error| std::io::Error::other(zstd_safe::get_error_name(error)).into())
+}
+
 pub(crate) struct FrameEncoder {
     codec: CheckpointCodec,
-    compressor: zstd::bulk::Compressor<'static>,
+    compressor: zstd_safe::CCtx<'static>,
     raw: Vec<u8>,
     encoded: Vec<u8>,
     used: usize,
@@ -94,10 +101,11 @@ pub(crate) struct FrameEncoder {
 
 impl FrameEncoder {
     pub(crate) fn new(codec: CheckpointCodec, header: &[u8]) -> Result<Self, CodecError> {
-        let mut compressor = zstd::bulk::Compressor::new(codec.level()?)?;
-        compressor.set_parameter(CParameter::WindowLog(WINDOW_LOG))?;
-        compressor.set_parameter(CParameter::ChecksumFlag(true))?;
-        compressor.set_parameter(CParameter::ContentSizeFlag(true))?;
+        let mut compressor = zstd_safe::CCtx::try_create().ok_or(StoreError::Allocation)?;
+        codec_result(compressor.set_parameter(CParameter::CompressionLevel(codec.level()?)))?;
+        codec_result(compressor.set_parameter(CParameter::WindowLog(WINDOW_LOG)))?;
+        codec_result(compressor.set_parameter(CParameter::ChecksumFlag(true)))?;
+        codec_result(compressor.set_parameter(CParameter::ContentSizeFlag(true)))?;
         let mut hash = blake3::Hasher::new();
         hash.update(header);
         Ok(Self {
@@ -133,9 +141,15 @@ impl FrameEncoder {
         if self.used == 0 {
             return Ok(());
         }
-        let count = self
-            .compressor
-            .compress_to_buffer(&self.raw[..self.used], self.encoded.as_mut_slice())?;
+        let count = codec_result(
+            self.compressor
+                .compress2(self.encoded.as_mut_slice(), &self.raw[..self.used]),
+        )?;
+        check(
+            "compression scratch",
+            self.raw.capacity() + self.encoded.capacity() + self.compressor.sizeof(),
+            COMPRESSION_SCRATCH_BYTES,
+        )?;
         let mut prefix = [0; FRAME_PREFIX_BYTES];
         prefix[..4].copy_from_slice(&(count as u32).to_le_bytes());
         prefix[4..].copy_from_slice(&(self.used as u32).to_le_bytes());
@@ -172,7 +186,7 @@ impl FrameEncoder {
 }
 
 pub(crate) struct FrameDecoder {
-    decompressor: zstd::bulk::Decompressor<'static>,
+    decompressor: zstd_safe::DCtx<'static>,
     raw: Vec<u8>,
     encoded: Vec<u8>,
     position: usize,
@@ -189,8 +203,8 @@ impl FrameDecoder {
         header: &[u8],
         encoded_bytes: u64,
     ) -> Result<Self, CodecError> {
-        let mut decompressor = zstd::bulk::Decompressor::new()?;
-        decompressor.set_parameter(DParameter::WindowLogMax(WINDOW_LOG))?;
+        let mut decompressor = zstd_safe::DCtx::try_create().ok_or(StoreError::Allocation)?;
+        codec_result(decompressor.set_parameter(DParameter::WindowLogMax(WINDOW_LOG)))?;
         let mut hash = blake3::Hasher::new();
         hash.update(header);
         Ok(Self {
@@ -251,12 +265,19 @@ impl FrameDecoder {
             .encoded_remaining
             .checked_sub(encoded_count as u64)
             .ok_or(CodecError::Invalid("compressed frame extent"))?;
+        let encoded_capacity = self.encoded.capacity();
         let bytes = &mut self.encoded[..encoded_count];
         reader.read_exact(bytes)?;
         validate_frame(bytes, expected)?;
-        let actual = self
-            .decompressor
-            .decompress_to_buffer(bytes, &mut self.raw[..expected])?;
+        let actual = codec_result(
+            self.decompressor
+                .decompress(&mut self.raw[..expected], bytes),
+        )?;
+        check(
+            "decompression scratch",
+            self.raw.capacity() + encoded_capacity + self.decompressor.sizeof(),
+            DECODER_SCRATCH_BYTES,
+        )?;
         if actual != expected {
             return Err(CodecError::Invalid("decoded frame length"));
         }

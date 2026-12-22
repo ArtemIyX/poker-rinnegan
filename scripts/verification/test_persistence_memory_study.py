@@ -1,0 +1,98 @@
+"""Independent checks for measurement admission and paired qualification gates."""
+from pathlib import Path
+import tempfile
+import unittest
+
+import persistence_memory_study as study
+
+
+class PersistenceMemoryStudyTests(unittest.TestCase):
+    def setUp(self):
+        self.protocol = study.read(study.PROTOCOL)
+
+    def test_schema2_storage_matrix_preserves_schedule(self):
+        for mode in study.MODES:
+            with self.subTest(mode=mode.name):
+                config = study.tomllib.loads(study.config_bytes(mode, "trial", 2, Path("model.json")).decode())
+                self.assertEqual(config["training"]["stop_after_passes"], 200000064)
+                self.assertEqual(config["training"]["epoch_passes"], 96)
+                self.assertEqual(config["training"]["variant"], "R1")
+                self.assertEqual(config["schema"], 1 if mode.legacy else 2)
+                if not mode.legacy:
+                    storage = config["storage"]
+                    self.assertEqual(storage["save_policy"], mode.save)
+                    self.assertEqual(storage["keep_generations"], mode.keep)
+                    self.assertEqual(storage.get("zstd_level", 0), mode.zstd)
+                    self.assertEqual(storage.get("save_interval_seconds"), 2 if mode.save == "interval" else None)
+
+    def test_training_thresholds_and_parity(self):
+        control = {"semantic": "state", "checkpoint_write_bytes": 1000, "checkpoint_bytes": 100,
+                   "elapsed_seconds": 20, "restore_seconds": 10}
+        candidate = {**control, "checkpoint_write_bytes": 299, "elapsed_seconds": 17.9}
+        settings = self.protocol["training"]
+        gate = lambda c: study.paired_training_gates([control] * 3, [c] * 3, settings)
+        self.assertTrue(gate(candidate)["qualified"])
+        self.assertFalse(gate({**candidate, "semantic": "different"})["qualified"])
+        self.assertFalse(gate({**candidate, "checkpoint_write_bytes": 301})["qualified"])
+        self.assertFalse(gate({**candidate, "elapsed_seconds": 18.1})["qualified"])
+        with self.assertRaises(RuntimeError):
+            study.paired_training_gates([control], [candidate], settings)
+
+    def test_codec_requires_restore_and_elapsed_gates(self):
+        control = {"semantic": "state", "checkpoint_write_bytes": 1000, "checkpoint_bytes": 100,
+                   "elapsed_seconds": 20, "restore_seconds": 10}
+        candidate = {**control, "checkpoint_bytes": 79, "elapsed_seconds": 20.9, "restore_seconds": 10.9}
+        settings = self.protocol["training"]
+        gate = lambda c: study.paired_training_gates([control] * 3, [c] * 3, settings, codec=True)
+        self.assertTrue(gate(candidate)["qualified"])
+        self.assertFalse(gate({**candidate, "restore_seconds": 11.1})["qualified"])
+        self.assertFalse(gate({**candidate, "elapsed_seconds": 21.1})["qualified"])
+        self.assertFalse(gate({**candidate, "checkpoint_bytes": 81})["qualified"])
+
+    @staticmethod
+    def reader(index, cache=0, throughput=100, p95=100):
+        return {"blueprint_digest": "blueprint", "row_stream_digest": "rows", "rows": 100,
+                "classification_sha256": "queries",
+                "final_memory": {"index_bytes": index, "cache_bytes": cache, "scratch_bytes": 100},
+                "workloads": {name: {"timing": {"queries_per_second": throughput, "p95_ns": p95}}
+                              for name in ("random", "repeated", "sequential", "concurrent", "full-query")}}
+
+    def test_inference_gates_independent_workload_and_cache_cost(self):
+        settings = self.protocol["inference"]
+        control = self.reader(4000)
+        candidate = self.reader(380, cache=500, throughput=91, p95=119)
+        gate = lambda c: study.paired_inference_gates([control] * 3, [c] * 3, "relative16", settings)
+        self.assertTrue(gate(candidate)["qualified"])
+        self.assertFalse(gate(self.reader(410))["qualified"])
+        self.assertFalse(gate(self.reader(380, cache=3000))["qualified"])
+        self.assertFalse(gate(self.reader(380, throughput=89))["qualified"])
+        self.assertFalse(gate(self.reader(380, p95=121))["qualified"])
+        candidate["workloads"]["random"]["timing"]["p95_ns"] = 121
+        result = gate(candidate)
+        self.assertFalse(result["qualified"])
+        self.assertFalse(result["workloads"]["random"]["qualified"])
+        self.assertTrue(result["workloads"]["sequential"]["qualified"])
+
+    def test_independent_comparison_requires_exact_row_and_query_receipt(self):
+        control = self.reader(4000)
+        candidate = self.reader(380)
+        candidate["classification_sha256"] = "different"
+        result = study.paired_inference_gates([control] * 3, [candidate] * 3, "relative16",
+                                              self.protocol["inference"])
+        self.assertFalse(result["parity"])
+        self.assertFalse(result["qualified"])
+
+    def test_extent_and_invalid_ratios(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "nested").mkdir()
+            (root / "nested" / "data").write_bytes(b"abc")
+            (root / "data").write_bytes(b"defg")
+            self.assertEqual(study.extent(root), 7)
+        for control in (0, -1, float("inf"), float("nan")):
+            with self.assertRaises(RuntimeError):
+                study.reduction(control, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
