@@ -16,6 +16,8 @@ use rinnegan_arena::{
 use rinnegan_game::{RawRules, ValidatedRules};
 use serde::Serialize;
 
+mod paired_commands;
+
 #[derive(Parser)]
 #[command(about = "Independent read-only blueprint inference and verification")]
 struct Cli {
@@ -114,6 +116,13 @@ impl Environment {
 
 #[derive(Subcommand)]
 enum Command {
+    PairedValidate(paired_commands::StudyArgs),
+    PairedExecute(paired_commands::StudyArgs),
+    PairedResume(paired_commands::StudyArgs),
+    PairedReplay(paired_commands::ReplayArgs),
+    PairedAnalyze(paired_commands::StudyArgs),
+    PairedProbes(paired_commands::StudyArgs),
+    PairedFitAttacker(paired_commands::StudyArgs),
     Export {
         #[arg(long)]
         source: PathBuf,
@@ -209,6 +218,14 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
+        Command::PairedValidate(args) => paired_commands::validate(&args),
+        Command::PairedExecute(args) | Command::PairedResume(args) => {
+            paired_commands::execute(&args)
+        }
+        Command::PairedReplay(args) => paired_commands::replay(&args),
+        Command::PairedAnalyze(args) => paired_commands::analyze(&args),
+        Command::PairedProbes(args) => paired_commands::probes(&args),
+        Command::PairedFitAttacker(args) => paired_commands::fit_attacker(&args),
         Command::Export {
             source,
             output,
