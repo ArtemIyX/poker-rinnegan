@@ -14,6 +14,7 @@ import time
 
 import blueprint_platform as platform
 from coverage_qualification import _lock_file
+from persistence_memory_study import parse_command_json
 from release_qualification import publish, read
 import verify as v
 
@@ -162,8 +163,8 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection, fixture_
     origin = v.inventory(fixture_run)
     require(origin, "missing treatment checkpoint fixture")
     fixture = read(fixture_manifest)
-    v.require_matching(Path(fixture["treatment"]["run"]).resolve(), fixture_run, "sealed fixture treatment")
-    v.require_matching(Path(fixture["selection"]).resolve(), selection, "sealed fixture selection")
+    require(Path(fixture["treatment"]["run"]).resolve() == fixture_run, "sealed fixture treatment")
+    require(Path(fixture["selection"]).resolve() == selection, "sealed fixture selection")
     parent = Path(fixture["parent_run"])
     parent_inventory = v.inventory(parent)
     copied_parent = evidence.path / "parent"
@@ -208,7 +209,7 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection, fixture_
                 "--workdir", "/exchange", "--entrypoint", "/bin/rinnegan-m19",
                 platform.BUILDER, *(translate(arg) for arg in args),
             )
-        return v.object_receipt(evidence.run(label, command, cwd=evidence.path), label)
+        return parse_command_json(evidence.run(label, command, cwd=evidence.path))
 
     semantic_fields = ("next_pass", "logical_digest", "rows", "slots", "counters",
                        "seat_passes", "learning_fingerprint", "targeted_work")
@@ -378,11 +379,12 @@ def retry_interchange(out, revision, fixture_run, selection, fixture_manifest):
             "fixture_manifest_sha256": v.sha256(fixture_manifest),
             "prior_stage_receipts": prior_receipts,
         }
-        correction_path = out / "interchange-retry-request.json"
+        correction_path = out / f"interchange-retry-request-{correction['corrected_driver_sha256'][:12]}.json"
         if correction_path.exists():
             v.require_matching(read(correction_path), correction, "unchanged interchange retry request")
         else:
             publish(correction_path, correction)
+        summary["interchange_retry_request"] = correction_path.name
         summary["interchange_retry_request_sha256"] = v.sha256(correction_path)
         try:
             evidence = v.Evidence(out / f"interchange-retry-{time.time_ns()}")

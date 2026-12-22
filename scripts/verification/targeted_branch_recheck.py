@@ -96,8 +96,14 @@ def audit_platform(platform):
             "interchange-complete.json", "trigger-complete.json"} <= receipts.keys():
         raise RuntimeError("platform stages incomplete")
     v.require_matching(summary["status"], "pass", "platform status")
+    sidecar = summary["interchange"]["targeted_checkpoint"]
+    name = f"targeted-state-{sidecar['identity']['digest']}.json"
+    v.require_matching(request["fixture_inventory"][name], sidecar["sha256"],
+                       "interchanged checkpoint reproduces the sealed treatment fixture")
     if "interchange_retry_request_sha256" in summary:
-        correction_path = platform / "interchange-retry-request.json"
+        correction_path = platform / summary["interchange_retry_request"]
+        if not correction_path.resolve().is_relative_to(platform.resolve()):
+            raise RuntimeError("interchange correction receipt escaped study")
         v.require_matching(v.sha256(correction_path), summary["interchange_retry_request_sha256"],
                            "interchange correction request")
         correction = read(correction_path)
