@@ -1,5 +1,6 @@
 [package]
 name = "rinnegan-arena"
+default-run = "rinnegan-arena"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

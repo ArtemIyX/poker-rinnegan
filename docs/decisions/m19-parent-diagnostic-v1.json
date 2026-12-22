@@ -1,0 +1,38 @@
+{
+  "schema": "m19-parent-diagnostic-v1",
+  "status": "registered-not-executed",
+  "domain": "m19-parent-diagnostic-v1",
+  "parent": "target/verification/m17/releases/local12-r1-17-ed3e1e3a40e5e33f/bundle/candidate/highest-export.blueprint",
+  "parent_sha256": "289108dfcccf66f63397b9f901891ea458fc31a1d8fcda6ad2bb221c35826e9e",
+  "parent_passes": 1000032,
+  "discovery": {
+    "seed": 191001,
+    "hands_per_stratum": 1024
+  },
+  "validation": [
+    {
+      "seed": 191002,
+      "hands_per_stratum": 256
+    },
+    {
+      "seed": 191003,
+      "hands_per_stratum": 256
+    }
+  ],
+  "bootstrap_seed": 191004,
+  "control_selection_seed": 191005,
+  "procedure": "public-branch-occupancy-v1",
+  "rank": "affected distinct discovery deep hands, descending; affected deep attempts, descending; canonical path bytes, ascending",
+  "candidate_count": 32,
+  "control_lists": 256,
+  "bootstrap_replicates": 10000,
+  "gates": {
+    "fallback_share_each_batch": 0.1,
+    "advantage_positive_both": true,
+    "nonpassive_advantage_positive_both": true,
+    "pooled_lower_95_pp_strictly_greater": 2,
+    "integrity_and_cost_checks": true,
+    "saturation_defers": true
+  },
+  "execution": "reserved for separate follow-up; fresh discovery and validation streams; preserve original 10M selection and verdict"
+}
