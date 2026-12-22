@@ -81,7 +81,7 @@ def linux(evidence, revision):
     # Use a private copy and the same pinned builder as the Phase 21 gate.
     script = """set -eu
 mkdir -p /tmp/m15-source
-cp -a /source/Cargo.toml /source/Cargo.lock /source/rust-toolchain.toml /source/crates /source/configs /tmp/m15-source/
+cp -a /source/Cargo.toml /source/Cargo.lock /source/rust-toolchain.toml /source/crates /source/configs /source/docs /tmp/m15-source/
 cd /tmp/m15-source
 export PATH=/usr/local/cargo/bin:$PATH
 rustc -Vv >/evidence/linux-toolchain.log

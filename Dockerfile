@@ -3,6 +3,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY configs ./configs
+COPY docs/decisions/release-qualification-v1.json ./docs/decisions/release-qualification-v1.json
 ARG RINNEGAN_BUILD_REVISION
 RUN RINNEGAN_BUILD_REVISION="${RINNEGAN_BUILD_REVISION}" cargo build --release --locked -p rinnegan-cli -p rinnegan-arena
 

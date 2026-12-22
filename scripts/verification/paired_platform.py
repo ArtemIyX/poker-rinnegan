@@ -54,7 +54,7 @@ def native(evidence, revision):
 def linux(evidence, revision):
     script = """set -eu
 mkdir -p /tmp/m16-source
-cp -a /source/Cargo.toml /source/Cargo.lock /source/rust-toolchain.toml /source/crates /source/configs /tmp/m16-source/
+cp -a /source/Cargo.toml /source/Cargo.lock /source/rust-toolchain.toml /source/crates /source/configs /source/docs /tmp/m16-source/
 cd /tmp/m16-source
 export PATH=/usr/local/cargo/bin:$PATH
 rustc -Vv >/evidence/linux-toolchain.log
@@ -84,7 +84,7 @@ cp target/release/rinnegan-arena /evidence/rinnegan-arena-linux
             "executable_sha256": v.sha256(evidence.path / "rinnegan-arena-linux")}
 
 
-def interchange(evidence, executable, revision):
+def interchange(evidence, executable, revision, image="rinnegan:m16-platform"):
     exchange = evidence.path / "interchange"
     exchange.mkdir()
     for name in ("windows", "linux", "docker"):
@@ -98,7 +98,6 @@ def interchange(evidence, executable, revision):
     linux_binary = evidence.path / "rinnegan-arena-linux"
     linux = (*restricted, *platform.mount(linux_binary, "/arena", True),
              "--entrypoint", "/arena", platform.BUILDER)
-    image = "rinnegan:m16-platform"
     evidence.run("docker-pinned-build", ("docker", "build", "--platform=linux/amd64",
         "--tag", image, "--build-arg", f"RINNEGAN_BUILD_REVISION={revision}", v.ROOT))
     identity = evidence.run("docker-runtime-identity", ("docker", "run", "--rm",
