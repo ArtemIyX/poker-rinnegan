@@ -24,6 +24,10 @@ fn trigger_binding() {
         ])
         .is_err()
     );
-    let impossible = TargetTrie::new(vec![vec![PathEdge::Street(Street::Flop)]]).unwrap();
+    let impossible = TargetTrie::new(vec![vec![
+        PathEdge::Street(Street::Flop),
+        PathEdge::ActionOrdinal(0),
+    ]])
+    .unwrap();
     assert!(impossible.validate_rules(&rules).is_err());
 }
