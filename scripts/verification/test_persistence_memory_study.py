@@ -79,6 +79,13 @@ class PersistenceMemoryStudyTests(unittest.TestCase):
                 "workloads": {name: {"timing": {"queries_per_second": throughput, "p95_ns": p95}}
                               for name in ("random", "repeated", "sequential", "concurrent", "full-query")}}
 
+    def test_diagnostic_cap_is_matched_within_aggregate_budget(self):
+        for layout in ("legacy", *study.LAYOUTS):
+            args = study.diagnostic_args(layout, 256, 16 * study.MIB if layout != "legacy" else 0)
+            self.assertEqual(args[args.index("--index-bytes") + 1], 224 * study.MIB)
+            self.assertGreater(study.DIAGNOSTIC_INDEX_CAP, 189136440)
+            self.assertEqual(args[args.index("--index-layout") + 1], layout)
+
     def test_inference_gates_independent_workload_and_cache_cost(self):
         settings = self.protocol["inference"]
         control = self.reader(4000)
