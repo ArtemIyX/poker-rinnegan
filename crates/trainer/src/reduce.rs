@@ -12,6 +12,7 @@ use crate::{
 use rinnegan_store::{Edge, LogicalKey, ProbeStats, Update, arena::MAX_WIDTH};
 
 pub(crate) struct ReducedInputs {
+    pub targeted: Option<crate::targeted::Telemetry>,
     pub updates: Vec<Update>,
     pub masks: Option<Vec<u8>>,
     pub pruning_examples: Vec<PruningExample>,
@@ -50,6 +51,8 @@ pub(crate) fn remap(
     let mut counters = RunCounters::default();
     let mut probes = ProbeStats::default();
     let mut scratch = 0;
+    let mut targeted: Option<crate::targeted::Telemetry> = None;
+    let targeted_enabled = chunks[0].targeted.is_some();
     let mut cache_hits = 0u64;
     let mut cache_misses = 0u64;
     let mut cache_evictions = 0u64;
@@ -218,6 +221,20 @@ pub(crate) fn remap(
         bytes = bytes
             .checked_add(chunk.bytes())
             .ok_or(TrainError::Limit("epoch remap accounting"))?;
+        if chunk.targeted.is_some() != targeted_enabled {
+            return Err(TrainError::Invalid("inconsistent targeted telemetry mode"));
+        }
+        if let Some(telemetry) = &chunk.targeted {
+            if let Some(total) = &mut targeted {
+                total.merge(telemetry)?;
+            } else {
+                bytes = bytes
+                    .checked_add(telemetry.bytes())
+                    .ok_or(TrainError::Limit("targeted reduction memory"))?;
+                capacity("targeted reduction memory", bytes, merge)?;
+                targeted = Some((**telemetry).clone());
+            }
+        }
         counters = counters.checked_add(chunk.counters)?;
         probes = probes.checked_add(chunk.probes)?;
         scratch = scratch.max(chunk.scratch);
@@ -400,6 +417,7 @@ pub(crate) fn remap(
         );
     }
     Ok(ReducedInputs {
+        targeted,
         updates,
         masks,
         pruning_examples,
@@ -433,6 +451,7 @@ mod tests {
                 passes: std::array::from_fn(|offset| 96 + (id * CHUNK_PASSES + offset) as u64),
                 trace_digests: [[0; 32]; CHUNK_PASSES],
                 choice_trace: None,
+                targeted: None,
                 prefixes: Vec::new(),
                 visits: Vec::new(),
                 pruning_examples: Vec::new(),

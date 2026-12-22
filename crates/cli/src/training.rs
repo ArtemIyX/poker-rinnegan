@@ -380,6 +380,7 @@ pub struct ResumeProfile {
     pub choice_trace_bytes: Option<usize>,
     pub averaging: Option<rinnegan_trainer::averaging_window::AverageSchedule>,
     pub disable_averaging: bool,
+    pub target_action_work: Option<u64>,
 }
 
 impl ResumeProfile {
@@ -435,7 +436,7 @@ pub fn resume_profiled_with_stop(
     if stop_file.is_some() {
         return Err(ConfigError::invalid("stop file requires native checkpoint mode").into());
     }
-    if profile.requested() {
+    if profile.requested() || profile.target_action_work.is_some() {
         return Err(
             ConfigError::invalid("profiling overrides require mutable R1 continuation").into(),
         );

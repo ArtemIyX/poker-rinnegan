@@ -19,7 +19,10 @@ use rinnegan_store::{
 use rinnegan_trainer::{
     epoch::{EpochExecutor, EpochReport, WorkerVariant},
     policy::{PolicyError, export_resident_policy},
-    resident::{DigestTimings, RESIDENT_CHECKPOINT_OTHER_SCRATCH, namespace_with_buckets},
+    resident::{
+        DigestTimings, ForkIdentity, RESIDENT_CHECKPOINT_OTHER_SCRATCH, TARGETED_STATE_MAX_BYTES,
+        namespace_with_buckets,
+    },
     variant::LearningVariant,
 };
 use std::io::Write;
@@ -240,7 +243,12 @@ fn persistence_admission(
     admit_category(
         "other",
         checked_sum(
-            &[store.allocated.other, scratch, peak.persistence_extra_other],
+            &[
+                store.allocated.other,
+                scratch,
+                peak.persistence_extra_other,
+                run.targeted_extra_memory(),
+            ],
             boundary,
         )?,
         limits.ledger.other,
@@ -252,8 +260,13 @@ fn persistence_admission(
         rinnegan_store::codec::forecast_bytes_with_codec(run.store(), config.spec.storage.codec())
             .map_err(|error| native_failure(error, boundary))?
     };
+    let target_payload =
+        run.targeted_payload_bytes()
+            .map_err(|error| ResidentFailure::trainer(error, boundary))? as u64;
+    let blueprint_bytes = blueprint_staging_bytes(run, config, boundary)?;
     let staging = checkpoint
-        .checked_add(blueprint_staging_bytes(run, config, boundary)?)
+        .checked_add(target_payload)
+        .and_then(|bytes| bytes.checked_add(blueprint_bytes))
         .ok_or_else(|| numeric(boundary))?;
     let required = config
         .spec
@@ -266,12 +279,17 @@ fn persistence_admission(
         .checkpoint_bytes_written
         .checked_add(staging)
         .ok_or_else(|| numeric(boundary))?;
-    if writes > APPLICATION_WRITE_CAP {
+    let write_cap = if run.targeted_identity().is_some() {
+        2u64 << 30
+    } else {
+        APPLICATION_WRITE_CAP
+    };
+    if writes > write_cap {
         return Err(ResidentFailure::capacity(
             "application_writes",
             None,
             writes,
-            APPLICATION_WRITE_CAP,
+            write_cap,
             boundary,
         ));
     }
@@ -321,7 +339,8 @@ fn export_blueprint(
     let available = limits
         .ledger
         .other
-        .saturating_sub(run.store().report_light().allocated.other)
+        .saturating_sub(run.metrics_light().allocated.other)
+        .saturating_sub(run.targeted_extra_memory())
         .saturating_sub(other_allowance(limits, boundary)?);
     admit_category(
         "other",
@@ -356,7 +375,7 @@ fn export_blueprint(
         },
     )
     .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
-    let record = json!({
+    let mut record = json!({
         "path": path, "file": name, "digest": receipt.digest,
         "next_pass": run.next_pass(), "logical_digest": logical,
         "learning_fingerprint": config.spec.learning_fingerprint,
@@ -364,6 +383,59 @@ fn export_blueprint(
         "policy_digest": receipt.metadata.source.policy_digest,
         "index_bytes": receipt.index_bytes,
     });
+    if let Some(provenance) = run.targeted_provenance() {
+        use rinnegan_arena::codec::RowMatch;
+        let blueprint = rinnegan_arena::Blueprint::open(&path, reader)
+            .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
+        let mut exact = 0u64;
+        let mut zero_contribution = 0u64;
+        let mut one_update = 0u64;
+        let mut uniform = 0u64;
+        let selection = &run
+            .targeted_identity()
+            .expect("targeted provenance has identity")
+            .paths;
+        let mut branch_exact = vec![[[0u64; 4]; 6]; selection.len()];
+        let mut pooled_exact = [[0u64; 4]; 6];
+        for row in provenance {
+            let hit = blueprint
+                .find(&row.key)
+                .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
+            let RowMatch::Exact(hit) = hit else {
+                return Err(invalid(
+                    "targeted provenance row absent from export",
+                    boundary,
+                ));
+            };
+            if hit.actions != row.actions {
+                return Err(invalid(
+                    "targeted provenance export action layout",
+                    boundary,
+                ));
+            }
+            exact += 1;
+            let seat = row.key.actor.index();
+            let street = rinnegan_trainer::map::street_index(row.key.street);
+            let mut selected = false;
+            for (path, counts) in selection.iter().zip(&mut branch_exact) {
+                if row.key.path.starts_with(path) {
+                    selected = true;
+                    counts[seat][street] += 1;
+                }
+            }
+            if selected {
+                pooled_exact[seat][street] += 1;
+            }
+            zero_contribution += u64::from(row.nonzero_contributions == 0);
+            one_update += u64::from(row.contributions == 1);
+            let probabilities = hit
+                .probabilities
+                .decode()
+                .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
+            uniform += u64::from(probabilities.windows(2).all(|pair| pair[0] == pair[1]));
+        }
+        record["targeted_provenance"] = json!({"exact_exported_rows": exact, "zero_nonzero_contribution_rows": zero_contribution, "one_update_rows": one_update, "uniform_rows": uniform, "branch_exact_exported_rows": branch_exact, "pooled_selected_exact_exported_rows": pooled_exact});
+    }
     let mut pointer = serde_json::to_vec(&record)
         .map_err(|error| ResidentFailure::new("BLUEPRINT", 4, error, boundary))?;
     pointer.push(b'\n');
@@ -447,6 +519,13 @@ fn state_report(run: &ResidentRun, logical: &str) -> Value {
                 .to_string()
         );
     }
+    if let Some(identity) = run.targeted_identity() {
+        report["targeted_work"] = json!({
+            "evaluated_actions": run.targeted_work().expect("validated work counters"),
+            "identity": identity,
+            "new_rows": run.targeted_provenance().map(|rows| rows.len()),
+        });
+    }
     report
 }
 
@@ -464,11 +543,17 @@ fn build_provenance() -> Value {
 fn metadata(
     run: &ResidentRun,
     config: &TrainingConfig,
+    writer: &WriterLock,
     boundary: Boundary,
 ) -> Result<Value, ResidentFailure> {
-    let state = run
+    let mut state = run
         .checkpoint_metadata()
         .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+    let targeted_blob = state
+        .as_object_mut()
+        .and_then(|object| object.remove("targeted"))
+        .map(|payload| seal_targeted_payload(writer, payload, boundary))
+        .transpose()?;
     let mut metadata = json!({
         "state": state,
         "build": build_provenance(),
@@ -483,6 +568,9 @@ fn metadata(
             "digest": street.component_hash,
         })).collect::<Vec<_>>(),
     });
+    if let Some(blob) = targeted_blob {
+        metadata["targeted_blob"] = blob;
+    }
     if config.spec.schema == 2 {
         metadata["storage"]["persistence"] = json!({
             "save_policy": config.spec.storage.policy(),
@@ -556,6 +644,82 @@ fn state_metadata<'a>(
         .ok_or(NativeError::Invalid("missing resident trainer state"))
 }
 
+// The regular manifest remains 32 KiB. Large immutable targeting state is
+// separately sealed and authenticated by its exact size and BLAKE3 digest.
+const FORK_FILE: &str = "targeted-fork.json";
+
+fn seal_targeted_payload(
+    writer: &WriterLock,
+    payload: Value,
+    boundary: Boundary,
+) -> Result<Value, ResidentFailure> {
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|error| ResidentFailure::new("INVARIANT", 5, error, boundary))?;
+    if bytes.len() > TARGETED_STATE_MAX_BYTES {
+        return Err(invalid(
+            "targeted checkpoint payload exceeds bound",
+            boundary,
+        ));
+    }
+    let digest = publish::seal_targeted_payload(writer, &bytes)
+        .map_err(|error| native_failure(error, boundary))?;
+    Ok(json!({"digest": digest, "bytes": bytes.len()}))
+}
+
+fn fork_binding(directory: &Path) -> Result<Option<ForkIdentity>, ResidentFailure> {
+    let boundary = Boundary::default();
+    let path = directory.join(FORK_FILE);
+    if !path
+        .try_exists()
+        .map_err(|error| io_failure(error, boundary))?
+    {
+        return Ok(None);
+    }
+    let bytes = read_bounded(&path, TARGETED_STATE_MAX_BYTES)
+        .map_err(|error| ResidentFailure::config(error, boundary))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| ResidentFailure::new("CONFIG", 2, error, boundary))
+}
+
+fn hydrate_targeted_state(
+    directory: &Path,
+    manifest: &Manifest,
+    config: &TrainingConfig,
+    expected: Option<&ForkIdentity>,
+) -> Result<Value, NativeError> {
+    let state = state_metadata(manifest, config)?;
+    let blob = manifest.trainer.get("targeted_blob");
+    match (expected, blob) {
+        (None, None) => Ok(state.clone()),
+        (Some(_), Some(blob)) => {
+            if state.get("targeted").is_some() {
+                return Err(NativeError::Invalid("duplicate targeted checkpoint state"));
+            }
+            let digest = blob["digest"]
+                .as_str()
+                .filter(|digest| blake3::Hash::from_hex(digest).is_ok())
+                .ok_or(NativeError::Invalid("targeted payload digest"))?;
+            let size = blob["bytes"]
+                .as_u64()
+                .filter(|size| *size > 0 && *size <= TARGETED_STATE_MAX_BYTES as u64)
+                .ok_or(NativeError::Invalid("targeted payload extent"))?;
+            if size.saturating_mul(8) > manifest.limits.ledger.other as u64 {
+                return Err(NativeError::Invalid(
+                    "targeted recovery scratch exceeds ledger",
+                ));
+            }
+            let bytes = publish::read_targeted_payload(directory, digest, size as usize)?;
+            let mut state = state.clone();
+            state["targeted"] = serde_json::from_slice(&bytes)?;
+            Ok(state)
+        }
+        _ => Err(NativeError::Incompatible(
+            "targeted checkpoint binding missing or unexpected",
+        )),
+    }
+}
+
 fn checkpoint_state_error(error: TrainError) -> NativeError {
     match error {
         TrainError::Invalid(
@@ -599,6 +763,7 @@ fn recover_run(
             boundary,
         ));
     }
+    let expected_fork = fork_binding(directory)?;
     let average_peak = std::cell::Cell::new(0);
     restore::recover_with_format_and_retention(
         &directory.join(CHECKPOINTS),
@@ -608,13 +773,24 @@ fn recover_run(
         config.regret_format(),
         config.spec.storage.keep_generations as usize,
         |manifest| {
-            ResidentRun::validate_checkpoint_metadata_with_variant(
-                state_metadata(manifest, config)?,
-                config.identity,
-                config.limits,
-                config.regret_format(),
-                config.learning_variant(),
-            )
+            let state =
+                hydrate_targeted_state(directory, manifest, config, expected_fork.as_ref())?;
+            if let Some(expected) = &expected_fork {
+                ResidentRun::validate_targeted_checkpoint_metadata(
+                    &state,
+                    config.identity,
+                    config.limits,
+                    expected,
+                )
+            } else {
+                ResidentRun::validate_checkpoint_metadata_with_variant(
+                    &state,
+                    config.identity,
+                    config.limits,
+                    config.regret_format(),
+                    config.learning_variant(),
+                )
+            }
             .map_err(checkpoint_state_error)?;
             if let Some(window) = WindowState::decode(manifest, config)? {
                 average_peak.set(
@@ -626,15 +802,18 @@ fn recover_run(
             Ok(())
         },
         |store, manifest| {
-            let (run, timings) = ResidentRun::from_checkpoint_with_profile_timed(
+            let state =
+                hydrate_targeted_state(directory, manifest, config, expected_fork.as_ref())?;
+            let (run, timings) = ResidentRun::from_checkpoint_targeted_timed(
                 store,
-                state_metadata(manifest, config)?,
+                &state,
                 config.identity,
                 config.limits,
                 limits,
                 &config.rules,
                 &manifest.logical_digest,
                 config.buckets(),
+                expected_fork.as_ref(),
             )
             .map_err(checkpoint_state_error)?;
             if run.is_r1() != config.is_r1()
@@ -706,6 +885,18 @@ pub(super) fn start(
     }
     if options.import_run.is_some() && config.spec.schema != 2 {
         return Err(invalid("resident import requires schema 2", boundary));
+    }
+    if options.targeted_fork.is_some()
+        && (options.import_run.is_none()
+            || config.spec.schema != 2
+            || !config.is_r1()
+            || config.spec.storage.policy() != SavePolicy::Periodic
+            || config.spec.storage.keep_generations < 2)
+    {
+        return Err(invalid(
+            "targeted fork requires imported R1 with periodic retained checkpoints",
+            boundary,
+        ));
     }
     if config.spec.schema == 2
         && (options.averaging.is_some()
@@ -887,16 +1078,46 @@ pub(super) fn start(
             admit_category("cards", overlapping_cards, limits.ledger.cards, boundary)?;
             peak.cards = peak.cards.max(overlapping_cards);
             let restored = recover_run(source, &source_config, limits)?;
-            let (run, timings, _) = restored.value;
+            let (mut run, timings, _) = restored.value;
             if WindowState::decode(&restored.manifest, &source_config)
                 .map_err(|error| native_failure(error, boundary))?
                 .is_some()
-                || run.next_pass() >= target
+                || run.targeted_identity().is_some()
+                || (if options.targeted_fork.is_some() {
+                    run.next_pass() != target
+                } else {
+                    run.next_pass() >= target
+                })
             {
                 return Err(invalid(
                     "import requires unaveraged state before target",
                     boundary,
                 ));
+            }
+            if let Some(path) = &options.targeted_fork {
+                let bytes = read_bounded(path, TARGETED_STATE_MAX_BYTES)
+                    .map_err(|error| ResidentFailure::config(error, boundary))?;
+                let fork: ForkIdentity = serde_json::from_slice(&bytes)
+                    .map_err(|error| ResidentFailure::new("CONFIG", 2, error, boundary))?;
+                if restored.receipt.fallback
+                    || fork.parent_manifest_digest != restored.receipt.identity.manifest_digest
+                    || fork.parent_logical_digest != restored.manifest.logical_digest
+                    || fork.predecessor_manifest_digest.as_deref()
+                        != restored
+                            .manifest
+                            .parent
+                            .as_ref()
+                            .map(|parent| parent.manifest_digest.as_str())
+                {
+                    return Err(invalid(
+                        "targeted fork parent manifest or predecessor mismatch",
+                        boundary,
+                    ));
+                }
+                run.activate_targeted_fork(fork, &config.rules)
+                    .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+                training::write_new_exact(&directory.join(FORK_FILE), &bytes)
+                    .map_err(|error| lifecycle_failure(error, boundary))?;
             }
             peak.profile.restore_digest = timings;
             let mut copied_samples = Vec::new();
@@ -1026,6 +1247,18 @@ pub(crate) fn resume(
     let recovered = recover_run(directory, &config, limits)?;
     peak.profile.restore_nanos = restore_started.elapsed().as_nanos();
     let (run, digest_timings, average_peak) = recovered.value;
+    if let Some(work) = profile.target_action_work
+        && (additional_epochs == 0
+            || run
+                .targeted_work()
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?
+                .is_none_or(|current| current >= work))
+    {
+        return Err(invalid(
+            "target work requires a targeted fork below the requested work",
+            boundary,
+        ));
+    }
     peak.profile.restore_digest = digest_timings;
     peak.average_peak = average_peak;
     let parent = recovered.receipt.identity.clone();
@@ -1948,12 +2181,42 @@ fn execute(
     // Persist the schedule before any learning can advance. Otherwise a
     // failed first sweep could restore a legacy generation and silently
     // resume without the requested window.
+    if run.targeted_identity().is_some() && parent.is_none() {
+        logical = run
+            .logical_digest()
+            .map_err(|error| ResidentFailure::trainer(error, boundary))?;
+        let receipt = publish::publish_with_options(
+            writer,
+            run.store(),
+            metadata(&run, config, writer, boundary)?,
+            logical.clone(),
+            None,
+            config.spec.storage.keep_generations as usize,
+            config.spec.storage.min_free_bytes,
+            free_space,
+            &[],
+            config.spec.storage.codec(),
+        )
+        .map_err(|error| native_failure(error, boundary))?;
+        parent = Some(receipt.identity.clone());
+        boundary.durable = Some(run.next_pass());
+        peak.durable_pass = boundary.durable;
+        peak.checkpoint_bytes_written = receipt
+            .bytes_written
+            .checked_add(
+                run.targeted_payload_bytes()
+                    .map_err(|error| ResidentFailure::trainer(error, boundary))?
+                    as u64,
+            )
+            .ok_or_else(|| numeric(boundary))?;
+        saved = Some(receipt);
+    }
     if peak.new_averaging_window {
         let window = peak
             .averaging
             .as_ref()
             .ok_or_else(|| invalid("missing new averaging window", boundary))?;
-        let mut checkpoint_metadata = metadata(&run, config, boundary)?;
+        let mut checkpoint_metadata = metadata(&run, config, writer, boundary)?;
         checkpoint_metadata["averaging_window"] = json!(window);
         logical = run
             .logical_digest()
@@ -2014,7 +2277,7 @@ fn execute(
                             publish::publish(
                                 writer,
                                 run.store(),
-                                metadata(&run, config, boundary)?,
+                                metadata(&run, config, writer, boundary)?,
                                 logical,
                                 parent.clone(),
                                 config.spec.storage.keep_generations as usize,
@@ -2217,6 +2480,12 @@ fn execute(
         if config.spec.schema == 2 {
             persistence_admission(&run, config, directory, limits, &mut peak, boundary)?;
         }
+        if let Some(work) = peak.resume_profile.target_action_work {
+            peak.cooperative_stop |= run
+                .targeted_work()
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?
+                .is_some_and(|current| current >= work);
+        }
         let final_boundary = peak.cooperative_stop || run.next_pass() == target;
         let scheduled = save_schedule.due(
             run.next_pass() / config.spec.training.epoch_passes,
@@ -2348,7 +2617,8 @@ fn execute(
                 failure.receipt["operation"] = json!("publish_checkpoint");
                 failure
             };
-            let mut checkpoint_metadata = metadata(&run, config, boundary).map_err(save_failure)?;
+            let mut checkpoint_metadata =
+                metadata(&run, config, writer, boundary).map_err(save_failure)?;
             let references = if let Some(window) = &peak.averaging {
                 checkpoint_metadata["averaging_window"] = json!(window);
                 window.references()
@@ -2385,9 +2655,14 @@ fn execute(
             parent = Some(receipt.identity.clone());
             boundary.durable = Some(run.next_pass());
             peak.durable_pass = boundary.durable;
+            let payload_bytes = run
+                .targeted_payload_bytes()
+                .map_err(|error| ResidentFailure::trainer(error, boundary))?
+                as u64;
             peak.checkpoint_bytes_written = peak
                 .checkpoint_bytes_written
                 .checked_add(receipt.bytes_written)
+                .and_then(|bytes| bytes.checked_add(payload_bytes))
                 .ok_or_else(|| numeric(boundary))?;
             save_schedule.saved();
             let checkpoint_nanos = checkpoint_started.elapsed().as_nanos();
@@ -2537,6 +2812,7 @@ fn finish_report(
                 store.allocated.other,
                 other_allowance(limits, boundary)?,
                 peak.persistence_extra_other,
+                run.targeted_extra_memory(),
             ],
             boundary,
         )?,
@@ -2822,7 +3098,7 @@ pub(super) fn convert(source: &Path, config_path: &Path) -> Result<Value, Reside
         "source_next_pass": source_pass,
         "conversion_drift": drift,
     });
-    let mut trainer_metadata = metadata(&run, &config, boundary)?;
+    let mut trainer_metadata = metadata(&run, &config, &writer, boundary)?;
     trainer_metadata["diagnostic_conversion"] = provenance.clone();
     training::write_json(&directory.join("conversion.json"), &provenance)
         .map_err(|error| lifecycle_failure(error, boundary))?;

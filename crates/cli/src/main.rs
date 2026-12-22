@@ -131,6 +131,9 @@ enum Command {
         /// Import verified resident learning state into a fresh schema-2 run.
         #[arg(long, requires = "checkpoint", conflicts_with = "import_checkpoint")]
         import_run: Option<PathBuf>,
+        /// Activate a verified targeted experiment at the imported boundary.
+        #[arg(long, requires = "import_run")]
+        targeted_fork: Option<PathBuf>,
         /// Omit endpoint reference expansion and policy export from the memory experiment.
         #[arg(long)]
         measure_only: bool,
@@ -167,6 +170,9 @@ enum Command {
         run: PathBuf,
         #[arg(long)]
         additional_epochs: u64,
+        /// Stop at the first complete epoch meeting this cumulative fork action count.
+        #[arg(long)]
+        target_action_work: Option<u64>,
         /// Check after each committed epoch and publish when this file exists.
         #[arg(long)]
         stop_file: Option<PathBuf>,
@@ -455,6 +461,7 @@ fn main() -> ExitCode {
             stop_file,
             import_checkpoint,
             import_run,
+            targeted_fork,
             measure_only,
             payload_slots,
             slots_per_shard,
@@ -480,6 +487,7 @@ fn main() -> ExitCode {
                 stop_file,
                 import_checkpoint,
                 import_run,
+                targeted_fork,
                 measure_only,
                 payload_slots,
                 slots_per_shard,
@@ -502,6 +510,7 @@ fn main() -> ExitCode {
         Command::Resume {
             run,
             additional_epochs,
+            target_action_work,
             stop_file,
             workers,
             checkpoint_every_epochs,
@@ -536,6 +545,7 @@ fn main() -> ExitCode {
                     choice_trace_bytes,
                     averaging,
                     disable_averaging,
+                    target_action_work,
                 },
                 stop_file.as_deref(),
             ))

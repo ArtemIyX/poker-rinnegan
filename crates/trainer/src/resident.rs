@@ -23,6 +23,11 @@ use crate::{
     worker,
 };
 
+#[path = "resident_targeted.rs"]
+mod resident_targeted;
+pub use resident_targeted::{ForkIdentity, ProvenanceRow, TARGETED_STATE_MAX_BYTES};
+use resident_targeted::{TargetedCheckpoint, TargetedRun};
+
 const CHECKPOINT_CONTRACT: &str = "resident-r0-v1/external-sampling/current-v1/f64-le/no-pruning/1-worker/1-pass-chunk/1-pass-epoch/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
 /// Includes two bounded path/action records, legal replay, JSON metadata and
 /// buffering used by the policy verifier. Canonical traversal scratch belongs
@@ -60,6 +65,8 @@ struct CheckpointState {
     regret_format: Option<RegretFormat>,
     #[serde(default, skip_serializing_if = "LearningVariant::is_r1")]
     variant: LearningVariant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    targeted: Option<TargetedCheckpoint>,
 }
 
 impl CheckpointState {
@@ -337,6 +344,7 @@ pub struct ResidentRun {
     card_bytes: usize,
     epoch_passes: u64,
     variant: LearningVariant,
+    targeted: Option<Box<TargetedRun>>,
 }
 
 // The embedded prefix and shard metadata belongs to the history and index
@@ -393,6 +401,7 @@ impl ResidentRun {
             card_bytes: 0,
             epoch_passes: 1,
             variant: LearningVariant::R1,
+            targeted: None,
         })
     }
 
@@ -566,6 +575,7 @@ impl ResidentRun {
             card_bytes: 0,
             epoch_passes: 1,
             variant: LearningVariant::R1,
+            targeted: None,
         })
     }
 
@@ -580,6 +590,13 @@ impl ResidentRun {
             "other",
             RESIDENT_OTHER_METADATA
                 .checked_add(RESIDENT_CHECKPOINT_OTHER_SCRATCH)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        self.targeted
+                            .as_ref()
+                            .map_or(0, |state| state.bytes().saturating_mul(4)),
+                    )
+                })
                 .ok_or(TrainError::Limit("checkpoint scratch accounting"))?,
             self.resident_limits.ledger.other,
         )?;
@@ -607,6 +624,7 @@ impl ResidentRun {
             logical_chunk: self.is_r1().then_some(epoch::CHUNK_PASSES),
             reduction_version: self.is_r1().then_some(1),
             variant: self.variant,
+            targeted: self.targeted.as_ref().map(|state| state.checkpoint.clone()),
             regret_format: match self.regret_format() {
                 RegretFormat::F64 => None,
                 compact => Some(compact),
@@ -652,8 +670,23 @@ impl ResidentRun {
         variant: LearningVariant,
     ) -> Result<(), TrainError> {
         let state = CheckpointState::decode(metadata, identity, limits, format)?;
-        if state.variant != variant {
+        if state.variant != variant || state.targeted.is_some() {
             return Err(TrainError::Invalid("checkpoint learning variant"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_targeted_checkpoint_metadata(
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        expected: &ForkIdentity,
+    ) -> Result<(), TrainError> {
+        let state = CheckpointState::decode(metadata, identity, limits, RegretFormat::F64)?;
+        if state.variant != LearningVariant::R1
+            || state.targeted.as_ref().map(|cp| &cp.identity) != Some(expected)
+        {
+            return Err(TrainError::Invalid("targeted checkpoint binding"));
         }
         Ok(())
     }
@@ -716,7 +749,35 @@ impl ResidentRun {
         logical_digest: &str,
         buckets: [u16; 3],
     ) -> Result<(Self, DigestTimings), TrainError> {
+        Self::from_checkpoint_targeted_timed(
+            store,
+            metadata,
+            identity,
+            limits,
+            resident_limits,
+            rules,
+            logical_digest,
+            buckets,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_checkpoint_targeted_timed(
+        store: ResidentStore,
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        rules: &ValidatedRules,
+        logical_digest: &str,
+        buckets: [u16; 3],
+        expected_fork: Option<&ForkIdentity>,
+    ) -> Result<(Self, DigestTimings), TrainError> {
         let state = CheckpointState::decode(metadata, identity, limits, store.regret_format())?;
+        if state.targeted.as_ref().map(|cp| &cp.identity) != expected_fork {
+            return Err(TrainError::Invalid("targeted checkpoint binding"));
+        }
         if store.namespace() != namespace_with_buckets(identity, buckets)?
             || (state.epoch_passes.is_none() && buckets != [4; 3])
             || store.limits() != resident_limits
@@ -733,7 +794,7 @@ impl ResidentRun {
         )?;
         capacity("cards", limits.cache_bytes, resident_limits.ledger.cards)?;
         capacity("history depth", limits.max_path, resident_limits.max_depth)?;
-        let run = Self {
+        let mut run = Self {
             identity,
             limits,
             resident_limits,
@@ -745,7 +806,11 @@ impl ResidentRun {
             card_bytes: 0,
             epoch_passes: state.epoch_passes.unwrap_or(1),
             variant: state.variant,
+            targeted: None,
         };
+        if let Some(cp) = state.targeted {
+            run.targeted = Some(Box::new(TargetedRun::restore(cp, &run, rules)?));
+        }
         let (actual_digest, timings) = run.digest_with_validation(Some(rules))?;
         if actual_digest != logical_digest {
             return Err(TrainError::Invalid("resident checkpoint logical digest"));
@@ -769,7 +834,8 @@ impl ResidentRun {
     ) -> Result<Self, TrainError> {
         let state =
             CheckpointState::decode(source_metadata, source_identity, limits, RegretFormat::F64)?;
-        if state.epoch_passes.is_none()
+        if state.targeted.is_some()
+            || state.epoch_passes.is_none()
             || !state.variant.is_r1()
             || store.regret_format() == RegretFormat::DiscountedF64
             || source_identity.experiment == diagnostic_identity.experiment
@@ -805,6 +871,7 @@ impl ResidentRun {
             card_bytes: 0,
             epoch_passes: state.epoch_passes.expect("validated R1 schedule"),
             variant: LearningVariant::R1,
+            targeted: None,
         };
         run.digest_with_validation(Some(rules))?;
         Ok(run)
@@ -1131,16 +1198,17 @@ impl ResidentRun {
     fn charge_coordinator(&self, mut report: StoreReport) -> StoreReport {
         // Include only the bytes outside the embedded resident store. The
         // store already charges its prefix and shard metadata to history/index.
+        let targeted_bytes = self.targeted.as_ref().map_or(0, |state| state.bytes());
         report.allocated.other = report
             .allocated
             .other
-            .checked_add(COORDINATOR_METADATA)
-            .expect("inline resident metadata size fits");
+            .checked_add(COORDINATOR_METADATA + targeted_bytes)
+            .expect("admitted resident metadata size fits");
         report.live.other = report
             .live
             .other
-            .checked_add(COORDINATOR_METADATA)
-            .expect("inline resident metadata size fits");
+            .checked_add(COORDINATOR_METADATA + targeted_bytes)
+            .expect("admitted resident metadata size fits");
         report
     }
 
@@ -1335,6 +1403,7 @@ impl ResidentRun {
             view: self.store.frozen_view(),
             regret_format: self.regret_format(),
             choice_trace_limit: chunk_choice_limit,
+            targeting: self.targeted.as_ref().map(|state| &state.targeting),
             identity: self.identity,
             limits: worker_limits,
             rules,
@@ -1377,6 +1446,23 @@ impl ResidentRun {
         )?;
         let reduction_only_micros =
             u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let staged_targeting =
+            match (&self.targeted, &reduced.targeted) {
+                (Some(state), Some(telemetry)) => Some(state.stage(
+                    &self.store,
+                    &reduced.updates,
+                    telemetry,
+                    self.resident_limits.ledger.other.saturating_sub(
+                        RESIDENT_OTHER_METADATA + RESIDENT_CHECKPOINT_OTHER_SCRATCH,
+                    ),
+                )?),
+                (None, None) => None,
+                _ => {
+                    return Err(TrainError::Invalid(
+                        "missing or unexpected targeted telemetry",
+                    ));
+                }
+            };
         let prepare_started = std::time::Instant::now();
         let prepared = if let Some(masks) = &reduced.masks {
             self.store.prepare_epoch_masked(
@@ -1400,6 +1486,22 @@ impl ResidentRun {
                 executor.numeric_trace_limit(),
             )?
         };
+        if let (Some(staged), Some(current)) = (&staged_targeting, &self.targeted) {
+            let actual = prepared
+                .rows_after()
+                .checked_sub(self.store.row_count())
+                .ok_or(TrainError::Invalid("targeted row count regression"))?;
+            if staged
+                .provenance
+                .len()
+                .checked_sub(current.checkpoint.provenance.len())
+                != Some(actual)
+            {
+                return Err(TrainError::Invalid(
+                    "targeted provenance and prepared row count differ",
+                ));
+            }
+        }
         capacity("logical rows", prepared.rows_after(), self.limits.max_rows)?;
         capacity(
             "logical slots",
@@ -1429,12 +1531,19 @@ impl ResidentRun {
         let merge_bytes = prepared.scratch_bytes();
         let commit_started = std::time::Instant::now();
         let numeric_trace = self.store.commit_traced(prepared)?;
+        if let Some(checkpoint) = staged_targeting {
+            self.targeted
+                .as_mut()
+                .expect("validated targeted state")
+                .checkpoint = checkpoint;
+        }
         let commit_micros = u64::try_from(commit_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.counters = counters;
         self.seat_passes = seat_passes;
         self.peak_worker_bytes = self.peak_worker_bytes.max(peak_scratch_bytes);
         self.card_bytes = self.card_bytes.max(card_bytes);
         Ok(EpochReport {
+            targeted: reduced.targeted,
             pruning_examples: reduced.pruning_examples,
             pruning_full_coverage: reduced.pruning_full_coverage,
             first_pass,

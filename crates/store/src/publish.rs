@@ -3,7 +3,7 @@ use std::{
     cell::Cell,
     ffi::OsStr,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -247,6 +247,64 @@ pub fn publish_run_pointer(
     lock.directory.rename(temporary_name, OsStr::new(name))?;
     lock.directory.sync()?;
     Ok(())
+}
+
+/// Persist authenticated targeting metadata before publishing its manifest.
+/// Open and rename through the pinned run directory and retain old payloads
+/// independently of generation pruning for fallback recovery.
+pub fn seal_targeted_payload(lock: &WriterLock, bytes: &[u8]) -> Result<String, CodecError> {
+    require_writer(lock)?;
+    if bytes.is_empty() || bytes.len() > (16 << 20) {
+        return Err(CodecError::Invalid("targeted payload extent"));
+    }
+    let digest = blake3::hash(bytes).to_hex().to_string();
+    let name = format!("targeted-state-{digest}.json");
+    let name = OsStr::new(&name);
+    match lock.directory.open_file(name) {
+        Ok(file) => {
+            if file.metadata()?.len() != bytes.len() as u64
+                || average_blob_identity(&file)?.digest != digest
+            {
+                return Err(CodecError::Invalid("existing targeted payload differs"));
+            }
+        }
+        Err(CodecError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            let temporary = unique_name(".targeted-state");
+            let temporary = OsStr::new(&temporary);
+            let mut file = lock.directory.create_file(temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            lock.directory
+                .rename_generation_noreplace(temporary, name)?;
+        }
+        Err(error) => return Err(error),
+    }
+    lock.directory.sync()?;
+    Ok(digest)
+}
+
+/// Read an exact bounded payload through a pinned directory and authenticate
+/// its complete bytes before deserialization.
+pub fn read_targeted_payload(run: &Path, digest: &str, size: usize) -> Result<Vec<u8>, CodecError> {
+    if blake3::Hash::from_hex(digest).is_err() || size == 0 || size > (16 << 20) {
+        return Err(CodecError::Invalid("targeted payload identity"));
+    }
+    let directory = PinnedDirectory::open(run)?;
+    let name = format!("targeted-state-{digest}.json");
+    let file = directory.open_file(OsStr::new(&name))?;
+    if file.metadata()?.len() != size as u64 {
+        return Err(CodecError::Invalid("targeted payload extent"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size + 1)
+        .map_err(|_| crate::StoreError::Allocation)?;
+    file.take(size as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() != size || blake3::hash(&bytes).to_hex().as_str() != digest {
+        return Err(CodecError::Invalid("targeted payload authentication"));
+    }
+    Ok(bytes)
 }
 
 /// Allocate a private, nonexistent staging pathname. The estimator opens it

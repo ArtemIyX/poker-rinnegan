@@ -88,12 +88,15 @@ pub enum Delivery {
 pub struct EpochOptions {
     pub delivery: Delivery,
     pub fail_chunk: Option<usize>,
+    pub cancel_chunk: Option<usize>,
     pub panic_chunk: Option<usize>,
     pub stale_chunk: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct EpochReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targeted: Option<crate::targeted::Telemetry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pruning_examples: Vec<crate::pruning::PruningExample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -455,6 +458,10 @@ impl DispatchState {
                     Delivery::Reversed => logical_chunks - 1 - claimed,
                     _ => claimed,
                 };
+                if options.cancel_chunk == Some(id) {
+                    self.cancel.store(true, Ordering::Release);
+                    return Err(TrainError::Invalid("injected epoch cancellation"));
+                }
                 if options.panic_chunk == Some(id) {
                     panic!("injected epoch worker panic");
                 }
