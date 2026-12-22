@@ -1,0 +1,100 @@
+{
+  "version": "release-qualification-v1",
+  "baseline": "45fff64c4c7fd26aeecd4cbd2e41af41eca59202",
+  "profile": "local12",
+  "seed": 17,
+  "rules": "sixmax-v1",
+  "menu": "M-small-v1",
+  "buckets": [
+    12,
+    12,
+    12
+  ],
+  "variant": "R1",
+  "regrets": "f64",
+  "inference": "f32",
+  "policy": "current-v1",
+  "workers": 16,
+  "executor": "W0",
+  "logical_chunk": 6,
+  "epoch_passes": 96,
+  "checkpoint_every_epochs": 250,
+  "keep_generations": 2,
+  "schedule_ceiling": 200000064,
+  "initial_stop": 100032,
+  "durable_boundaries": [
+    24000,
+    48000,
+    72000,
+    96000,
+    100032
+  ],
+  "scale_stops": [
+    100032,
+    1000032,
+    10000032,
+    100000032,
+    200000064
+  ],
+  "segment_max_epochs": 250,
+  "growth_margin_percent": 20,
+  "geometry": {
+    "payload_slots": 79421440,
+    "prefix_nodes": 45105152,
+    "prefix_slots": 90210304,
+    "slots_per_shard": 262400,
+    "action_layout": "occupied",
+    "certified": true,
+    "shards": 256,
+    "max_load": 0.8
+  },
+  "budgets": {
+    "trainer_internal_bytes": 42949672960,
+    "environment_bytes": 51539607552,
+    "host_guard_bytes": 3221225472,
+    "free_disk_floor_bytes": 53687091200,
+    "training_recovery_export_seconds": 14400,
+    "application_writes_bytes": 161061273600,
+    "evidence_staging_bytes": 214748364800,
+    "category_gib": {
+      "payload": 16,
+      "index": 10,
+      "history": 4,
+      "average": 2,
+      "cards": 2,
+      "workers": 2,
+      "merge": 2,
+      "other": 2
+    }
+  },
+  "archive": {
+    "trainer_sha256": "2388c919d71169dbe3673ae870c1a62be9489c10fdb80a19564d21c8977f2e37",
+    "schedule_fingerprint": "ad27c3452e2b0922151124ff1810a5f95ab133240cbf910d6d69bf6bb18c1eaf",
+    "terminal_manifest_sha256": "bb05465f800d5f26f5ae8ccfddd9b092a79dcba99d4c3576744262f61040a432",
+    "source_sha256": "50df55c54d05a4f76321b1c598efa407a77f5a697ce1b0881a5f224927a5fa2a",
+    "model_components": {
+      "centers-17e87a9c55c9abb831fc48c9f16dbcf0b7536d6c732d5cafb3dd94b4805c9477.json": "90d7541b3c5e2c6b77f6ca9080c1739c3b54852bb187fb95a520e5f704f65cdd",
+      "centers-57e8f0ec207bacf0775cd9604fab2823751de81205fb310fbb34783addc1d676.json": "91438292f8287b916a5f010354c6c631eb2d33cb0626e6f362e3589aa65e1c4d",
+      "centers-bbde169dc23d3a2f90c8ed450333cdf81eb43f348e8435efdedadd8fa4265306.json": "6cbc7f4b0c66f9dd9b0f990f88263fd008f405e5e7fca1211e943e353f282775",
+      "manifest.json": "9b7043eec5f501dd5b9892bfdd734b776f77848dd4fe4890e130af654653276c"
+    }
+  },
+  "phase23": {
+    "protocol_sha256": "c703a7189c44da9efd02f7ec9b1e8ff923968a580704abf0732dcab517e6a212",
+    "decision_sha256": "868ce12945feb9449bcde563c68c336a1c68810a4984cb0e601ccde97e84eece",
+    "completed_studies": 20,
+    "open_progression_studies": 10,
+    "primary_groups": 8192,
+    "paired_chips": -89828,
+    "promotion": "unchanged"
+  },
+  "recovery_drills": [
+    "zero-work",
+    "deterministic-continuation",
+    "corrupt-current",
+    "corrupt-newest",
+    "controlled-shutdown",
+    "both-invalid"
+  ],
+  "publication": "all applicable gates and independent detached reviewer approval"
+}
