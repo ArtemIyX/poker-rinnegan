@@ -48,6 +48,9 @@ class JobLaunchTests(unittest.TestCase):
             self.assertEqual(result["application_write_accounting"],
                              "windows-job-basic-and-io-accounting-v1")
             self.assertGreaterEqual(result["application_write_bytes"], payload_bytes, result)
+            self.assertGreaterEqual(result["job_user_cpu_seconds"], 0)
+            self.assertGreaterEqual(result["job_kernel_cpu_seconds"], 0)
+            self.assertGreaterEqual(result["job_page_faults"], 0)
 
     def test_expired_deadline_does_not_launch(self):
         with tempfile.TemporaryDirectory() as temporary:

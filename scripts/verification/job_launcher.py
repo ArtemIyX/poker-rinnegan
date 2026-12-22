@@ -171,6 +171,9 @@ def _snapshot_fields(record: _ExtendedLimitInformation,
         "application_read_bytes": int(accounting.IoInfo.ReadTransferCount),
         "application_write_bytes": int(accounting.IoInfo.WriteTransferCount),
         "application_write_accounting": "windows-job-basic-and-io-accounting-v1",
+        "job_user_cpu_seconds": int(accounting.BasicInfo.TotalUserTime) / 10_000_000,
+        "job_kernel_cpu_seconds": int(accounting.BasicInfo.TotalKernelTime) / 10_000_000,
+        "job_page_faults": int(accounting.BasicInfo.TotalPageFaultCount),
     }
 
 
@@ -277,7 +280,8 @@ def _run_windows(argv, cwd, env, stream, cap_bytes: int, receipt: dict,
             _verify_job(current, cap_bytes)
             fields = _snapshot_fields(current, api.accounting(job))
             for key in ("peak_job_memory_bytes", "peak_process_memory_bytes",
-                        "application_read_bytes", "application_write_bytes"):
+                        "application_read_bytes", "application_write_bytes",
+                        "job_user_cpu_seconds", "job_kernel_cpu_seconds", "job_page_faults"):
                 fields[key] = max(receipt[key] or 0, fields[key])
             receipt.update(fields)
             if sample_working_set:
@@ -393,6 +397,9 @@ def run_job(args, cwd, env, log_path, cap_bytes=CAP_BYTES, *,
         "application_read_bytes": None,
         "application_write_bytes": None,
         "application_write_accounting": None,
+        "job_user_cpu_seconds": None,
+        "job_kernel_cpu_seconds": None,
+        "job_page_faults": None,
         "timed_out": False,
         "stop_requested": False,
     }
