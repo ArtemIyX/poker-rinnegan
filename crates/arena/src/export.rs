@@ -324,6 +324,7 @@ impl RunningAudit {
 /// separately from the independently normalized probability distribution.
 pub fn audit(source: &Path, blueprint: &Blueprint) -> Result<AuditReceipt, BlueprintError> {
     let start = std::time::Instant::now();
+    blueprint.revalidate_envelope()?;
     let limits = blueprint.limits();
     let histogram_bytes = 4 * (HISTOGRAM_STEPS + 1) * size_of::<u64>();
     if histogram_bytes > limits.scratch_bytes / 2 {
@@ -342,7 +343,7 @@ pub fn audit(source: &Path, blueprint: &Blueprint) -> Result<AuditReceipt, Bluep
         metadata.buckets,
         source_limits(limits, histogram_bytes + 8192),
         |row| {
-            let other = blueprint.row_at(index).map_err(io::Error::other)?;
+            let other = blueprint.row_at_strict(index).map_err(io::Error::other)?;
             index += 1;
             if row.key != other.key
                 || row.actions != other.actions

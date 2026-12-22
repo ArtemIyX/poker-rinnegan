@@ -394,7 +394,7 @@ pub fn audit(blueprint: &Blueprint, samples: &[QueryReceipt]) -> Result<AuditRep
                 let row_index = nodes[sample_paths[index][i]]
                     .witness_row
                     .ok_or(LookupError::Invalid("sequential parent witness absent"))?;
-                let row = blueprint.row_at(row_index)?;
+                let row = blueprint.row_at_strict(row_index)?;
                 if !row.key.path.starts_with(&key.path[..i]) {
                     return Err(LookupError::Invalid("sequential parent witness mismatch"));
                 }

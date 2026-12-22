@@ -18,6 +18,11 @@ use rinnegan_store::policy::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::compact_index::{
+    BlockCache, CompactIndex, Index, IndexBuilder, MAX_ROW_BYTES, verify_block,
+};
+pub use crate::compact_index::{IndexLayout, ReadStatistics, ReaderMemory, ReaderOptions};
+
 pub(crate) const MAGIC: &[u8; 8] = b"RNGBPL01";
 pub(crate) const FOOTER_BYTES: u64 = 72;
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -77,15 +82,17 @@ impl Default for ReaderLimits {
 }
 
 impl ReaderLimits {
-    pub(crate) fn validate(&self) -> Result<(), BlueprintError> {
-        let row_scratch = self
-            .max_path
+    fn row_scratch(&self) -> Result<usize, BlueprintError> {
+        self.max_path
             .checked_mul(size_of::<PathEdge>() + size_of::<PublicEvent>() + 5 * size_of::<Card>())
             .and_then(|bytes| bytes.checked_add(1024))
             .and_then(|bytes| bytes.checked_mul(4))
             .and_then(|bytes| bytes.checked_add(8192))
-            .ok_or(BlueprintError::Capacity("row scratch"))?;
-        if self.max_path > 244 || self.scratch_bytes < row_scratch {
+            .ok_or(BlueprintError::Capacity("row scratch"))
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), BlueprintError> {
+        if self.max_path > 244 || self.scratch_bytes < self.row_scratch()? {
             return Err(BlueprintError::Capacity("row scratch"));
         }
         Ok(())
@@ -365,7 +372,8 @@ fn same_decision(a: &DecisionKey, b: &DecisionKey) -> bool {
 struct HashReader<R> {
     reader: R,
     hasher: blake3::Hasher,
-    row_hasher: blake3::Hasher,
+    row_bytes: [u8; MAX_ROW_BYTES],
+    row_len: usize,
     consumed: u64,
 }
 
@@ -373,7 +381,15 @@ impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.reader.read(buf)?;
         self.hasher.update(&buf[..n]);
-        self.row_hasher.update(&buf[..n]);
+        let end = self
+            .row_len
+            .checked_add(n)
+            .ok_or_else(|| io::Error::other("row buffer"))?;
+        self.row_bytes
+            .get_mut(self.row_len..end)
+            .ok_or_else(|| io::Error::other("row buffer"))?
+            .copy_from_slice(&buf[..n]);
+        self.row_len = end;
         self.consumed += n as u64;
         Ok(n)
     }
@@ -394,17 +410,56 @@ pub(crate) fn content_digest(
 }
 
 #[derive(Debug)]
-struct RowIndex {
-    offset: u64,
-    checksum: [u8; 32],
+struct ReadState {
+    file: File,
+    cache: BlockCache,
+    scratch: Vec<u8>,
+    statistics: ReadStatistics,
+}
+
+impl ReadState {
+    fn load_block(
+        &mut self,
+        digest: &str,
+        index: &CompactIndex,
+        ordinal: usize,
+    ) -> Result<(), BlueprintError> {
+        let block = &index.blocks[ordinal];
+        let length = block.length()?;
+        let bytes = self
+            .scratch
+            .get_mut(..length)
+            .ok_or(BlueprintError::Capacity("block scratch"))?;
+        if let Err(error) = self
+            .file
+            .seek(SeekFrom::Start(block.base))
+            .and_then(|_| self.file.read_exact(bytes))
+        {
+            self.cache.clear();
+            return Err(error.into());
+        }
+        self.statistics.bytes_read += length as u64;
+        self.statistics.block_checks += 1;
+        if let Err(error) = verify_block(
+            digest,
+            ordinal,
+            block,
+            index.row_end(ordinal) - block.first_row,
+            bytes,
+        ) {
+            self.cache.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 /// Keeps a bounded sorted offset/checksum index and an open, read-only handle. Payloads
 /// are read by row on demand, avoiding a retained copy of the entire policy.
 #[derive(Debug)]
 pub struct Blueprint {
-    file: Mutex<File>,
-    offsets: Vec<RowIndex>,
+    state: Mutex<ReadState>,
+    offsets: Index,
     row_end: u64,
     metadata: BlueprintMetadata,
     digest: String,
@@ -414,7 +469,16 @@ pub struct Blueprint {
 
 impl Blueprint {
     pub fn open(path: &Path, limits: ReaderLimits) -> Result<Self, BlueprintError> {
+        Self::open_with_options(path, limits, ReaderOptions::default())
+    }
+
+    pub fn open_with_options(
+        path: &Path,
+        limits: ReaderLimits,
+        options: ReaderOptions,
+    ) -> Result<Self, BlueprintError> {
         limits.validate()?;
+        options.validate()?;
         let info = std::fs::symlink_metadata(path)?;
         if !info.file_type().is_file() {
             return Err(BlueprintError::Invalid("not a regular file"));
@@ -470,24 +534,21 @@ impl Blueprint {
             return Err(BlueprintError::Capacity("row count"));
         }
         let count = usize::try_from(rows).map_err(|_| BlueprintError::Capacity("row count"))?;
-        if count
-            .checked_mul(size_of::<RowIndex>())
-            .is_none_or(|bytes| bytes > limits.index_bytes)
-        {
-            return Err(BlueprintError::Capacity("index"));
-        }
-        let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(count)
-            .map_err(|_| BlueprintError::Capacity("index"))?;
-        if offsets.capacity() * size_of::<RowIndex>() > limits.index_bytes {
-            return Err(BlueprintError::Capacity("index"));
-        }
+        let digest = content_digest(&expected_rows_hash, &metadata_hash, metadata_len);
+        let block_scratch_budget = limits.scratch_bytes - limits.row_scratch()?;
+        let mut offsets = IndexBuilder::new(
+            count,
+            options,
+            &digest,
+            limits.index_bytes,
+            block_scratch_budget,
+        )?;
         file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
         let mut reader = HashReader {
             reader: BufReader::with_capacity(8192, (&mut file).take(row_bytes)),
             hasher: blake3::Hasher::new(),
-            row_hasher: blake3::Hasher::new(),
+            row_bytes: [0; MAX_ROW_BYTES],
+            row_len: 0,
             consumed: 0,
         };
         let rules = reference_rules()?;
@@ -496,12 +557,9 @@ impl Blueprint {
         let mut slots = 0_u64;
         for _ in 0..rows {
             let offset = MAGIC.len() as u64 + reader.consumed;
-            reader.row_hasher.reset();
+            reader.row_len = 0;
             let row = read_row(&mut reader, &metadata, &limits)?;
-            offsets.push(RowIndex {
-                offset,
-                checksum: *reader.row_hasher.finalize().as_bytes(),
-            });
+            offsets.push(offset, &reader.row_bytes[..reader.row_len])?;
             if previous.as_ref().is_some_and(|prior| prior.key >= row.key) {
                 return Err(BlueprintError::Invalid("duplicate or unordered row"));
             }
@@ -530,9 +588,26 @@ impl Blueprint {
         if reader.hasher.finalize().as_bytes() != &expected_rows_hash {
             return Err(BlueprintError::Invalid("rows checksum"));
         }
-        let digest = content_digest(&expected_rows_hash, &metadata_hash, metadata_len);
+        let offsets = offsets.finish()?;
+        let scratch_size = match &offsets {
+            Index::Legacy(_) => 0,
+            Index::Compact(index) => index.max_block_bytes,
+        };
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(scratch_size)
+            .map_err(|_| BlueprintError::Capacity("block scratch"))?;
+        if scratch.capacity() > block_scratch_budget {
+            return Err(BlueprintError::Capacity("block scratch"));
+        }
+        scratch.resize(scratch_size, 0);
         Ok(Self {
-            file: Mutex::new(file),
+            state: Mutex::new(ReadState {
+                file,
+                cache: BlockCache::new(options.cache_mib),
+                scratch,
+                statistics: ReadStatistics::default(),
+            }),
             offsets,
             row_end,
             metadata,
@@ -552,13 +627,47 @@ impl Blueprint {
         &self.limits
     }
     pub fn index_bytes(&self) -> usize {
-        self.offsets.capacity() * size_of::<RowIndex>()
+        self.offsets.bytes()
     }
+    pub fn memory_usage(&self) -> Result<ReaderMemory, BlueprintError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        Ok(ReaderMemory {
+            index_bytes: self.index_bytes(),
+            cache_bytes: state.cache.bytes(),
+            scratch_bytes: state.scratch.capacity() + self.limits.row_scratch()?,
+            peak_cache_bytes: state.statistics.peak_cache_bytes,
+        })
+    }
+
+    pub fn read_statistics(&self) -> Result<ReadStatistics, BlueprintError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        Ok(state.statistics)
+    }
+
     pub fn file_bytes(&self) -> u64 {
         self.file_bytes
     }
     pub fn row_count(&self) -> usize {
         self.offsets.len()
+    }
+
+    pub(crate) fn revalidate_envelope(&self) -> Result<(), BlueprintError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        if let Err(error) = self.verify_envelope(&mut state.file) {
+            state.cache.clear();
+            return Err(error);
+        }
+        state.statistics.bytes_read += self.file_bytes - self.row_end + MAGIC.len() as u64;
+        Ok(())
     }
 
     /// Check deployment equivalence, retaining the distinct run provenance.
@@ -584,9 +693,11 @@ impl Blueprint {
         if &reference != candidate || self.row_count() != other.row_count() {
             return Err(BlueprintError::Incompatible("policy comparison metadata"));
         }
+        self.revalidate_envelope()?;
+        other.revalidate_envelope()?;
         for index in 0..self.row_count() {
-            let left = self.row_at(index)?;
-            let right = other.row_at(index)?;
+            let left = self.row_at_strict(index)?;
+            let right = other.row_at_strict(index)?;
             let (EncodedProbabilities::F32(left_bits), EncodedProbabilities::F32(right_bits)) =
                 (&left.probabilities, &right.probabilities)
             else {
@@ -608,33 +719,68 @@ impl Blueprint {
     }
 
     pub fn row_at(&self, index: usize) -> Result<BlueprintRow, BlueprintError> {
-        let entry = self
-            .offsets
-            .get(index)
-            .ok_or(BlueprintError::Invalid("row index"))?;
-        let end = self
-            .offsets
-            .get(index + 1)
-            .map(|row| row.offset)
-            .unwrap_or(self.row_end);
-        let mut file = self
-            .file
+        self.read_indexed_row(index, false)
+    }
+
+    /// Bypass the immutable verified cache and check bytes currently on the open file.
+    pub fn row_at_strict(&self, index: usize) -> Result<BlueprintRow, BlueprintError> {
+        self.read_indexed_row(index, true)
+    }
+
+    fn read_indexed_row(&self, row: usize, strict: bool) -> Result<BlueprintRow, BlueprintError> {
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
-        file.seek(SeekFrom::Start(entry.offset))?;
-        // The format v1 maximum is 244 two-byte path edges and five actions.
-        let mut bytes = [0; 1024];
-        let length = usize::try_from(end - entry.offset)
-            .map_err(|_| BlueprintError::Capacity("row buffer"))?;
-        let reader = bytes
-            .get_mut(..length)
-            .ok_or(BlueprintError::Capacity("row buffer"))?;
-        file.read_exact(reader)?;
-        if blake3::hash(reader).as_bytes() != &entry.checksum {
-            return Err(BlueprintError::Invalid("row checksum"));
+        match &self.offsets {
+            Index::Legacy(rows) => {
+                let entry = rows.get(row).ok_or(BlueprintError::Invalid("row index"))?;
+                let end = rows.get(row + 1).map_or(self.row_end, |row| row.offset);
+                state.file.seek(SeekFrom::Start(entry.offset))?;
+                let mut bytes = [0; MAX_ROW_BYTES];
+                let length = usize::try_from(end - entry.offset)
+                    .map_err(|_| BlueprintError::Capacity("row buffer"))?;
+                let reader = bytes
+                    .get_mut(..length)
+                    .ok_or(BlueprintError::Capacity("row buffer"))?;
+                state.file.read_exact(reader)?;
+                state.statistics.bytes_read += length as u64;
+                if blake3::hash(reader).as_bytes() != &entry.checksum {
+                    return Err(BlueprintError::Invalid("row checksum"));
+                }
+                drop(state);
+                self.decode_row(reader)
+            }
+            Index::Compact(index) => {
+                let ordinal = index.block_for(row)?;
+                let ReadState {
+                    cache, statistics, ..
+                } = &mut *state;
+                if !strict && let Some(bytes) = cache.get(ordinal) {
+                    statistics.cache_hits += 1;
+                    return self.decode_row(index.row_bytes(ordinal, row, bytes)?);
+                }
+                if !strict {
+                    statistics.cache_misses += 1;
+                }
+                state.load_block(&self.digest, index, ordinal)?;
+                let ReadState {
+                    cache,
+                    statistics,
+                    scratch,
+                    ..
+                } = &mut *state;
+                let bytes = &scratch[..index.blocks[ordinal].length()?];
+                let result = self.decode_row(index.row_bytes(ordinal, row, bytes)?)?;
+                if !strict {
+                    cache.insert(ordinal, bytes, statistics)?;
+                }
+                Ok(result)
+            }
         }
-        drop(file);
-        let mut reader: &[u8] = reader;
+    }
+
+    fn decode_row(&self, mut reader: &[u8]) -> Result<BlueprintRow, BlueprintError> {
         let row = read_row(&mut reader, &self.metadata, &self.limits)?;
         if !reader.is_empty() {
             return Err(BlueprintError::Invalid("row boundary"));
@@ -698,24 +844,83 @@ impl Blueprint {
         Ok(siblings)
     }
 
-    /// Scan the row section in file order independently of its offset index.
+    /// Recheck the envelope on the open file before an integrity-sensitive scan.
+    fn verify_envelope(&self, file: &mut File) -> Result<(), BlueprintError> {
+        if file.metadata()?.len() != self.file_bytes {
+            return Err(BlueprintError::Invalid("file length changed"));
+        }
+        let mut magic = [0; 8];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(BlueprintError::Invalid("file magic changed"));
+        }
+        let footer_start = self.file_bytes - FOOTER_BYTES;
+        file.seek(SeekFrom::Start(footer_start))?;
+        let mut len = [0; 8];
+        let mut rows_hash = [0; 32];
+        let mut metadata_hash = [0; 32];
+        file.read_exact(&mut len)?;
+        file.read_exact(&mut rows_hash)?;
+        file.read_exact(&mut metadata_hash)?;
+        let len = u64::from_le_bytes(len);
+        if footer_start.checked_sub(len) != Some(self.row_end)
+            || content_digest(&rows_hash, &metadata_hash, len) != self.digest
+        {
+            return Err(BlueprintError::Invalid("file footer changed"));
+        }
+        file.seek(SeekFrom::Start(self.row_end))?;
+        let mut hash = blake3::Hasher::new();
+        let mut remaining = len as usize;
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            let count = remaining.min(buffer.len());
+            file.read_exact(&mut buffer[..count])?;
+            hash.update(&buffer[..count]);
+            remaining -= count;
+        }
+        if hash.finalize().as_bytes() != &metadata_hash {
+            return Err(BlueprintError::Invalid("metadata checksum"));
+        }
+        Ok(())
+    }
+
+    /// Strict scan in file order, always bypassing cached blocks.
     pub fn scan_rows(&self, mut visit: impl FnMut(&BlueprintRow)) -> Result<(), BlueprintError> {
-        let mut file = self
-            .file
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| BlueprintError::Invalid("reader lock"))?;
+        if let Err(error) = self.verify_envelope(&mut state.file) {
+            state.cache.clear();
+            return Err(error);
+        }
+        state.statistics.bytes_read += self.file_bytes - self.row_end + MAGIC.len() as u64;
+        let Index::Legacy(rows) = &self.offsets else {
+            if let Index::Compact(index) = &self.offsets {
+                for (ordinal, block) in index.blocks.iter().enumerate() {
+                    state.load_block(&self.digest, index, ordinal)?;
+                    let bytes = &state.scratch[..block.length()?];
+                    for row in block.first_row..index.row_end(ordinal) {
+                        visit(&self.decode_row(index.row_bytes(ordinal, row, bytes)?)?);
+                    }
+                }
+            }
+            return Ok(());
+        };
         let start = MAGIC.len() as u64;
-        file.seek(SeekFrom::Start(start))?;
+        state.file.seek(SeekFrom::Start(start))?;
         let mut reader = HashReader {
-            reader: BufReader::with_capacity(8192, (&mut *file).take(self.row_end - start)),
+            reader: BufReader::with_capacity(8192, (&mut state.file).take(self.row_end - start)),
             hasher: blake3::Hasher::new(),
-            row_hasher: blake3::Hasher::new(),
+            row_bytes: [0; MAX_ROW_BYTES],
+            row_len: 0,
             consumed: 0,
         };
-        for entry in &self.offsets {
-            reader.row_hasher.reset();
+        for entry in rows {
+            reader.row_len = 0;
             let row = read_row(&mut reader, &self.metadata, &self.limits)?;
-            if reader.row_hasher.finalize().as_bytes() != &entry.checksum {
+            if blake3::hash(&reader.row_bytes[..reader.row_len]).as_bytes() != &entry.checksum {
                 return Err(BlueprintError::Invalid("sequential row checksum"));
             }
             visit(&row);
@@ -723,6 +928,7 @@ impl Blueprint {
         if reader.consumed != self.row_end - start || reader.read(&mut [0])? != 0 {
             return Err(BlueprintError::Invalid("sequential row boundary"));
         }
+        state.statistics.bytes_read += self.row_end - start;
         Ok(())
     }
 

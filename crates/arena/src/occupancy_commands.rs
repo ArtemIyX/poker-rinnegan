@@ -646,6 +646,7 @@ pub(crate) fn diagnostics(args: &DiagnosticArgs) -> Result<(), Box<dyn Error>> {
         "first_absent_by_query": summary.first_absent_by_query,
         "row_count": blueprint.row_count(), "artifact_bytes": blueprint.file_bytes(),
         "index_bytes": blueprint.index_bytes(), "model_bytes": environment.model.model_bytes(),
+        "reader_memory": blueprint.memory_usage()?, "reader_statistics": blueprint.read_statistics()?,
         "query_scratch_bytes": summary.max_scratch, "analysis_reserved_bytes": 3 * progression::ANALYSIS_BYTES,
         "aggregate_limit_bytes": progression::ARENA_BYTES, "audit_sample_bytes": summary.samples.bytes,
         "prefix_audit": report, "prefix_audit_seconds": audit_seconds,

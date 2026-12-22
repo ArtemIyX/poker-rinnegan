@@ -446,6 +446,7 @@ pub fn report_coverage(
                     report.exact_probe_keys.push((index, key));
                 }
             }
+            Err(error @ LookupError::Blueprint(_)) => return Err(error),
             Err(error) if !matches!(error, LookupError::OffTree(_)) => {
                 report.invalid_probes.push((index, error.to_string()))
             }

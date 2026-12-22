@@ -48,6 +48,9 @@ pub(crate) struct DiagnosticArgs {
     format: Format,
     #[arg(long)]
     output: PathBuf,
+    /// Collect bounded latency samples for full diagnostic queries.
+    #[arg(long)]
+    measure_latency: bool,
 }
 
 #[derive(Args)]
@@ -97,6 +100,9 @@ pub(crate) fn corpus(args: &CorpusArgs) -> Result<(), Box<dyn Error>> {
     }))
 }
 
+const MAX_LATENCY_SAMPLES: usize = 100_000;
+const LATENCY_RESERVE: usize = MAX_LATENCY_SAMPLES * size_of::<u64>();
+
 #[derive(Default)]
 struct Summary {
     total: Counts,
@@ -112,12 +118,16 @@ struct Summary {
     prefix_audit: PrefixAudit,
     max_scratch: usize,
     lookup_elapsed: Duration,
+    lookup_latencies: Option<Vec<u64>>,
     corpus_hasher: blake3::Hasher,
 }
 
 impl Summary {
-    fn new() -> Self {
-        let mut summary = Self::default();
+    fn new(measure_latency: bool) -> Self {
+        let mut summary = Self {
+            lookup_latencies: measure_latency.then(|| Vec::with_capacity(MAX_LATENCY_SAMPLES)),
+            ..Self::default()
+        };
         summary.corpus_hasher.update(b"[");
         summary
     }
@@ -148,7 +158,14 @@ impl Summary {
             stratum,
             achieved,
         )?;
-        self.lookup_elapsed += start.elapsed();
+        let elapsed = start.elapsed();
+        self.lookup_elapsed += elapsed;
+        if let Some(samples) = &mut self.lookup_latencies {
+            if samples.len() == MAX_LATENCY_SAMPLES {
+                return Err("diagnostic latency sample limit exceeded".into());
+            }
+            samples.push(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
+        }
         self.max_scratch = self.max_scratch.max(
             environment
                 .blueprint
@@ -187,6 +204,13 @@ pub(crate) struct DiagnosticEnvironment {
 
 impl DiagnosticEnvironment {
     pub(crate) fn load(environment: &super::Environment) -> Result<Self, Box<dyn Error>> {
+        Self::load_with_reserve(environment, 0)
+    }
+
+    fn load_with_reserve(
+        environment: &super::Environment,
+        extra: usize,
+    ) -> Result<Self, Box<dyn Error>> {
         // Reserve headroom for line decoding, analysis, and application overhead.
         // Existing inference limits can be tightened by callers.
         let mut open = environment.open.clone();
@@ -196,7 +220,9 @@ impl DiagnosticEnvironment {
         if index
             .checked_add(card)
             .and_then(|n| n.checked_add(scratch))
+            .and_then(|n| n.checked_add(open.cache_mib.checked_mul(1024 * 1024)?))
             .and_then(|n| n.checked_add(3 * ANALYSIS_BYTES))
+            .and_then(|n| n.checked_add(extra))
             .is_none_or(|n| n > ARENA_BYTES)
         {
             return Err("diagnostic aggregate arena byte limit".into());
@@ -278,12 +304,17 @@ fn street_seat_report(counts: &[[Counts; 6]; 4]) -> [[serde_json::Value; 6]; 4] 
 
 pub(crate) fn diagnostics(args: &DiagnosticArgs) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
-    let environment = DiagnosticEnvironment::load(&args.environment)?;
+    let latency_reserve = if args.measure_latency {
+        LATENCY_RESERVE
+    } else {
+        0
+    };
+    let environment = DiagnosticEnvironment::load_with_reserve(&args.environment, latency_reserve)?;
     let startup_seconds = start.elapsed().as_secs_f64();
     let mut staged = stage(&args.output)?;
     let mut output = BufWriter::new(staged.as_file_mut());
     line(&mut output, &Binding::new(&environment.blueprint))?;
-    let mut summary = Summary::new();
+    let mut summary = Summary::new(args.measure_latency);
     let start = Instant::now();
     match args.format {
         Format::Phase22 => {
@@ -344,6 +375,16 @@ pub(crate) fn diagnostics(args: &DiagnosticArgs) -> Result<(), Box<dyn Error>> {
     let coverage_seconds = start.elapsed().as_secs_f64();
     let audit_start = Instant::now();
     let audited_queries = summary.prefix_audit.validate(&environment.blueprint)?;
+    let latency = summary.lookup_latencies.as_mut().map(|samples| {
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+        serde_json::json!({
+            "queries": samples.len(),
+            "elapsed_seconds": summary.lookup_elapsed.as_secs_f64(),
+            "queries_per_second": samples.len() as f64 / summary.lookup_elapsed.as_secs_f64(),
+            "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99),
+        })
+    });
     let distinct_key_bytes = summary.distinct.allocated_bytes();
     let distinct_keys = summary.distinct.finish()?;
     output.flush()?;
@@ -357,9 +398,12 @@ pub(crate) fn diagnostics(args: &DiagnosticArgs) -> Result<(), Box<dyn Error>> {
         "artifact_bytes": environment.blueprint.file_bytes(),
         "row_count": environment.blueprint.row_count(),
         "index_bytes": environment.blueprint.index_bytes(),
+        "reader_memory": environment.blueprint.memory_usage()?,
+        "reader_statistics": environment.blueprint.read_statistics()?,
         "model_bytes": environment.model.model_bytes(),
         "query_scratch_bytes": summary.max_scratch,
-        "analysis_reserved_bytes": 3 * ANALYSIS_BYTES,
+        "analysis_reserved_bytes": 3 * ANALYSIS_BYTES + latency_reserve,
+        "lookup_latency": latency,
         "distinct_key_bytes": distinct_key_bytes,
         "distinct_keys": distinct_keys,
         "variant": environment.blueprint.metadata().variant,

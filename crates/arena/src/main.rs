@@ -9,13 +9,14 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rinnegan_abstraction::artifact::{ArtifactSpec, VerifiedArtifact};
 use rinnegan_arena::{
-    codec::{Blueprint, Encoding, ReaderLimits},
+    codec::{Blueprint, Encoding, IndexLayout, ReaderLimits, ReaderOptions},
     export::{ExportOptions, audit, export},
     lookup::{VisibleQuery, benchmark, generate_corpus, play_detached, report_coverage},
 };
 use rinnegan_game::{RawRules, ValidatedRules};
 use serde::Serialize;
 
+mod compact_benchmark;
 mod coverage_commands;
 mod occupancy_commands;
 mod paired_commands;
@@ -42,6 +43,25 @@ impl From<WireEncoding> for Encoding {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum WireIndexLayout {
+    Legacy,
+    SharedChecksum,
+    Relative32,
+    Relative16,
+}
+
+impl From<WireIndexLayout> for IndexLayout {
+    fn from(value: WireIndexLayout) -> Self {
+        match value {
+            WireIndexLayout::Legacy => Self::Legacy,
+            WireIndexLayout::SharedChecksum => Self::SharedChecksum,
+            WireIndexLayout::Relative32 => Self::Relative32,
+            WireIndexLayout::Relative16 => Self::Relative16,
+        }
+    }
+}
+
 #[derive(Args, Clone)]
 struct OpenArgs {
     #[arg(long)]
@@ -56,6 +76,12 @@ struct OpenArgs {
     card_model_bytes: Option<usize>,
     #[arg(long)]
     scratch_bytes: Option<usize>,
+    #[arg(long, value_enum, default_value = "legacy")]
+    index_layout: WireIndexLayout,
+    #[arg(long, default_value_t = 64)]
+    block_rows: usize,
+    #[arg(long, default_value_t = 0)]
+    cache_mib: usize,
 }
 
 impl OpenArgs {
@@ -76,7 +102,15 @@ impl OpenArgs {
         if let Some(value) = self.scratch_bytes {
             limits.scratch_bytes = value;
         }
-        Ok(Blueprint::open(&self.blueprint, limits)?)
+        Ok(Blueprint::open_with_options(
+            &self.blueprint,
+            limits,
+            ReaderOptions {
+                layout: self.index_layout.into(),
+                block_rows: self.block_rows,
+                cache_mib: self.cache_mib,
+            },
+        )?)
     }
 }
 
@@ -155,6 +189,12 @@ enum Command {
         buffer_bytes: usize,
     },
     Inspect(OpenArgs),
+    CompactIndexBenchmark {
+        #[command(flatten)]
+        open: OpenArgs,
+        #[arg(long, default_value_t = 10000)]
+        queries: usize,
+    },
     /// Check every key, ordered action and raw f32 probability bit.
     ComparePolicy {
         #[command(flatten)]
@@ -278,6 +318,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 buffer_bytes,
             },
         )?),
+        Command::CompactIndexBenchmark { open, queries } => {
+            let started = Instant::now();
+            let b = open.open()?;
+            emit(&compact_benchmark::benchmark(
+                &b,
+                started.elapsed(),
+                queries,
+            )?)
+        }
         Command::Inspect(open) => {
             let start = Instant::now();
             let blueprint = open.open()?;
@@ -286,6 +335,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "digest": blueprint.digest(),
                 "index_bytes": blueprint.index_bytes(),
                 "startup_nanos": start.elapsed().as_nanos(),
+                "reader_memory": blueprint.memory_usage()?,
             }))
         }
         Command::ComparePolicy { open, reference } => {
@@ -353,6 +403,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 "index_bytes": blueprint.index_bytes(),
                 "model_bytes": model.model_bytes(),
                 "card_scratch_bytes": model.scratch_bytes(),
+                "reader_memory": blueprint.memory_usage()?,
+                "reader_statistics": blueprint.read_statistics()?,
                 "report": report,
             }))
         }

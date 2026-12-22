@@ -363,6 +363,89 @@ fn occupancy_exact_attribution() {
 }
 
 #[test]
+fn occupancy_parity() {
+    use rinnegan_arena::{
+        IndexLayout, ReaderOptions,
+        branch_occupancy::{audit, diagnose},
+        coverage_progression::CorpusStratum,
+        probes::PotCategory,
+    };
+
+    let fixture = Fixture::with_descendant(true);
+    let path = fixture.directory.path().join("compact-parity");
+    fixture.export(&path);
+    let corpus = generate_corpus(&fixture.rules, 1722, 1).unwrap();
+    let queries = [
+        &fixture.known,
+        &fixture.undefined,
+        &fixture.absent,
+        &fixture.new_history,
+        &corpus[3],
+        corpus
+            .iter()
+            .find(|query| query.street == Street::River)
+            .unwrap(),
+    ];
+    let receipts = |blueprint: &Blueprint| {
+        queries
+            .iter()
+            .enumerate()
+            .map(|(index, query)| {
+                diagnose(
+                    blueprint,
+                    &fixture.rules,
+                    &fixture.model,
+                    query,
+                    index,
+                    CorpusStratum::PassiveCheckDown,
+                    PotCategory::Limped,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let legacy = Blueprint::open(&path, ReaderLimits::default()).unwrap();
+    let expected = receipts(&legacy);
+    let expected_audit = serde_json::to_value(audit(&legacy, &expected).unwrap()).unwrap();
+    for layout in [
+        IndexLayout::SharedChecksum,
+        IndexLayout::Relative32,
+        IndexLayout::Relative16,
+    ] {
+        for block_rows in [64, 256] {
+            for cache_mib in [0, 4, 16] {
+                let reader = Blueprint::open_with_options(
+                    &path,
+                    ReaderLimits::default(),
+                    ReaderOptions {
+                        layout,
+                        block_rows,
+                        cache_mib,
+                    },
+                )
+                .unwrap();
+                let actual = receipts(&reader);
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    serde_json::to_value(audit(&reader, &actual).unwrap()).unwrap(),
+                    expected_audit
+                );
+                for query in &queries {
+                    assert_eq!(
+                        reader
+                            .lookup(query, &fixture.rules, &fixture.model)
+                            .unwrap(),
+                        legacy
+                            .lookup(query, &fixture.rules, &fixture.model)
+                            .unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn occupancy_root_and_holdout_streams() {
     use rinnegan_arena::{
         branch_occupancy::{Batch, audit, diagnose},
