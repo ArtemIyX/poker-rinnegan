@@ -17,6 +17,7 @@ use crate::{
     DecisionKey, RunIdentity, RunLimits, TrainError, adapter,
     epoch::{CHUNK_BYTES, CHUNK_PASSES, TRAVERSAL_BYTES},
     map,
+    pruning::{self, FullTraceCoverage, PruningEpoch, PruningExample, PruningReason},
     resident::{action_token, capacity, to_key},
     serial::{self, ChoiceTraceBuffer, FrozenRows, RunCounters},
 };
@@ -62,6 +63,7 @@ pub(crate) struct Visit {
     pub street: u8,
     pub bucket: u16,
     pub width: usize,
+    pub mask: u8,
     pub actions: [ActionToken; MAX_WIDTH],
     pub deltas: [f64; MAX_WIDTH],
 }
@@ -74,6 +76,8 @@ pub(crate) struct Chunk {
     pub choice_trace: Option<Box<ChoiceTraceBuffer>>,
     pub prefixes: Vec<Prefix>,
     pub visits: Vec<Visit>,
+    pub pruning_examples: Vec<PruningExample>,
+    pub pruning_full_coverage: [Option<FullTraceCoverage>; CHUNK_PASSES],
     pub counters: RunCounters,
     pub probes: ProbeStats,
     pub scratch: usize,
@@ -93,6 +97,8 @@ impl Chunk {
             choice_trace: None,
             prefixes: Vec::new(),
             visits: Vec::new(),
+            pruning_examples: Vec::new(),
+            pruning_full_coverage: [None; CHUNK_PASSES],
             counters: RunCounters::default(),
             probes: ProbeStats::default(),
             scratch: 0,
@@ -107,6 +113,12 @@ impl Chunk {
         size_of::<Self>()
             + self.prefixes.capacity() * size_of::<Prefix>()
             + self.visits.capacity() * size_of::<Visit>()
+            + self.pruning_examples.capacity() * size_of::<PruningExample>()
+            + self
+                .pruning_examples
+                .iter()
+                .map(|sample| sample.key.path.capacity() * size_of::<crate::PathEdge>())
+                .sum::<usize>()
             + self.choice_trace.as_ref().map_or(0, |trace| trace.bytes())
     }
 
@@ -183,6 +195,7 @@ pub(crate) struct Inputs<'a> {
     pub first_pass: u64,
     pub epoch_passes: u64,
     pub buckets: [u16; 3],
+    pub pruning: Option<PruningEpoch>,
 }
 
 pub(crate) fn run_chunk(
@@ -227,7 +240,13 @@ pub(crate) fn run_chunk(
                     .min(CHUNK_BYTES.saturating_sub(other)),
             )?;
         }
-        let draft = serial::walk_pass(
+        let pruning = if let Some(epoch) = &inputs.pruning {
+            Some((epoch.config, epoch.decision(pass)?))
+        } else {
+            None
+        };
+        let collect_examples = pruning.is_some() && inputs.choice_trace_limit != 0;
+        let draft = serial::walk_pass_with_pruning(
             &reader,
             inputs.identity,
             limits,
@@ -238,6 +257,8 @@ pub(crate) fn run_chunk(
             false,
             inputs.buckets,
             chunk.choice_trace.as_deref_mut(),
+            pruning,
+            collect_examples,
         )?;
         // Conversion replays one bounded path and one fixed action layout at a time.
         let scratch = draft
@@ -253,6 +274,66 @@ pub(crate) fn run_chunk(
         chunk.lookup_micros = chunk.lookup_micros.saturating_add(draft.lookup_micros);
         #[cfg(feature = "worker-software-profile")]
         let conversion_started = software_profile::start();
+        let mut coverage = draft.pruning_full_coverage;
+        if let Some(coverage) = &mut coverage {
+            coverage.recorded = 0;
+        }
+        let mut full_records = chunk
+            .pruning_examples
+            .iter()
+            .filter(|sample| sample.reason == PruningReason::FullPass)
+            .count();
+        for sample in draft.pruning_examples {
+            let full = sample.reason == PruningReason::FullPass;
+            if full {
+                if full_records >= pruning::FULL_TRACE_ACTION_LIMIT {
+                    continue;
+                }
+            } else if chunk
+                .pruning_examples
+                .iter()
+                .filter(|prior| {
+                    prior.reason != PruningReason::FullPass && prior.skipped == sample.skipped
+                })
+                .count()
+                >= 2
+            {
+                continue;
+            }
+            let extra = size_of::<PruningExample>()
+                + sample.key.path.capacity() * size_of::<crate::PathEdge>();
+            // A diagnostic record can be censored rather than exceeding the
+            // worker output grant. Coverage reports how much of each full pass
+            // was actually retained, even if a chunk fills up.
+            if chunk
+                .bytes()
+                .checked_add(extra)
+                .ok_or(TrainError::Limit("pruning samples"))?
+                > CHUNK_BYTES
+            {
+                continue;
+            }
+            chunk
+                .pruning_examples
+                .try_reserve_exact(1)
+                .map_err(|_| TrainError::Limit("pruning samples"))?;
+            chunk.pruning_examples.push(sample);
+            capacity("chunk pruning samples", chunk.bytes(), CHUNK_BYTES)?;
+            if full {
+                full_records += 1;
+                let coverage = coverage
+                    .as_mut()
+                    .ok_or(TrainError::Invalid("missing full pass coverage"))?;
+                coverage.recorded = coverage
+                    .recorded
+                    .checked_add(1)
+                    .ok_or(TrainError::Numeric("full trace records"))?;
+            }
+        }
+        chunk.pruning_full_coverage[offset] = coverage;
+        if pruning.is_some() && draft.masks.len() != draft.updates.len() {
+            return Err(TrainError::Invalid("incomplete pruning masks"));
+        }
         for (ordinal, update) in draft.updates.into_iter().enumerate() {
             adapter::validate_key_and_actions_with_buckets(
                 &update.key,
@@ -277,6 +358,11 @@ pub(crate) fn run_chunk(
                 street: map::street_index(update.key.street) as u8,
                 bucket: key.bucket,
                 width,
+                mask: draft
+                    .masks
+                    .get(ordinal)
+                    .copied()
+                    .unwrap_or_else(|| pruning::full_mask(width)),
                 actions,
                 deltas,
             })?;

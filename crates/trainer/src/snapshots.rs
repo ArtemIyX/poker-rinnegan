@@ -417,7 +417,7 @@ pub fn write_snapshot(
     disk_budget: u64,
     scratch_budget: usize,
 ) -> Result<SnapshotMeta, TrainError> {
-    if !run.is_r1() || run.regret_format() != RegretFormat::F64 {
+    if !run.is_r1() || !run.learning_variant().is_r1() || run.regret_format() != RegretFormat::F64 {
         return Err(TrainError::Invalid("snapshots require f64 R1"));
     }
     let required = run

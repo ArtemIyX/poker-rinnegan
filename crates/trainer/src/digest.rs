@@ -229,6 +229,43 @@ pub(crate) fn write_counters(
     Ok(())
 }
 
+pub(crate) fn write_pruning_counters(
+    writer: &mut impl Write,
+    counters: &RunCounters,
+) -> Result<(), CodecError> {
+    for row in &counters.streets {
+        let p = row.pruning;
+        for value in [
+            p.eligible,
+            p.skipped,
+            p.evaluated,
+            p.full_evaluated,
+            p.protected_unseen,
+            p.protected_uniform,
+            p.protected_river,
+            p.protected_mass,
+            p.protected_threshold,
+            p.protected_terminal,
+            p.protected_uncertain,
+        ] {
+            write_u64(writer, value)?;
+        }
+    }
+    let p = counters.pruning_passes;
+    for counts in [
+        p.warmup,
+        p.forced,
+        p.random_only,
+        p.selective,
+        p.forced_random_overlap,
+    ] {
+        for value in counts {
+            write_u64(writer, value)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read_counters(reader: &mut impl Read) -> Result<RunCounters, CodecError> {
     let mut streets = [StreetCounters::default(); 4];
     for row in &mut streets {
@@ -240,6 +277,7 @@ pub(crate) fn read_counters(reader: &mut impl Read) -> Result<RunCounters, Codec
             assignments: read_u64(reader)?,
             action_slots: read_u64(reader)?,
             new_rows: read_u64(reader)?,
+            ..StreetCounters::default()
         };
     }
     Ok(RunCounters {
@@ -247,6 +285,7 @@ pub(crate) fn read_counters(reader: &mut impl Read) -> Result<RunCounters, Codec
         terminals: read_u64(reader)?,
         reveals: read_u64(reader)?,
         showdowns: read_u64(reader)?,
+        ..RunCounters::default()
     })
 }
 
@@ -289,6 +328,20 @@ impl LogicalHasher {
     pub(crate) fn new_r1() -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"rinnegan-resident-r1-logical-v1\0");
+        Self(hasher)
+    }
+
+    pub(crate) fn new_variant(contract: &str) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rinnegan-resident-variant-logical-v1\0");
+        hasher.update(&(contract.len() as u64).to_le_bytes());
+        hasher.update(contract.as_bytes());
+        Self(hasher)
+    }
+
+    pub(crate) fn new_semantic() -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rinnegan-resident-semantic-v1\0");
         Self(hasher)
     }
 

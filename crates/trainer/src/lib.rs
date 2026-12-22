@@ -11,6 +11,7 @@ pub mod epoch;
 pub mod map;
 pub mod micro_io;
 pub mod policy;
+pub mod pruning;
 mod reduce;
 pub mod resident;
 pub mod serial;
@@ -18,6 +19,7 @@ pub mod simulate;
 pub mod snapshots;
 #[cfg(feature = "worker-software-profile")]
 mod software_profile;
+pub mod variant;
 mod worker;
 
 pub use map::{DecisionKey, PathEdge, Row, RunLimits};

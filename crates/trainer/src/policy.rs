@@ -36,6 +36,8 @@ const MAGIC: &[u8; 8] = b"RNGPOL01";
 const INTEGER_MAGIC: &[u8; 8] = b"RNGPOL02";
 const F32_STORAGE_MAGIC: &[u8; 8] = b"RNGPOL03";
 const AVERAGED_MAGIC: &[u8; 8] = b"RNGPOL04";
+const R2_STORAGE_MAGIC: &[u8; 8] = b"RNGPOL05";
+const R2_STORAGE_PROVENANCE: &[u8] = b"f64-le/lazy-linear-k-over-t-v1/adjacent-pair-v1";
 const AVERAGED_CONTRACT: &[u8] = b"average-export-v1/f32-le/exact-public-path-v1/BTN-SB-BB-UTG-HJ-CO/uniform-unseen-and-undefined-v1";
 pub const CURRENT_POLICY_ID: &str = "current-v1";
 pub const PREFLOP_POLICY_ID: &str = "pf-sampled-v1";
@@ -536,7 +538,8 @@ pub fn export_averaged_resident_policy(
     average_budget: usize,
 ) -> Result<PolicyReceipt, PolicyError> {
     provenance.validate(run.next_pass())?;
-    if run.regret_format() != RegretFormat::F64
+    if !run.learning_variant().is_r1()
+        || run.regret_format() != RegretFormat::F64
         || preflop.is_some() != provenance.mode.has_preflop()
         || postflop.is_some() != provenance.mode.has_postflop()
     {
@@ -775,6 +778,11 @@ pub(crate) fn write_policy_header(
         RegretFormat::F64 => {
             writer.write_all(MAGIC)?;
             writer.write_all(CONTRACT)?;
+        }
+        RegretFormat::DiscountedF64 => {
+            writer.write_all(R2_STORAGE_MAGIC)?;
+            writer.write_all(CONTRACT)?;
+            writer.write_all(R2_STORAGE_PROVENANCE)?;
         }
         RegretFormat::F32 => {
             writer.write_all(F32_STORAGE_MAGIC)?;
@@ -1064,7 +1072,11 @@ fn decode_policy_stream(
             return Err(PolicyError::Incompatible("average policy convention"));
         }
     } else {
-        if &magic != MAGIC && &magic != INTEGER_MAGIC && &magic != F32_STORAGE_MAGIC {
+        if &magic != MAGIC
+            && &magic != INTEGER_MAGIC
+            && &magic != F32_STORAGE_MAGIC
+            && &magic != R2_STORAGE_MAGIC
+        {
             return Err(PolicyError::Invalid("policy file kind or version"));
         }
         let mut contract = [0; CONTRACT.len()];
@@ -1091,6 +1103,13 @@ fn decode_policy_stream(
             return Err(PolicyError::Incompatible("f32 storage provenance"));
         }
         RegretFormat::F32
+    } else if &magic == R2_STORAGE_MAGIC {
+        let mut provenance = [0; R2_STORAGE_PROVENANCE.len()];
+        reader.read_exact(&mut provenance)?;
+        if provenance != R2_STORAGE_PROVENANCE {
+            return Err(PolicyError::Incompatible("R2 storage provenance"));
+        }
+        RegretFormat::DiscountedF64
     } else {
         RegretFormat::F64
     };

@@ -18,7 +18,9 @@ use crate::{
     digest::{self, LogicalHasher},
     epoch::{self, EpochExecutor, EpochOptions, EpochReport, WorkerVariant},
     micro_io::CodecError,
-    reduce, worker,
+    reduce,
+    variant::{LearningVariant, contract_for_variant},
+    worker,
 };
 
 const CHECKPOINT_CONTRACT: &str = "resident-r0-v1/external-sampling/current-v1/f64-le/no-pruning/1-worker/1-pass-chunk/1-pass-epoch/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0";
@@ -56,6 +58,8 @@ struct CheckpointState {
     reduction_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     regret_format: Option<RegretFormat>,
+    #[serde(default, skip_serializing_if = "LearningVariant::is_r1")]
+    variant: LearningVariant,
 }
 
 impl CheckpointState {
@@ -84,13 +88,14 @@ impl CheckpointState {
                 if format == RegretFormat::F64
                     && state.epoch_passes.is_none()
                     && state.logical_chunk.is_none()
-                    && state.reduction_version.is_none() =>
+                    && state.reduction_version.is_none()
+                    && state.variant.is_r1() =>
             {
                 1
             }
             contract
                 if state.epoch_passes.is_some_and(|passes| {
-                    epoch::contract_for_format(passes, format)
+                    contract_for_variant(passes, format, state.variant)
                         .is_ok_and(|expected| expected == contract)
                         && identity.stop_after_passes.is_multiple_of(passes)
                 }) && state.logical_chunk == Some(epoch::CHUNK_PASSES)
@@ -108,7 +113,36 @@ impl CheckpointState {
                 "checkpoint committed epoch or generation",
             ));
         }
+        if state.variant == LearningVariant::R2
+            && identity.stop_after_passes / epoch_passes > u64::from(u32::MAX)
+        {
+            return Err(TrainError::Invalid("R2 epoch timestamp horizon"));
+        }
         state.progress().validate_boundary()?;
+        if let Some(config) = state.variant.pruning() {
+            // Complete frozen epochs give every seat exactly one visit during
+            // each forced six-pass block and sixteen during a warmup epoch.
+            let expected_warmup =
+                state.committed_epoch.min(config.warmup_epochs) * (epoch_passes / 6);
+            let expected_forced = state.committed_epoch.saturating_sub(config.warmup_epochs)
+                / config.forced_interval_epochs;
+            if state.counters.pruning_passes.warmup != [expected_warmup; 6]
+                || state.counters.pruning_passes.forced != [expected_forced; 6]
+                || (state.next_pass != 0 && state.counters.pruning_passes.is_zero())
+            {
+                return Err(TrainError::Invalid("checkpoint pruning schedule counters"));
+            }
+        } else if !state.counters.pruning_passes.is_zero()
+            || state
+                .counters
+                .streets
+                .iter()
+                .any(|street| !street.pruning.is_zero())
+        {
+            return Err(TrainError::Invalid(
+                "pruning counters on unpruned checkpoint",
+            ));
+        }
         Ok(state)
     }
 
@@ -285,6 +319,10 @@ pub struct NumericPolicyRow<'a> {
     pub regret_format: RegretFormat,
     pub raw_regret_bits: Vec<u64>,
     pub probability_bits: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_materialized_epoch: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_regret_bits: Option<Vec<u64>>,
 }
 
 pub struct ResidentRun {
@@ -298,6 +336,7 @@ pub struct ResidentRun {
     peak_worker_bytes: usize,
     card_bytes: usize,
     epoch_passes: u64,
+    variant: LearningVariant,
 }
 
 // The embedded prefix and shard metadata belongs to the history and index
@@ -353,6 +392,7 @@ impl ResidentRun {
             peak_worker_bytes: 0,
             card_bytes: 0,
             epoch_passes: 1,
+            variant: LearningVariant::R1,
         })
     }
 
@@ -398,7 +438,32 @@ impl ResidentRun {
         buckets: [u16; 3],
         format: RegretFormat,
     ) -> Result<Self, TrainError> {
-        epoch::contract_for_format(epoch_passes, format)?;
+        Self::new_r1_with_profile_format_and_variant(
+            identity,
+            limits,
+            resident_limits,
+            epoch_passes,
+            buckets,
+            format,
+            LearningVariant::R1,
+        )
+    }
+
+    pub fn new_r1_with_profile_format_and_variant(
+        identity: RunIdentity,
+        limits: RunLimits,
+        resident_limits: ResidentLimits,
+        epoch_passes: u64,
+        buckets: [u16; 3],
+        format: RegretFormat,
+        variant: LearningVariant,
+    ) -> Result<Self, TrainError> {
+        variant.validate(epoch_passes, format)?;
+        if variant == LearningVariant::R2
+            && identity.stop_after_passes / epoch_passes > u64::from(u32::MAX)
+        {
+            return Err(TrainError::Invalid("R2 epoch timestamp horizon"));
+        }
         if !identity.stop_after_passes.is_multiple_of(epoch_passes)
             || limits.scratch_bytes > epoch::TRAVERSAL_BYTES
         {
@@ -408,13 +473,20 @@ impl ResidentRun {
         let mut run =
             Self::new_with_namespace(identity, limits, resident_limits, namespace, format)?;
         run.epoch_passes = epoch_passes;
+        run.variant = variant;
         Ok(run)
+    }
+
+    pub fn learning_variant(&self) -> LearningVariant {
+        self.variant
     }
 
     pub fn regret_format(&self) -> RegretFormat {
         self.store.regret_format()
     }
 
+    /// The historical R1 API identifies the frozen-epoch execution family.
+    /// Use learning_variant() when distinguishing R1, R2 and R3 semantics.
     pub fn is_r1(&self) -> bool {
         self.epoch_passes != 1
     }
@@ -493,6 +565,7 @@ impl ResidentRun {
             peak_worker_bytes: 0,
             card_bytes: 0,
             epoch_passes: 1,
+            variant: LearningVariant::R1,
         })
     }
 
@@ -517,11 +590,10 @@ impl ResidentRun {
         self.admit_checkpoint_scratch()?;
         let state = CheckpointState {
             contract: if self.is_r1() {
-                epoch::contract_for_format(self.epoch_passes, self.regret_format())?
+                contract_for_variant(self.epoch_passes, self.regret_format(), self.variant)?
             } else {
-                CHECKPOINT_CONTRACT
-            }
-            .to_owned(),
+                CHECKPOINT_CONTRACT.to_owned()
+            },
             averaging: false,
             snapshots: [],
             identity: self.identity,
@@ -534,6 +606,7 @@ impl ResidentRun {
             epoch_passes: self.is_r1().then_some(self.epoch_passes),
             logical_chunk: self.is_r1().then_some(epoch::CHUNK_PASSES),
             reduction_version: self.is_r1().then_some(1),
+            variant: self.variant,
             regret_format: match self.regret_format() {
                 RegretFormat::F64 => None,
                 compact => Some(compact),
@@ -562,7 +635,26 @@ impl ResidentRun {
         limits: RunLimits,
         format: RegretFormat,
     ) -> Result<(), TrainError> {
-        CheckpointState::decode(metadata, identity, limits, format)?;
+        Self::validate_checkpoint_metadata_with_variant(
+            metadata,
+            identity,
+            limits,
+            format,
+            LearningVariant::R1,
+        )
+    }
+
+    pub fn validate_checkpoint_metadata_with_variant(
+        metadata: &Value,
+        identity: RunIdentity,
+        limits: RunLimits,
+        format: RegretFormat,
+        variant: LearningVariant,
+    ) -> Result<(), TrainError> {
+        let state = CheckpointState::decode(metadata, identity, limits, format)?;
+        if state.variant != variant {
+            return Err(TrainError::Invalid("checkpoint learning variant"));
+        }
         Ok(())
     }
 
@@ -652,6 +744,7 @@ impl ResidentRun {
             peak_worker_bytes: 0,
             card_bytes: 0,
             epoch_passes: state.epoch_passes.unwrap_or(1),
+            variant: state.variant,
         };
         let (actual_digest, timings) = run.digest_with_validation(Some(rules))?;
         if actual_digest != logical_digest {
@@ -677,6 +770,8 @@ impl ResidentRun {
         let state =
             CheckpointState::decode(source_metadata, source_identity, limits, RegretFormat::F64)?;
         if state.epoch_passes.is_none()
+            || !state.variant.is_r1()
+            || store.regret_format() == RegretFormat::DiscountedF64
             || source_identity.experiment == diagnostic_identity.experiment
             || (RunIdentity {
                 experiment: diagnostic_identity.experiment,
@@ -709,6 +804,7 @@ impl ResidentRun {
             peak_worker_bytes: 0,
             card_bytes: 0,
             epoch_passes: state.epoch_passes.expect("validated R1 schedule"),
+            variant: LearningVariant::R1,
         };
         run.digest_with_validation(Some(rules))?;
         Ok(run)
@@ -764,7 +860,9 @@ impl ResidentRun {
         self.visit_typed_rows(|key, actions, regrets| {
             let probabilities = serial::regret_policy(regrets)?;
             let raw_regret_bits = match regrets {
-                RegretView::F64(values) => values.iter().map(|value| value.to_bits()).collect(),
+                RegretView::F64(values) | RegretView::DiscountedF64 { values, .. } => {
+                    values.iter().map(|value| value.to_bits()).collect()
+                }
                 RegretView::F32(values) => values
                     .iter()
                     .map(|value| u64::from(value.to_bits()))
@@ -780,6 +878,12 @@ impl ResidentRun {
                 regret_format: self.regret_format(),
                 raw_regret_bits,
                 probability_bits: probabilities.iter().map(|p| p.to_bits()).collect(),
+                last_materialized_epoch: match regrets {
+                    RegretView::DiscountedF64 { last_epoch, .. } => Some(last_epoch),
+                    _ => None,
+                },
+                effective_regret_bits: matches!(regrets, RegretView::DiscountedF64 { .. })
+                    .then(|| regrets.to_vec().into_iter().map(f64::to_bits).collect()),
             })
         })
     }
@@ -792,9 +896,23 @@ impl ResidentRun {
         self.digest_with_validation(None)
     }
 
+    /// Canonical effective values and legacy learning counters, with a neutral
+    /// experiment identity, for same-input variant parity diagnostics.
+    pub fn semantic_digest(&self) -> Result<String, TrainError> {
+        self.digest_rows(None, true).map(|(digest, _)| digest)
+    }
+
     fn digest_with_validation(
         &self,
         rules: Option<&ValidatedRules>,
+    ) -> Result<(String, DigestTimings), TrainError> {
+        self.digest_rows(rules, false)
+    }
+
+    fn digest_rows(
+        &self,
+        rules: Option<&ValidatedRules>,
+        semantic: bool,
     ) -> Result<(String, DigestTimings), TrainError> {
         self.admit_checkpoint_scratch()?;
         let started = std::time::Instant::now();
@@ -810,15 +928,36 @@ impl ResidentRun {
             counters: self.counters,
         };
         progress.validate_boundary()?;
-        let mut writer = match self.regret_format() {
-            RegretFormat::I32 { units_per_chip } => {
-                LogicalHasher::new_r1_integer(units_per_chip, self.epoch_passes)
+        let mut writer = if semantic {
+            LogicalHasher::new_semantic()
+        } else if !self.variant.is_r1() {
+            LogicalHasher::new_variant(&contract_for_variant(
+                self.epoch_passes,
+                self.regret_format(),
+                self.variant,
+            )?)
+        } else {
+            match self.regret_format() {
+                RegretFormat::I32 { units_per_chip } => {
+                    LogicalHasher::new_r1_integer(units_per_chip, self.epoch_passes)
+                }
+                RegretFormat::F32 => LogicalHasher::new_r1_f32(self.epoch_passes),
+                RegretFormat::F64 if self.is_r1() => LogicalHasher::new_r1(),
+                RegretFormat::F64 => LogicalHasher::new(),
+                RegretFormat::DiscountedF64 => {
+                    return Err(TrainError::Invalid("R2 digest requires variant"));
+                }
             }
-            RegretFormat::F32 => LogicalHasher::new_r1_f32(self.epoch_passes),
-            RegretFormat::F64 if self.is_r1() => LogicalHasher::new_r1(),
-            RegretFormat::F64 => LogicalHasher::new(),
         };
-        digest::write_identity(&mut writer, &self.identity).map_err(digest_error)?;
+        let identity = if semantic {
+            RunIdentity {
+                experiment: [0; 32],
+                ..self.identity
+            }
+        } else {
+            self.identity
+        };
+        digest::write_identity(&mut writer, &identity).map_err(digest_error)?;
         if self.is_r1() {
             digest::write_u64(&mut writer, self.generation()).map_err(digest_error)?;
         } else {
@@ -829,6 +968,11 @@ impl ResidentRun {
             digest::write_u64(&mut writer, count).map_err(digest_error)?;
         }
         digest::write_counters(&mut writer, &self.counters).map_err(digest_error)?;
+        // R3-specific counters are excluded from cross-variant semantic
+        // comparisons, but bound to the exact variant checkpoint digest.
+        if !semantic && self.variant.pruning().is_some() {
+            digest::write_pruning_counters(&mut writer, &self.counters).map_err(digest_error)?;
+        }
         let row_count = u64::try_from(self.store.row_count())
             .map_err(|_| TrainError::Numeric("resident row count"))?;
         digest::write_u64(&mut writer, row_count).map_err(digest_error)?;
@@ -879,6 +1023,7 @@ impl ResidentRun {
             if actions.len() != regrets.len()
                 || matches!(regrets, RegretView::F64(values) if values.iter().any(|r| !r.is_finite()))
                 || matches!(regrets, RegretView::F32(values) if values.iter().any(|r| !r.is_finite()))
+                || matches!(regrets, RegretView::DiscountedF64 { values, last_epoch, epoch } if last_epoch == 0 || last_epoch > epoch || values.iter().any(|r| !r.is_finite()))
             {
                 return Err(TrainError::Invalid("resident checkpoint row regrets"));
             }
@@ -895,6 +1040,19 @@ impl ResidentRun {
                 RegretView::F64(values) => {
                     for regret in values {
                         digest::write_u64(&mut writer, regret.to_bits()).map_err(digest_error)?;
+                    }
+                }
+                RegretView::DiscountedF64 { values, last_epoch, .. } => {
+                    if semantic {
+                        for value in regrets.to_vec() {
+                            digest::write_u64(&mut writer, value.to_bits()).map_err(digest_error)?;
+                        }
+                    } else {
+                        use std::io::Write;
+                        writer.write_all(&last_epoch.to_le_bytes())?;
+                        for value in values {
+                            digest::write_u64(&mut writer, value.to_bits()).map_err(digest_error)?;
+                        }
                     }
                 }
                 RegretView::F32(values) => {
@@ -1185,6 +1343,18 @@ impl ResidentRun {
             first_pass,
             epoch_passes: self.epoch_passes,
             buckets: self.buckets(),
+            pruning: self
+                .variant
+                .pruning()
+                .map(|config| {
+                    crate::pruning::PruningEpoch::new(
+                        config,
+                        self.identity.seed,
+                        first_pass,
+                        self.epoch_passes,
+                    )
+                })
+                .transpose()?,
         };
         let traversal_started = std::time::Instant::now();
         let dispatched = executor.dispatch(inputs, options)?;
@@ -1208,15 +1378,28 @@ impl ResidentRun {
         let reduction_only_micros =
             u64::try_from(reduction_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let prepare_started = std::time::Instant::now();
-        let prepared = self.store.prepare_epoch_traced(
-            &reduced.updates,
-            self.generation(),
-            first_pass,
-            self.epoch_passes,
-            reduced.probes,
-            reduced.input_bytes,
-            executor.numeric_trace_limit(),
-        )?;
+        let prepared = if let Some(masks) = &reduced.masks {
+            self.store.prepare_epoch_masked(
+                &reduced.updates,
+                self.generation(),
+                first_pass,
+                self.epoch_passes,
+                reduced.probes,
+                reduced.input_bytes,
+                executor.numeric_trace_limit(),
+                masks,
+            )?
+        } else {
+            self.store.prepare_epoch_traced(
+                &reduced.updates,
+                self.generation(),
+                first_pass,
+                self.epoch_passes,
+                reduced.probes,
+                reduced.input_bytes,
+                executor.numeric_trace_limit(),
+            )?
+        };
         capacity("logical rows", prepared.rows_after(), self.limits.max_rows)?;
         capacity(
             "logical slots",
@@ -1252,6 +1435,8 @@ impl ResidentRun {
         self.peak_worker_bytes = self.peak_worker_bytes.max(peak_scratch_bytes);
         self.card_bytes = self.card_bytes.max(card_bytes);
         Ok(EpochReport {
+            pruning_examples: reduced.pruning_examples,
+            pruning_full_coverage: reduced.pruning_full_coverage,
             first_pass,
             next_pass,
             counters: reduced.counters,
@@ -1302,6 +1487,11 @@ impl ResidentRun {
     }
 
     pub fn expand_reference(&self) -> Result<SerialRun, TrainError> {
+        if !self.variant.is_r1() {
+            return Err(TrainError::Invalid(
+                "variant continuation requires its native checkpoint",
+            ));
+        }
         capacity(
             "other",
             self.expansion_scratch_bytes()?

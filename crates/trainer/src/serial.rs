@@ -4,6 +4,10 @@ use crate::software_profile::{self, Allocation, Timer};
 use crate::{
     DecisionKey, PathEdge, Row, RunLimits, TrainError, adapter,
     map::{self, DeltaRow, MapUsage, street_index},
+    pruning::{
+        self, PassDecision, PruneMode, PruningConfig, PruningCounts, PruningExample,
+        PruningPassCounts, PruningReason,
+    },
 };
 use rinnegan_abstraction::{
     MAX_MENU_WIDTH, MenuId, artifact::VerifiedArtifact, cache::AssignmentCache,
@@ -38,6 +42,8 @@ pub struct StreetCounters {
     pub assignments: u64,
     pub action_slots: u64,
     pub new_rows: u64,
+    #[serde(default, skip_serializing_if = "PruningCounts::is_zero")]
+    pub pruning: PruningCounts,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCounters {
@@ -45,6 +51,8 @@ pub struct RunCounters {
     pub terminals: u64,
     pub reveals: u64,
     pub showdowns: u64,
+    #[serde(default, skip_serializing_if = "PruningPassCounts::is_zero")]
+    pub pruning_passes: PruningPassCounts,
 }
 
 fn capacity_error(component: &'static str, required: usize, available: usize) -> TrainError {
@@ -69,6 +77,7 @@ impl RunCounters {
         add(&mut self.terminals, other.terminals)?;
         add(&mut self.reveals, other.reveals)?;
         add(&mut self.showdowns, other.showdowns)?;
+        self.pruning_passes.checked_add(other.pruning_passes)?;
         for (total, pass) in self.streets.iter_mut().zip(other.streets) {
             add(&mut total.target_visits, pass.target_visits)?;
             add(&mut total.opponent_reads, pass.opponent_reads)?;
@@ -77,6 +86,7 @@ impl RunCounters {
             add(&mut total.assignments, pass.assignments)?;
             add(&mut total.action_slots, pass.action_slots)?;
             add(&mut total.new_rows, pass.new_rows)?;
+            total.pruning.checked_add(pass.pruning)?;
         }
         Ok(self)
     }
@@ -101,6 +111,17 @@ pub enum TraceEvent {
         action_values: Vec<f64>,
         utility: f64,
         delta: Vec<f64>,
+        before: Vec<f64>,
+        after: Vec<f64>,
+    },
+    PrunedTarget {
+        key: DecisionKey,
+        visible_digest: String,
+        actions: Vec<Action>,
+        policy: Vec<f64>,
+        action_values: Vec<Option<f64>>,
+        utility: f64,
+        delta: Vec<Option<f64>>,
         before: Vec<f64>,
         after: Vec<f64>,
     },
@@ -201,6 +222,8 @@ impl SerialRun {
             + u128::from(self.counters.reveals)
             + u128::from(self.counters.showdowns);
         let mut leaves = u128::from(self.next_pass);
+        self.counters.pruning_passes.validate(self.seat_passes)?;
+        let pruning = !self.counters.pruning_passes.is_zero();
         for ((counter, rows), stored_slots) in self
             .counters
             .streets
@@ -224,6 +247,14 @@ impl SerialRun {
             {
                 return Err(TrainError::Invalid("inconsistent decision counters"));
             }
+            counter
+                .pruning
+                .validate(counter.action_slots, counter.target_visits, pruning)?;
+            let evaluated = if pruning {
+                u128::from(counter.pruning.evaluated)
+            } else {
+                slots
+            };
             nodes = nodes
                 .checked_add(
                     visits + u128::from(counter.opponent_reads) + u128::from(counter.forced),
@@ -232,7 +263,7 @@ impl SerialRun {
             // External-sampling opponent, forced and chance nodes each have
             // exactly one child; only target menus add multiple leaves.
             leaves = leaves
-                .checked_add(slots - visits)
+                .checked_add(evaluated - visits)
                 .ok_or(TrainError::Numeric("terminal total"))?;
         }
         let max_nodes = u128::from(self.next_pass)
@@ -449,6 +480,23 @@ impl SerialRun {
 pub(crate) fn regret_policy(regrets: RegretView<'_>) -> Result<Vec<f64>, rinnegan_cfr::CfrError> {
     match regrets {
         RegretView::F64(values) => rinnegan_cfr::full::regret_matching(values),
+        RegretView::DiscountedF64 {
+            values,
+            last_epoch,
+            epoch,
+        } => {
+            if values.len() > MAX_MENU_WIDTH || last_epoch == 0 || last_epoch > epoch {
+                return Err(rinnegan_cfr::CfrError::Invalid(
+                    "invalid discounted regret view",
+                ));
+            }
+            let scale = f64::from(last_epoch) / f64::from(epoch);
+            let mut scaled = [0.0; MAX_MENU_WIDTH];
+            for (dest, value) in scaled.iter_mut().zip(values) {
+                *dest = scale * value;
+            }
+            rinnegan_cfr::full::regret_matching(&scaled[..values.len()])
+        }
         RegretView::F32(values) => rinnegan_cfr::full::f32_regret_matching(values),
         RegretView::I32 { units, .. } => rinnegan_cfr::full::integer_regret_matching(units),
     }
@@ -560,6 +608,9 @@ pub(crate) struct PassDraft {
     pub utility: f64,
     pub counters: RunCounters,
     pub updates: Vec<DeltaRow>,
+    pub masks: Vec<u8>,
+    pub pruning_examples: Vec<PruningExample>,
+    pub pruning_full_coverage: Option<pruning::FullTraceCoverage>,
     pub scratch_used: usize,
     pub trace_digest: String,
     pub trace: Vec<TraceEvent>,
@@ -579,6 +630,37 @@ pub(crate) fn walk_pass(
     trace: bool,
     buckets: [u16; 3],
     choice_trace: Option<&mut ChoiceTraceBuffer>,
+) -> Result<PassDraft, TrainError> {
+    walk_pass_with_pruning(
+        rows,
+        identity,
+        limits,
+        pass,
+        rules,
+        model,
+        cache,
+        trace,
+        buckets,
+        choice_trace,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_pass_with_pruning(
+    rows: &dyn FrozenRows,
+    identity: RunIdentity,
+    limits: RunLimits,
+    pass: u64,
+    rules: &ValidatedRules,
+    model: &VerifiedArtifact,
+    cache: &mut AssignmentCache,
+    trace: bool,
+    buckets: [u16; 3],
+    choice_trace: Option<&mut ChoiceTraceBuffer>,
+    pruning: Option<(PruningConfig, PassDecision)>,
+    collect_examples: bool,
 ) -> Result<PassDraft, TrainError> {
     if pass >= identity.stop_after_passes {
         return Err(TrainError::Invalid("pass exceeds stop boundary"));
@@ -606,6 +688,10 @@ pub(crate) fn walk_pass(
         nodes: 0,
         scratch_used: 0,
         updates: Vec::new(),
+        masks: Vec::new(),
+        pruning,
+        collect_examples,
+        pruning_examples: Vec::new(),
         trace: Vec::new(),
         retain_trace: trace,
         choice_trace,
@@ -627,11 +713,32 @@ pub(crate) fn walk_pass(
         .map_err(|_| TrainError::Limit("path allocation"))?;
     #[cfg(feature = "worker-software-profile")]
     software_profile::growth::<PathEdge>(Allocation::Path, limits.max_path, 0, path.capacity());
+    if let Some((_, decision)) = pruning {
+        walk.counters.pruning_passes.record(pass, decision)?;
+    }
     let utility = walk.visit(root, &mut path)?;
+    let pruning_full_coverage = if collect_examples
+        && pruning.is_some_and(|(_, decision)| decision.mode != PruneMode::Selective)
+    {
+        let evaluated = walk.counters.streets.iter().try_fold(0u64, |sum, street| {
+            sum.checked_add(street.pruning.full_evaluated)
+                .ok_or(TrainError::Numeric("full trace action count"))
+        })?;
+        Some(pruning::FullTraceCoverage {
+            pass,
+            evaluated,
+            recorded: walk.pruning_examples.len() as u64,
+        })
+    } else {
+        None
+    };
     Ok(PassDraft {
         utility,
         counters: walk.counters,
         updates: walk.updates,
+        masks: walk.masks,
+        pruning_examples: walk.pruning_examples,
+        pruning_full_coverage,
         scratch_used: walk.scratch_used,
         trace_digest: walk.trace_hash.finalize().to_hex().to_string(),
         trace: walk.trace,
@@ -652,6 +759,10 @@ struct Walk<'a> {
     nodes: u64,
     scratch_used: usize,
     updates: Vec<DeltaRow>,
+    masks: Vec<u8>,
+    pruning: Option<(PruningConfig, PassDecision)>,
+    collect_examples: bool,
+    pruning_examples: Vec<PruningExample>,
     trace: Vec<TraceEvent>,
     retain_trace: bool,
     choice_trace: Option<&'a mut ChoiceTraceBuffer>,
@@ -741,6 +852,132 @@ impl Walk<'_> {
         path.pop();
         result
     }
+    #[allow(clippy::too_many_arguments)] // A decision's frozen policy, legal menu and state are separate inputs.
+    fn pruning_mask(
+        &mut self,
+        config: PruningConfig,
+        decision: PassDecision,
+        state: &PublicState,
+        key: &DecisionKey,
+        actions: &[Action],
+        policy: &[f64],
+        regrets: Option<&[f64]>,
+    ) -> Result<u8, TrainError> {
+        let street = street_index(key.street);
+        let full = pruning::full_mask(actions.len());
+        if decision.mode != PruneMode::Selective {
+            let counts = &mut self.counters.streets[street].pruning;
+            add(&mut counts.evaluated, actions.len() as u64)?;
+            add(&mut counts.full_evaluated, actions.len() as u64)?;
+            if self.collect_examples {
+                for (index, action) in actions.iter().copied().enumerate() {
+                    if self.pruning_examples.len() >= pruning::FULL_TRACE_ACTION_LIMIT {
+                        break;
+                    }
+                    self.record_pruning_example(
+                        key,
+                        action,
+                        policy[index],
+                        regrets.map_or(0.0, |row| row[index]),
+                        config.threshold(),
+                        PruningReason::FullPass,
+                        false,
+                    )?;
+                }
+            }
+            return Ok(full);
+        }
+        let uniform = policy.iter().all(|p| *p == policy[0]);
+        let threshold = config.threshold();
+        let mut reasons = [PruningReason::Uncertain; MAX_MENU_WIDTH];
+        let mut mask = full;
+        for (index, action) in actions.iter().copied().enumerate() {
+            let regret = regrets.map_or(0.0, |row| row[index]);
+            let mut reason = pruning::classify(
+                key.street,
+                regrets.is_some(),
+                uniform,
+                policy[index],
+                regret,
+                threshold,
+            );
+            if reason == PruningReason::Eligible {
+                let successor = apply(state, key.actor, action)?;
+                reason = pruning::inspect_successor(&successor);
+            }
+            if reason == PruningReason::Eligible {
+                mask &= !(1u8 << index);
+            }
+            reasons[index] = reason;
+        }
+        // A valid policy always has positive mass. Retain the full legal menu
+        // defensively if a future eligibility rule ever empties the kept set.
+        if mask == 0 {
+            mask = full;
+        }
+        for (index, action) in actions.iter().copied().enumerate() {
+            let skipped = mask & (1u8 << index) == 0;
+            let reason = reasons[index];
+            self.counters.streets[street]
+                .pruning
+                .count(reason, skipped)?;
+            if self.collect_examples
+                && self
+                    .pruning_examples
+                    .iter()
+                    .filter(|sample| sample.skipped == skipped)
+                    .count()
+                    < 2
+            {
+                self.record_pruning_example(
+                    key,
+                    action,
+                    policy[index],
+                    regrets.map_or(0.0, |row| row[index]),
+                    threshold,
+                    reason,
+                    skipped,
+                )?;
+            }
+        }
+        Ok(mask)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Explicit fields avoid allocating a cloned key before scratch admission.
+    fn record_pruning_example(
+        &mut self,
+        key: &DecisionKey,
+        action: Action,
+        probability: f64,
+        regret: f64,
+        threshold: f64,
+        reason: PruningReason,
+        skipped: bool,
+    ) -> Result<(), TrainError> {
+        self.charge(
+            size_of::<PruningExample>()
+                .checked_mul(2)
+                .and_then(|bytes| {
+                    bytes.checked_add(key.path.len().checked_mul(size_of::<PathEdge>())?)
+                })
+                .ok_or(TrainError::Limit("pruning example charge"))?,
+        )?;
+        self.pruning_examples
+            .try_reserve_exact(1)
+            .map_err(|_| TrainError::Limit("pruning examples"))?;
+        self.pruning_examples.push(PruningExample {
+            pass: self.pass,
+            key: key.clone(),
+            action,
+            probability,
+            regret,
+            threshold,
+            reason,
+            skipped,
+        });
+        Ok(())
+    }
+
     fn visit(&mut self, state: PublicState, path: &mut Vec<PathEdge>) -> Result<f64, TrainError> {
         add(&mut self.nodes, 1)?;
         if self.nodes > self.limits.max_nodes {
@@ -869,6 +1106,19 @@ impl Walk<'_> {
                     &mut self.counters.streets[street].action_slots,
                     actions.len() as u64,
                 )?;
+                let full_mask = pruning::full_mask(actions.len());
+                let mask = if let Some((config, decision)) = self.pruning {
+                    let regrets = match frozen {
+                        Some(RegretView::F64(values)) => Some(values),
+                        None => None,
+                        Some(_) => {
+                            return Err(TrainError::Invalid("pruning requires unweighted f64"));
+                        }
+                    };
+                    self.pruning_mask(config, decision, &state, &key, actions, &policy, regrets)?
+                } else {
+                    full_mask
+                };
                 let mut q = Vec::with_capacity(actions.len());
                 #[cfg(feature = "worker-software-profile")]
                 software_profile::growth::<f64>(
@@ -878,15 +1128,43 @@ impl Walk<'_> {
                     q.capacity(),
                 );
                 for (index, action) in actions.iter().copied().enumerate() {
-                    q.push(self.descend(
-                        apply(&state, actor, action)?,
-                        path,
-                        PathEdge::ActionOrdinal(index as u8),
-                    )?);
+                    if mask & (1u8 << index) != 0 {
+                        q.push(self.descend(
+                            apply(&state, actor, action)?,
+                            path,
+                            PathEdge::ActionOrdinal(index as u8),
+                        )?);
+                    }
                 }
                 #[cfg(feature = "worker-software-profile")]
                 let emission_started = software_profile::start();
-                let (utility, delta) = unit_regrets(&policy, &q)?;
+                let (utility, delta) = if mask == full_mask {
+                    // Preserve the established arithmetic and trace for full traversals.
+                    unit_regrets(&policy, &q)?
+                } else {
+                    let kept: Vec<_> = policy
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter_map(|(index, p)| (mask & (1u8 << index) != 0).then_some(p))
+                        .collect();
+                    // Every omitted action has exact zero probability, so the
+                    // kept policy already sums to one. No renormalization.
+                    let (utility, compact) = unit_regrets(&kept, &q)?;
+                    let mut compact = compact.into_iter();
+                    let delta = (0..actions.len())
+                        .map(|index| {
+                            if mask & (1u8 << index) != 0 {
+                                compact.next().expect("evaluated action")
+                            } else {
+                                // Transport only. The mask excludes this slot from
+                                // the reduction and leaves stored regret bits intact.
+                                0.0
+                            }
+                        })
+                        .collect();
+                    (utility, delta)
+                };
                 if policy
                     .iter()
                     .zip(&delta)
@@ -904,18 +1182,58 @@ impl Walk<'_> {
                 let delta_lookup_nanos =
                     software_profile::finish(delta_lookup_started, Timer::DeltaLookup, 0);
                 let before = prior.map_or_else(|| vec![0.0; actions.len()], |view| view.to_vec());
-                let after = before.iter().zip(&delta).map(|(a, b)| a + b).collect();
-                self.event(TraceEvent::Target {
-                    key: key.clone(),
-                    visible_digest,
-                    actions: actions.to_vec(),
-                    policy,
-                    action_values: q,
-                    utility,
-                    delta: delta.clone(),
-                    before,
-                    after,
-                })?;
+                let after = before
+                    .iter()
+                    .zip(&delta)
+                    .enumerate()
+                    .map(|(index, (a, b))| {
+                        if mask & (1u8 << index) != 0 {
+                            a + b
+                        } else {
+                            *a
+                        }
+                    })
+                    .collect();
+                if mask == full_mask {
+                    self.event(TraceEvent::Target {
+                        key: key.clone(),
+                        visible_digest,
+                        actions: actions.to_vec(),
+                        policy,
+                        action_values: q,
+                        utility,
+                        delta: delta.clone(),
+                        before,
+                        after,
+                    })?;
+                } else {
+                    let mut values = q.into_iter();
+                    let action_values = (0..actions.len())
+                        .map(|index| {
+                            if mask & (1u8 << index) != 0 {
+                                values.next()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    self.event(TraceEvent::PrunedTarget {
+                        key: key.clone(),
+                        visible_digest,
+                        actions: actions.to_vec(),
+                        policy,
+                        action_values,
+                        utility,
+                        delta: delta
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(index, value)| (mask & (1u8 << index) != 0).then_some(value))
+                            .collect(),
+                        before,
+                        after,
+                    })?;
+                }
                 let row = Row {
                     actions: actions.to_vec(),
                     regrets: delta,
@@ -938,6 +1256,24 @@ impl Walk<'_> {
                         prior_capacity,
                         self.updates.capacity(),
                     );
+                }
+                if self.pruning.is_some() {
+                    if self.masks.len() == self.masks.capacity() {
+                        let next_capacity = self
+                            .masks
+                            .capacity()
+                            .max(16)
+                            .checked_mul(2)
+                            .ok_or(TrainError::Limit("pruning mask capacity"))?;
+                        self.charge(next_capacity)?;
+                        self.masks
+                            .try_reserve_exact(next_capacity - self.masks.len())
+                            .map_err(|_| TrainError::Limit("pruning masks"))?;
+                        if self.masks.capacity() > next_capacity {
+                            self.charge(self.masks.capacity() - next_capacity)?;
+                        }
+                    }
+                    self.masks.push(mask);
                 }
                 self.updates.push(DeltaRow {
                     key,

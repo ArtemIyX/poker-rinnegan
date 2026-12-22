@@ -4,6 +4,7 @@ use std::mem::size_of;
 use crate::{
     TrainError,
     epoch::{CHUNK_BYTES, CHUNK_PASSES, logical_chunks},
+    pruning::{self, FullTraceCoverage, PruningExample, PruningReason},
     resident::capacity,
     serial::{ChoiceTrace, RunCounters},
     worker::Chunk,
@@ -12,6 +13,9 @@ use rinnegan_store::{Edge, LogicalKey, ProbeStats, Update, arena::MAX_WIDTH};
 
 pub(crate) struct ReducedInputs {
     pub updates: Vec<Update>,
+    pub masks: Option<Vec<u8>>,
+    pub pruning_examples: Vec<PruningExample>,
+    pub pruning_full_coverage: Vec<FullTraceCoverage>,
     pub probes: ProbeStats,
     pub counters: RunCounters,
     pub scratch: usize,
@@ -55,6 +59,8 @@ pub(crate) fn remap(
     let mut slowest_chunk_micros = 0;
     let mut bytes = chunks.capacity() * size_of::<Chunk>();
     let mut count = 0usize;
+    let pruning_enabled = !chunks[0].counters.pruning_passes.is_zero();
+    let mut has_skips = false;
     let mut trace_digests = Vec::with_capacity(count_chunks * CHUNK_PASSES);
     bytes += trace_digests.capacity() * (size_of::<String>() + 64);
     for (id, chunk) in chunks.iter().enumerate() {
@@ -86,6 +92,11 @@ pub(crate) fn remap(
         let mut previous = None;
         let mut visits_by_street = [0u64; 4];
         let mut slots_by_street = [0u64; 4];
+        let mut evaluated_by_street = [0u64; 4];
+        if pruning_enabled != !chunk.counters.pruning_passes.is_zero() {
+            return Err(TrainError::Invalid("inconsistent pruning chunk mode"));
+        }
+        chunk.counters.pruning_passes.validate([1; 6])?;
         for visit in &chunk.visits {
             if !chunk.passes.contains(&visit.pass)
                 || visit.actor as u64 != visit.pass % 6
@@ -93,6 +104,9 @@ pub(crate) fn remap(
                 || visit.prefix as usize > chunk.prefixes.len()
                 || !(2..=MAX_WIDTH).contains(&visit.width)
                 || visit.deltas[..visit.width].iter().any(|d| !d.is_finite())
+                || visit.mask == 0
+                || visit.mask & !pruning::full_mask(visit.width) != 0
+                || (!pruning_enabled && visit.mask != pruning::full_mask(visit.width))
                 || match previous {
                     None => visit.ordinal != 0,
                     Some((pass, ordinal)) if visit.pass == pass => visit.ordinal != ordinal + 1,
@@ -104,9 +118,17 @@ pub(crate) fn remap(
             previous = Some((visit.pass, visit.ordinal));
             visits_by_street[visit.street as usize] += 1;
             slots_by_street[visit.street as usize] += visit.width as u64;
+            evaluated_by_street[visit.street as usize] += u64::from(visit.mask.count_ones());
+            has_skips |= visit.mask != pruning::full_mask(visit.width);
         }
         for (street, counter) in chunk.counters.streets.iter().enumerate() {
-            if counter.target_visits != visits_by_street[street]
+            counter.pruning.validate(
+                counter.action_slots,
+                counter.target_visits,
+                pruning_enabled,
+            )?;
+            if (pruning_enabled && counter.pruning.evaluated != evaluated_by_street[street])
+                || counter.target_visits != visits_by_street[street]
                 || counter.action_slots != slots_by_street[street]
                 || counter.new_rows != 0
                 || counter.opponent_misses > counter.opponent_reads
@@ -114,6 +136,45 @@ pub(crate) fn remap(
                     != Some(counter.assignments)
             {
                 return Err(TrainError::Invalid("invalid epoch chunk counters"));
+            }
+        }
+        if chunk.choice_trace.is_some() && pruning_enabled {
+            let mut covered = 0u64;
+            for (offset, full) in chunk.pruning_full_coverage.iter().enumerate() {
+                let pass = chunk.passes[offset];
+                let seat = (pass % 6) as usize;
+                let schedule = chunk.counters.pruning_passes;
+                let full_pass =
+                    schedule.warmup[seat] + schedule.forced[seat] + schedule.random_only[seat] == 1;
+                if full.is_some() != full_pass {
+                    return Err(TrainError::Invalid("missing full pass trace receipt"));
+                }
+                let records = chunk
+                    .pruning_examples
+                    .iter()
+                    .filter(|sample| {
+                        sample.pass == pass && sample.reason == PruningReason::FullPass
+                    })
+                    .count() as u64;
+                if let Some(full) = full {
+                    if full.pass != pass || full.recorded != records || records > full.evaluated {
+                        return Err(TrainError::Invalid("invalid full pruning trace coverage"));
+                    }
+                    covered = covered
+                        .checked_add(full.evaluated)
+                        .ok_or(TrainError::Numeric("full trace coverage"))?;
+                } else if records != 0 {
+                    return Err(TrainError::Invalid("unbound full pruning trace records"));
+                }
+            }
+            let expected = chunk
+                .counters
+                .streets
+                .iter()
+                .map(|street| street.pruning.full_evaluated)
+                .sum::<u64>();
+            if covered != expected {
+                return Err(TrainError::Invalid("missing full pruning trace coverage"));
             }
         }
         if let Some(trace) = &chunk.choice_trace {
@@ -143,7 +204,7 @@ pub(crate) fn remap(
                 last = Some((record.pass, record.event));
             }
         }
-        let leaves = slots_by_street.iter().sum::<u64>() - visits_by_street.iter().sum::<u64>()
+        let leaves = evaluated_by_street.iter().sum::<u64>() - visits_by_street.iter().sum::<u64>()
             + CHUNK_PASSES as u64;
         if chunk.counters.terminals != leaves
             || chunk.counters.showdowns > leaves
@@ -187,6 +248,25 @@ pub(crate) fn remap(
     updates
         .try_reserve_exact(count)
         .map_err(|_| TrainError::Limit("epoch remap allocation"))?;
+    let mut masks = if has_skips {
+        bytes = bytes
+            .checked_add(count)
+            .ok_or(TrainError::Limit("pruning masks accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        let mut masks = Vec::new();
+        masks
+            .try_reserve_exact(count)
+            .map_err(|_| TrainError::Limit("pruning masks allocation"))?;
+        if masks.capacity() > count {
+            bytes = bytes
+                .checked_add(masks.capacity() - count)
+                .ok_or(TrainError::Limit("pruning masks accounting"))?;
+        }
+        capacity("epoch remap", bytes, merge)?;
+        Some(masks)
+    } else {
+        None
+    };
     for chunk in &chunks {
         for visit in &chunk.visits {
             let mut depth = 0;
@@ -214,6 +294,9 @@ pub(crate) fn remap(
                 prefix = node.parent;
             }
             path.reverse();
+            if let Some(masks) = &mut masks {
+                masks.push(visit.mask);
+            }
             updates.push(Update {
                 key: LogicalKey {
                     path,
@@ -261,8 +344,66 @@ pub(crate) fn remap(
     }
     // The store canonicalizes prefix IDs and orders exact keys while retaining
     // this input sequence as chunk/pass/event order for its fixed tree.
+    let sample_count = chunks.iter().try_fold(0usize, |total, chunk| {
+        total
+            .checked_add(chunk.pruning_examples.len())
+            .ok_or(TrainError::Limit("pruning samples count"))
+    })?;
+    let mut pruning_examples = Vec::new();
+    if sample_count != 0 {
+        let extra = sample_count
+            .checked_mul(size_of::<PruningExample>())
+            .ok_or(TrainError::Limit("pruning samples accounting"))?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or(TrainError::Limit("pruning samples accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        pruning_examples
+            .try_reserve_exact(sample_count)
+            .map_err(|_| TrainError::Limit("pruning samples allocation"))?;
+        let actual = pruning_examples
+            .capacity()
+            .checked_mul(size_of::<PruningExample>())
+            .ok_or(TrainError::Limit("pruning samples accounting"))?;
+        bytes = bytes
+            .checked_add(actual - extra)
+            .ok_or(TrainError::Limit("pruning samples accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        for chunk in &mut chunks {
+            pruning_examples.append(&mut chunk.pruning_examples);
+        }
+    }
+    let coverage_count = chunks
+        .iter()
+        .map(|chunk| chunk.pruning_full_coverage.iter().flatten().count())
+        .sum::<usize>();
+    let mut pruning_full_coverage = Vec::new();
+    if coverage_count > 0 {
+        let extra = coverage_count
+            .checked_mul(size_of::<FullTraceCoverage>())
+            .ok_or(TrainError::Limit("full trace coverage accounting"))?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or(TrainError::Limit("full trace coverage accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        pruning_full_coverage
+            .try_reserve_exact(coverage_count)
+            .map_err(|_| TrainError::Limit("full trace coverage allocation"))?;
+        bytes = bytes
+            .checked_add(pruning_full_coverage.capacity() * size_of::<FullTraceCoverage>() - extra)
+            .ok_or(TrainError::Limit("full trace coverage accounting"))?;
+        capacity("epoch remap", bytes, merge)?;
+        pruning_full_coverage.extend(
+            chunks
+                .iter()
+                .flat_map(|chunk| chunk.pruning_full_coverage.iter().flatten().copied()),
+        );
+    }
     Ok(ReducedInputs {
         updates,
+        masks,
+        pruning_examples,
+        pruning_full_coverage,
         counters,
         probes,
         scratch,
@@ -294,6 +435,8 @@ mod tests {
                 choice_trace: None,
                 prefixes: Vec::new(),
                 visits: Vec::new(),
+                pruning_examples: Vec::new(),
+                pruning_full_coverage: [None; CHUNK_PASSES],
                 counters: RunCounters {
                     terminals: CHUNK_PASSES as u64,
                     ..RunCounters::default()
@@ -310,6 +453,78 @@ mod tests {
 
     fn accepts(chunks: Vec<Chunk>) -> bool {
         remap(chunks, 1, 96, 48 << 20, 244, 96).is_ok()
+    }
+
+    fn selective_chunks() -> Vec<Chunk> {
+        let mut chunks = chunks();
+        for chunk in &mut chunks {
+            chunk.counters.pruning_passes.selective = [1; 6];
+        }
+        let chunk = &mut chunks[0];
+        let street = &mut chunk.counters.streets[0];
+        street.target_visits = 1;
+        street.assignments = 1;
+        street.action_slots = 2;
+        street.pruning.eligible = 1;
+        street.pruning.skipped = 1;
+        street.pruning.evaluated = 1;
+        street.pruning.protected_mass = 1;
+        chunk.visits.push(crate::worker::Visit {
+            pass: 96,
+            ordinal: 0,
+            prefix: 0,
+            actor: 0,
+            street: 0,
+            bucket: 0,
+            width: 2,
+            mask: 1,
+            actions: [rinnegan_store::ActionToken::default(); MAX_WIDTH],
+            deltas: [0.0; MAX_WIDTH],
+        });
+        chunks
+    }
+
+    #[test]
+    fn masked_remap_counts_only_evaluated_leaves() {
+        let reduced = remap(selective_chunks(), 1, 96, 48 << 20, 244, 96).unwrap();
+        assert_eq!(reduced.masks, Some(vec![1]));
+        assert_eq!(reduced.counters.terminals, 96);
+        assert_eq!(reduced.counters.streets[0].action_slots, 2);
+        let mut corrupt = selective_chunks();
+        corrupt[0].visits[0].mask = 3;
+        assert!(!accepts(corrupt));
+    }
+
+    #[test]
+    fn full_pass_coverage_accepts_censoring_and_rejects_missing_receipts() {
+        let fixture = |coverage: Option<FullTraceCoverage>| {
+            let mut chunks = selective_chunks();
+            for chunk in &mut chunks {
+                chunk.choice_trace = Some(Box::new(crate::serial::ChoiceTraceBuffer::new(1024)));
+            }
+            let chunk = &mut chunks[0];
+            chunk.counters.pruning_passes.selective[0] = 0;
+            chunk.counters.pruning_passes.forced[0] = 1;
+            chunk.counters.streets[0].pruning = pruning::PruningCounts {
+                evaluated: 2,
+                full_evaluated: 2,
+                ..Default::default()
+            };
+            chunk.counters.terminals += 1;
+            chunk.visits[0].mask = 3;
+            chunk.pruning_full_coverage[0] = coverage;
+            chunks
+        };
+        assert!(!accepts(fixture(None)));
+        let coverage = FullTraceCoverage {
+            pass: 96,
+            evaluated: 2,
+            recorded: 0,
+        };
+        let result = remap(fixture(Some(coverage)), 1, 96, 48 << 20, 244, 96).unwrap();
+        assert_eq!(result.pruning_full_coverage[0].recorded, 0);
+        assert_eq!(result.pruning_full_coverage[0].evaluated, 2);
+        assert!(result.masks.is_none());
     }
 
     #[test]

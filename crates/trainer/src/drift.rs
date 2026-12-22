@@ -28,6 +28,7 @@ use crate::{
 const MAGIC: &[u8] = b"RINNEGAN-DRIFT-ROWS-V1\0";
 const TYPED_MAGIC: &[u8] = b"RINNEGAN-DRIFT-ROWS-V2\0";
 const F32_TAG: u8 = 2;
+const DISCOUNTED_TAG: u8 = 3;
 const BUFFER_BYTES: usize = 64 << 10;
 /// Charge both I/O buffers, four bounded decoded rows, hashers and summaries.
 const FIXED_SCRATCH: usize = 256 << 10;
@@ -78,11 +79,13 @@ struct Header {
 
 impl Header {
     fn write(self, writer: &mut impl Write) -> Result<(), DriftError> {
-        writer.write_all(if self.format == RegretFormat::F32 {
-            TYPED_MAGIC
-        } else {
-            MAGIC
-        })?;
+        writer.write_all(
+            if matches!(self.format, RegretFormat::F32 | RegretFormat::DiscountedF64) {
+                TYPED_MAGIC
+            } else {
+                MAGIC
+            },
+        )?;
         write_identity(writer, &self.identity)?;
         for count in [
             self.generation,
@@ -101,6 +104,7 @@ impl Header {
                 writer.write_all(&units_per_chip.to_le_bytes())?
             }
             RegretFormat::F32 => writer.write_all(&[F32_TAG])?,
+            RegretFormat::DiscountedF64 => writer.write_all(&[DISCOUNTED_TAG])?,
         }
         Ok(())
     }
@@ -124,6 +128,7 @@ impl Header {
         let format = if magic == TYPED_MAGIC {
             match read_array::<1>(reader)?[0] {
                 F32_TAG => RegretFormat::F32,
+                DISCOUNTED_TAG => RegretFormat::DiscountedF64,
                 _ => return Err(DriftError::Invalid("unknown sidecar regret type tag")),
             }
         } else {
@@ -244,6 +249,15 @@ fn write_row(
             for value in values {
                 if !value.is_finite() {
                     return Err(DriftError::Invalid("nonfinite regret"));
+                }
+                writer.write_all(&value.to_bits().to_le_bytes())?;
+            }
+        }
+        RegretView::DiscountedF64 { .. } => {
+            // Drift compares effective logical values at the committed epoch.
+            for value in regrets.to_vec() {
+                if !value.is_finite() {
+                    return Err(DriftError::Invalid("nonfinite effective R2 regret"));
                 }
                 writer.write_all(&value.to_bits().to_le_bytes())?;
             }
@@ -370,7 +384,9 @@ impl SidecarReader {
         let mut regrets = [0.0; MAX_MENU_WIDTH];
         for value in &mut regrets[..actions.len()] {
             *value = match self.header.format {
-                RegretFormat::F64 => f64::from_bits(read_u64(&mut self.reader)?),
+                RegretFormat::F64 | RegretFormat::DiscountedF64 => {
+                    f64::from_bits(read_u64(&mut self.reader)?)
+                }
                 RegretFormat::F32 => f64::from(f32::from_le_bytes(read_array(&mut self.reader)?)),
                 RegretFormat::I32 { units_per_chip } => {
                     let unit = i32::from_le_bytes(read_array(&mut self.reader)?);

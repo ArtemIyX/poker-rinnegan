@@ -37,6 +37,12 @@ pub fn contract_for_format(
 ) -> Result<&'static str, TrainError> {
     match format {
         rinnegan_store::RegretFormat::F64 => contract(epoch_passes),
+        rinnegan_store::RegretFormat::DiscountedF64 if epoch_passes == EPOCH_PASSES => {
+            Ok(crate::variant::R2_CONTRACT)
+        }
+        rinnegan_store::RegretFormat::DiscountedF64 => {
+            Err(TrainError::Invalid("unsupported R2 epoch width"))
+        }
         rinnegan_store::RegretFormat::F32 => match epoch_passes {
             EPOCH_PASSES => Ok(
                 "resident-r1-v3/external-sampling/current-v1/f32-le/f32-epoch-add-v1/no-pruning/6-pass-chunk/96-pass-epoch/adjacent-pair-v1/rinnegan-stream-v1/blake3-seed-le-pass-le-domain/chacha12-rand-chacha-0.9.0",
@@ -88,6 +94,10 @@ pub struct EpochOptions {
 
 #[derive(Debug, Serialize)]
 pub struct EpochReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pruning_examples: Vec<crate::pruning::PruningExample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pruning_full_coverage: Vec<crate::pruning::FullTraceCoverage>,
     pub first_pass: u64,
     pub next_pass: u64,
     pub counters: RunCounters,

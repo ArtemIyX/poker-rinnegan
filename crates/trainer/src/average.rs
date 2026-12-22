@@ -268,6 +268,7 @@ impl PreflopAverage {
         mut before_walk: impl FnMut(Seat, u16) -> Result<(), TrainError>,
     ) -> Result<(Self, SweepReport), TrainError> {
         if !run.is_r1()
+            || !run.learning_variant().is_r1()
             || run.regret_format() != RegretFormat::F64
             || run.next_pass() == 0
             || !run.next_pass().is_multiple_of(run.epoch_passes())

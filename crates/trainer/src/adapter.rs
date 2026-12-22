@@ -145,6 +145,12 @@ pub(crate) fn replay_menu(
     key: &DecisionKey,
     rules: &ValidatedRules,
 ) -> Result<DecisionMenu, TrainError> {
+    let state = replay_state(key, rules)?;
+    Ok(MenuId::SmallV1.generate(&state, key.actor)?)
+}
+
+/// Recover the board-independent public betting state for diagnostics.
+pub fn replay_state(key: &DecisionKey, rules: &ValidatedRules) -> Result<PublicState, TrainError> {
     let context = HandContext::new("reference-key-replay", deal(17, 0))?;
     let mut state = PublicState::with_context(rules, &context)?;
     for edge in &key.path {
@@ -166,5 +172,5 @@ pub(crate) fn replay_menu(
     if state.snapshot().street != key.street || state.snapshot().phase.actor() != Some(key.actor) {
         return Err(TrainError::Invalid("path decision identity mismatch"));
     }
-    Ok(MenuId::SmallV1.generate(&state, key.actor)?)
+    Ok(state)
 }
