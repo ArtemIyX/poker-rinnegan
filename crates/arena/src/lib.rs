@@ -1,4 +1,5 @@
 pub mod bootstrap;
+pub mod branch_occupancy;
 pub mod codec;
 pub mod coverage_progression;
 pub mod export;

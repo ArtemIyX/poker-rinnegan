@@ -179,14 +179,14 @@ impl Summary {
     }
 }
 
-struct DiagnosticEnvironment {
-    blueprint: Blueprint,
-    rules: ValidatedRules,
-    model: VerifiedArtifact,
+pub(crate) struct DiagnosticEnvironment {
+    pub(crate) blueprint: Blueprint,
+    pub(crate) rules: ValidatedRules,
+    pub(crate) model: VerifiedArtifact,
 }
 
 impl DiagnosticEnvironment {
-    fn load(environment: &super::Environment) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn load(environment: &super::Environment) -> Result<Self, Box<dyn Error>> {
         // Reserve headroom for line decoding, analysis, and application overhead.
         // Existing inference limits can be tightened by callers.
         let mut open = environment.open.clone();

@@ -17,6 +17,7 @@ use rinnegan_game::{RawRules, ValidatedRules};
 use serde::Serialize;
 
 mod coverage_commands;
+mod occupancy_commands;
 mod paired_commands;
 
 #[derive(Parser)]
@@ -118,6 +119,10 @@ impl Environment {
 #[derive(Subcommand)]
 enum Command {
     SupplementalCorpus(coverage_commands::CorpusArgs),
+    OccupancyCorpus(occupancy_commands::CorpusArgs),
+    OccupancyDiagnostics(occupancy_commands::DiagnosticArgs),
+    OccupancyAudit(occupancy_commands::AuditArgs),
+    OccupancyDecision(occupancy_commands::DecisionArgs),
     CoverageDiagnostics(coverage_commands::DiagnosticArgs),
     CoverageTransitions(coverage_commands::TransitionArgs),
     PairedValidate(paired_commands::StudyArgs),
@@ -232,6 +237,10 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::SupplementalCorpus(args) => coverage_commands::corpus(&args),
+        Command::OccupancyCorpus(args) => occupancy_commands::corpus(&args),
+        Command::OccupancyDiagnostics(args) => occupancy_commands::diagnostics(&args),
+        Command::OccupancyAudit(args) => occupancy_commands::audit(&args),
+        Command::OccupancyDecision(args) => occupancy_commands::decision(&args),
         Command::CoverageDiagnostics(args) => coverage_commands::diagnostics(&args),
         Command::CoverageTransitions(args) => coverage_commands::compare(&args),
         Command::PairedValidate(args) => paired_commands::validate(&args),

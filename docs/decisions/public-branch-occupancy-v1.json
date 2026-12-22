@@ -122,7 +122,7 @@
     "path_bytes": "two unsigned bytes per PathEdge::encoded() in chronological order",
     "witness": "parent present via any stored longer prefix or root; absent child prefix; independent sequential scan",
     "sample_minimum": 256,
-    "sampling": "round-robin deterministic strata across available category and query street, canonical query order; plus every selected primary branch"
+    "sampling": "first 256 eligible keyed queries in canonical order, union with first 16 keyed queries per available category and query street and first affected query per selected primary branch; deduplicate query indices"
   },
   "ranking": {
     "budget": 32,

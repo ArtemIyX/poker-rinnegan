@@ -264,6 +264,152 @@ fn miss_decomposition() {
 }
 
 #[test]
+fn occupancy_exact_attribution() {
+    use rinnegan_arena::{
+        branch_occupancy::{audit, decode_path, diagnose, path_hex},
+        coverage_progression::{CorpusStratum, Counts},
+        probes::PotCategory,
+    };
+
+    let fixture = Fixture::with_descendant(true);
+    let path = fixture.directory.path().join("blueprint");
+    fixture.export(&path);
+    let blueprint = Blueprint::open(&path, ReaderLimits::default()).unwrap();
+    let corpus = generate_corpus(&fixture.rules, 1722, 1).unwrap();
+    let queries = [
+        &fixture.known,
+        &fixture.undefined,
+        &fixture.absent,
+        &fixture.new_history,
+        &corpus[3],
+        corpus
+            .iter()
+            .find(|query| query.street == Street::River)
+            .unwrap(),
+    ];
+    let mut counts = Counts::default();
+    let samples: Vec<_> = queries
+        .iter()
+        .enumerate()
+        .map(|(index, query)| {
+            let receipt = diagnose(
+                &blueprint,
+                &fixture.rules,
+                &fixture.model,
+                query,
+                index,
+                CorpusStratum::PassiveCheckDown,
+                PotCategory::Limped,
+            )
+            .unwrap();
+            counts.record(&receipt.classification).unwrap();
+            let path = &receipt.key.as_ref().unwrap().path;
+            assert_eq!(
+                decode_path(receipt.path_hex.as_ref().unwrap()).unwrap(),
+                *path
+            );
+            receipt
+        })
+        .collect();
+    assert_eq!(samples[0].path_hex.as_deref(), Some(""));
+    assert!(samples[3].classification.missing_decision);
+    let branch = samples[4].branch.as_ref().unwrap();
+    assert_eq!(samples[4].classification.first_missing_edge, Some(2));
+    assert_eq!(branch.depth, 3);
+    assert_eq!(branch.street, 0);
+    assert_eq!(
+        branch.path_hex,
+        samples[5].branch.as_ref().unwrap().path_hex
+    );
+    assert_eq!(samples[5].classification.street, 3);
+    assert!(samples[5].path_hex.as_ref().unwrap().contains("0103"));
+    let witness = branch.parent_witness.as_ref().unwrap();
+    assert_eq!(witness.path.len(), 2);
+    assert!(
+        blueprint
+            .contains_prefix(&decode_path(&branch.path_hex).unwrap()[..2])
+            .unwrap()
+    );
+    assert!(
+        !blueprint
+            .contains_prefix(&decode_path(&branch.path_hex).unwrap())
+            .unwrap()
+    );
+    assert_eq!(counts.attempts, 6);
+    assert_eq!(counts.exact, 1);
+    assert_eq!(counts.undefined_average, 1);
+    assert_eq!(counts.unseen_bucket, 1);
+    assert_eq!(counts.missing_decision, 1);
+    assert_eq!(counts.missing_edge, 2);
+    let report = audit(&blueprint, &samples).unwrap();
+    assert_eq!(report.sample_count, 6);
+    assert_eq!(report.scanned_rows, 3);
+    assert_eq!(report.witnesses[4].matched_depth, 2);
+    assert_eq!(
+        report.witnesses[5].absent_child,
+        Some(branch.path_hex.clone())
+    );
+
+    // A forged branch key cannot pass simply by copying the semantic digest.
+    let mut colliding = samples.clone();
+    colliding[4].branch.as_mut().unwrap().path_hex = "000000000000".into();
+    assert!(audit(&blueprint, &colliding).is_err());
+    assert_eq!(
+        path_hex(&decode_path("0001010101020103").unwrap()),
+        "0001010101020103"
+    );
+    assert!(decode_path("0005").is_err());
+    assert!(decode_path("000").is_err());
+}
+
+#[test]
+fn occupancy_root_and_holdout_streams() {
+    use rinnegan_arena::{
+        branch_occupancy::{Batch, audit, diagnose},
+        coverage_progression::{CorpusStratum, supplemental_hand},
+        probes::PotCategory,
+    };
+    let fixture = Fixture::new();
+    let path = fixture.directory.path().join("blueprint");
+    fixture.export(&path);
+    let blueprint = Blueprint::open(&path, ReaderLimits::default()).unwrap();
+    let receipt = diagnose(
+        &blueprint,
+        &fixture.rules,
+        &fixture.model,
+        &fixture.new_history,
+        0,
+        CorpusStratum::Limped,
+        PotCategory::Limped,
+    )
+    .unwrap();
+    assert_eq!(receipt.classification.first_missing_edge, Some(0));
+    let branch = receipt.branch.as_ref().unwrap();
+    assert_eq!(branch.depth, 1);
+    assert!(branch.parent_witness.is_none());
+    assert_eq!(
+        audit(&blueprint, &[receipt]).unwrap().witnesses[0].matched_depth,
+        0
+    );
+    for stratum in CorpusStratum::ALL {
+        let discovery = Batch::Discovery.hand(&fixture.rules, stratum, 0).unwrap();
+        assert_eq!(
+            discovery,
+            supplemental_hand(&fixture.rules, stratum, 0).unwrap()
+        );
+        let first = Batch::Holdout1.hand(&fixture.rules, stratum, 0).unwrap();
+        let second = Batch::Holdout2.hand(&fixture.rules, stratum, 0).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(discovery, first);
+        assert_eq!(
+            first,
+            Batch::Holdout1.hand(&fixture.rules, stratum, 0).unwrap()
+        );
+        assert!(Batch::Holdout1.hand(&fixture.rules, stratum, 256).is_err());
+    }
+}
+
+#[test]
 fn coverage_replay() {
     use rinnegan_arena::coverage_progression::{
         CorpusStratum, Counts, diagnose, supplemental_hand,

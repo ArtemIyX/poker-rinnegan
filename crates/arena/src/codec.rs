@@ -644,13 +644,18 @@ impl Blueprint {
 
     /// Search for a public prefix regardless of the following decisions or buckets.
     pub fn contains_prefix(&self, path: &[PathEdge]) -> Result<bool, BlueprintError> {
+        Ok(self.prefix_witness(path)?.is_some())
+    }
+
+    /// Return a complete stored key witnessing a prefix, which need not have its own row.
+    pub fn prefix_witness(&self, path: &[PathEdge]) -> Result<Option<DecisionKey>, BlueprintError> {
         let mut low = 0;
         let mut high = self.row_count();
         while low < high {
             let index = low + (high - low) / 2;
             let row = self.row_at(index)?;
             if row.key.path.starts_with(path) {
-                return Ok(true);
+                return Ok(Some(row.key));
             }
             if row
                 .key
@@ -665,7 +670,7 @@ impl Blueprint {
                 high = index;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// All recorded buckets for the exact public decision, including undefined rows.

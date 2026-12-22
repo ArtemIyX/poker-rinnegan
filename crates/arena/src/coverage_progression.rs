@@ -40,9 +40,13 @@ impl CorpusStratum {
     ];
 
     pub fn seed(self) -> u64 {
+        self.seed_for(VERSION, MASTER_SEED)
+    }
+
+    fn seed_for(self, domain: &str, master_seed: u64) -> u64 {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(VERSION.as_bytes());
-        hasher.update(&MASTER_SEED.to_le_bytes());
+        hasher.update(domain.as_bytes());
+        hasher.update(&master_seed.to_le_bytes());
         hasher.update(&[self as u8]);
         u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
     }
@@ -65,11 +69,29 @@ pub fn supplemental_hand(
     stratum: CorpusStratum,
     hand: u64,
 ) -> Result<SupplementalHand, LookupError> {
-    if hand >= HANDS_PER_STRATUM {
+    supplemental_hand_for(
+        rules,
+        stratum,
+        hand,
+        VERSION,
+        MASTER_SEED,
+        HANDS_PER_STRATUM,
+    )
+}
+
+pub(crate) fn supplemental_hand_for(
+    rules: &ValidatedRules,
+    stratum: CorpusStratum,
+    hand: u64,
+    domain: &str,
+    master_seed: u64,
+    hands_per_stratum: u64,
+) -> Result<SupplementalHand, LookupError> {
+    if hand >= hands_per_stratum {
         return Err(LookupError::Capacity);
     }
-    let seed = stratum.seed();
-    let context = HandContext::new(VERSION, deal(seed, hand))?;
+    let seed = stratum.seed_for(domain, master_seed);
+    let context = HandContext::new(domain, deal(seed, hand))?;
     let mut state = PublicState::with_context(rules, &context)?;
     let mut stream = Stream::new(seed, hand, StreamDomain::Arena);
     let mut queries = Vec::new();
