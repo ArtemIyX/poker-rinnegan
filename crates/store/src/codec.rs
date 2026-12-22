@@ -11,6 +11,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::compression::{CHUNK_BYTES, FrameDecoder, FrameEncoder, encoded_bound, frames};
+pub use crate::compression::{COMPRESSION_SCRATCH_BYTES, CheckpointCodec, CompressionMetadata};
+
 use crate::{
     ActionToken, Descriptor, Edge, INTEGER_QUANTIZER, INTEGER_REDUCTION, INTEGER_ROUNDING,
     Namespace, PackedKey, RegretFormat, RegretView, ResidentLimits, ResidentStore, StoreError,
@@ -185,6 +188,8 @@ pub struct Segment {
     pub payload_bytes: u64,
     pub file_bytes: u64,
     pub checksum: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<CompressionMetadata>,
 }
 
 impl Segment {
@@ -216,6 +221,7 @@ impl Segment {
                 .checked_add(HEADER_BYTES as u64)
                 .ok_or(CodecError::Invalid("segment file length overflow"))?,
             checksum: String::new(),
+            compression: None,
         })
     }
 }
@@ -434,6 +440,13 @@ fn digest_valid(digest: &str) -> bool {
 }
 
 impl Manifest {
+    pub fn checkpoint_codec(&self) -> CheckpointCodec {
+        self.segments[0]
+            .compression
+            .as_ref()
+            .map_or(CheckpointCodec::Uncompressed, |metadata| metadata.codec)
+    }
+
     pub fn regret_format(&self) -> RegretFormat {
         match (&self.integer_regrets, &self.f32_regrets) {
             (Some(metadata), _) => RegretFormat::I32 {
@@ -449,6 +462,7 @@ impl Manifest {
         let valid_format = match (&self.integer_regrets, &self.f32_regrets) {
             (None, None) => {
                 (self.format == "resident-checkpoint-v1" && self.major == 1)
+                    || (self.format == "resident-checkpoint-v5" && self.major == 5)
                     || (self.format == "resident-checkpoint-v4"
                         && self.major == 4
                         && u32::try_from(self.store_generation).is_ok())
@@ -476,6 +490,7 @@ impl Manifest {
         validate_average_blobs(&self.average_blobs)?;
         if !valid_format
             || !valid_minor
+            || (self.major == 5 && averaging)
             || self.byte_order != "little-endian"
             || self.validation != "sealed"
             || self.generation == 0
@@ -519,8 +534,35 @@ impl Manifest {
                 ));
             }
             Header::decode(segment.header(self.generation).encode())?;
-            if segment.payload_bytes.checked_add(HEADER_BYTES as u64) != Some(segment.file_bytes) {
-                return Err(CodecError::Invalid("manifest segment file length"));
+            let decoded_bytes = segment
+                .payload_bytes
+                .checked_add(HEADER_BYTES as u64)
+                .ok_or(CodecError::Invalid("manifest decoded segment length"))?;
+            match &segment.compression {
+                Some(metadata) if self.major == 5 => {
+                    let minimum = metadata
+                        .frame_count
+                        .checked_mul(9)
+                        .and_then(|bytes| bytes.checked_add(HEADER_BYTES as u64))
+                        .ok_or(CodecError::Invalid("encoded segment extent overflow"))?;
+                    if metadata.codec == CheckpointCodec::Uncompressed
+                        || metadata.chunk_bytes != CHUNK_BYTES as u32
+                        || metadata.frame_count != frames(segment.payload_bytes)
+                        || metadata.decoded_bytes != decoded_bytes
+                        || !digest_valid(&metadata.encoded_checksum)
+                        || segment.file_bytes < minimum
+                        || segment.file_bytes > encoded_bound(segment.payload_bytes)?
+                        || self.segments[0]
+                            .compression
+                            .as_ref()
+                            .map(|value| value.codec)
+                            != Some(metadata.codec)
+                    {
+                        return Err(CodecError::Invalid("manifest compressed segment metadata"));
+                    }
+                }
+                None if self.major != 5 && segment.file_bytes == decoded_bytes => {}
+                _ => return Err(CodecError::Invalid("manifest segment file length or codec")),
             }
             aggregate = aggregate
                 .checked_add(segment.file_bytes)
@@ -593,11 +635,16 @@ struct SegmentWriter {
     writer: BufWriter<TimedFile>,
     hash: blake3::Hasher,
     written: u64,
+    compression: Option<FrameEncoder>,
 }
 
 impl SegmentWriter {
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
-        self.writer.write_all(bytes)?;
+        if let Some(compression) = &mut self.compression {
+            compression.write(&mut self.writer, bytes)?;
+        } else {
+            self.writer.write_all(bytes)?;
+        }
         self.hash.update(bytes);
         self.written = self
             .written
@@ -611,6 +658,7 @@ struct SegmentReader {
     reader: BufReader<File>,
     hash: blake3::Hasher,
     remaining: u64,
+    compression: Option<FrameDecoder>,
 }
 
 impl SegmentReader {
@@ -625,7 +673,11 @@ impl SegmentReader {
             .remaining
             .checked_sub(bytes.len() as u64)
             .ok_or(CodecError::Invalid("segment payload overread"))?;
-        self.reader.read_exact(bytes)?;
+        if let Some(compression) = &mut self.compression {
+            compression.read(&mut self.reader, bytes)?;
+        } else {
+            self.reader.read_exact(bytes)?;
+        }
         self.hash.update(bytes);
         Ok(())
     }
@@ -636,6 +688,7 @@ fn write_segment(
     segment: &mut Segment,
     generation: u64,
     index: usize,
+    codec: CheckpointCodec,
     boundary: &mut impl FnMut(&str) -> Result<(), CodecError>,
     write: impl FnOnce(&mut SegmentWriter) -> Result<(), CodecError>,
 ) -> Result<u64, CodecError> {
@@ -645,14 +698,24 @@ fn write_segment(
         writer: BufWriter::with_capacity(BUFFER_BYTES, TimedFile { file, io_nanos: 0 }),
         hash: blake3::Hasher::new(),
         written: 0,
+        compression: None,
     };
-    writer.bytes(&segment.header(generation).encode())?;
+    let header = segment.header(generation).encode();
+    writer.bytes(&header)?;
     boundary(&format!("after-{}-header", LABELS[index]))?;
+    if codec != CheckpointCodec::Uncompressed {
+        writer.compression = Some(FrameEncoder::new(codec, &header)?);
+    }
     write(&mut writer)?;
-    boundary(&format!("after-{}-write", LABELS[index]))?;
     if writer.written != segment.file_bytes {
         return Err(CodecError::Invalid("written segment extent"));
     }
+    if let Some(compression) = writer.compression.take() {
+        let (bytes, metadata) = compression.finish(&mut writer.writer, writer.written)?;
+        segment.file_bytes = bytes;
+        segment.compression = Some(metadata);
+    }
+    boundary(&format!("after-{}-write", LABELS[index]))?;
     writer.writer.flush()?;
     boundary(&format!("before-{}-sync", LABELS[index]))?;
     writer.writer.get_ref().file.sync_all()?;
@@ -679,13 +742,33 @@ fn read_segment<T>(
     let mut reader = SegmentReader {
         reader: BufReader::with_capacity(BUFFER_BYTES, file),
         hash: blake3::Hasher::new(),
-        remaining: segment.file_bytes,
+        remaining: segment
+            .payload_bytes
+            .checked_add(HEADER_BYTES as u64)
+            .ok_or(CodecError::Invalid("decoded segment extent overflow"))?,
+        compression: None,
     };
-    let header = Header::decode(reader.bytes()?)?;
+    let header_bytes = reader.bytes()?;
+    let header = Header::decode(header_bytes)?;
     if header != segment.header(generation) {
         return Err(CodecError::Invalid("segment header differs from manifest"));
     }
+    if let Some(metadata) = &segment.compression {
+        reader.compression = Some(FrameDecoder::new(
+            metadata,
+            &header_bytes,
+            segment.file_bytes,
+        )?);
+    }
     let value = read(&mut reader)?;
+    if let Some(compression) = reader.compression.take() {
+        compression.finish(
+            segment
+                .compression
+                .as_ref()
+                .ok_or(CodecError::Invalid("compressed metadata"))?,
+        )?;
+    }
     let mut extra = [0; 1];
     if reader.remaining != 0
         || reader.reader.read(&mut extra)? != 0
@@ -705,11 +788,28 @@ fn segments_for(store: &ResidentStore) -> Result<[Segment; 3], CodecError> {
 }
 
 pub fn forecast_bytes(store: &ResidentStore) -> Result<u64, CodecError> {
+    forecast_bytes_with_codec(store, CheckpointCodec::Uncompressed)
+}
+
+pub fn forecast_bytes_with_codec(
+    store: &ResidentStore,
+    codec: CheckpointCodec,
+) -> Result<u64, CodecError> {
+    if codec != CheckpointCodec::Uncompressed && store.regret_format() != RegretFormat::F64 {
+        return Err(CodecError::Incompatible(
+            "compressed checkpoint requires f64 regrets",
+        ));
+    }
     segments_for(store)?
         .iter()
         .try_fold(MANIFEST_MAX_BYTES as u64, |total, segment| {
+            let bytes = if codec == CheckpointCodec::Uncompressed {
+                segment.file_bytes
+            } else {
+                encoded_bound(segment.payload_bytes)?
+            };
             total
-                .checked_add(segment.file_bytes)
+                .checked_add(bytes)
                 .ok_or(CodecError::Invalid("checkpoint forecast overflow"))
         })
 }
@@ -929,10 +1029,16 @@ fn verify_timestamp(
     Ok(())
 }
 
-fn admitted_scratch(store: &ResidentStore) -> Result<(), CodecError> {
+pub(crate) fn admitted_scratch(
+    store: &ResidentStore,
+    codec: CheckpointCodec,
+) -> Result<(), CodecError> {
     check(
         "other",
-        add(store.allocated().other, CODEC_OTHER_SCRATCH_BYTES)?,
+        add(
+            store.allocated().other,
+            CODEC_OTHER_SCRATCH_BYTES + codec.scratch_bytes(),
+        )?,
         store.limits.ledger.other,
     )?;
     if store.preparation.load(Ordering::Acquire) {
@@ -958,11 +1064,13 @@ pub fn write_segments(
         parent,
         trainer,
         logical_digest,
+        CheckpointCodec::Uncompressed,
         boundary,
     )
     .map(|(manifest, _)| manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_segments_in(
     dir: &PinnedDirectory,
     store: &ResidentStore,
@@ -970,9 +1078,17 @@ pub(crate) fn write_segments_in(
     parent: Option<ParentIdentity>,
     trainer: serde_json::Value,
     logical_digest: String,
+    codec: CheckpointCodec,
     mut boundary: impl FnMut(&str) -> Result<(), CodecError>,
 ) -> Result<(Manifest, SegmentWriteTimings), CodecError> {
-    admitted_scratch(store)?;
+    if codec != CheckpointCodec::Uncompressed
+        && (store.regret_format() != RegretFormat::F64 || trainer.get("averaging_window").is_some())
+    {
+        return Err(CodecError::Incompatible(
+            "compressed checkpoint requires non-averaged f64 regrets",
+        ));
+    }
+    admitted_scratch(store, codec)?;
     let mut segments = segments_for(store)?;
     let mut timings = SegmentWriteTimings::default();
     let history_io = write_segment(
@@ -980,6 +1096,7 @@ pub(crate) fn write_segments_in(
         &mut segments[0],
         generation,
         0,
+        codec,
         &mut boundary,
         |writer| {
             for (index, node) in store.prefixes.nodes().iter().enumerate() {
@@ -993,6 +1110,7 @@ pub(crate) fn write_segments_in(
         &mut segments[1],
         generation,
         1,
+        codec,
         &mut boundary,
         |writer| {
             visit_offset_order(store, &mut timings, |flat, entry| {
@@ -1014,6 +1132,7 @@ pub(crate) fn write_segments_in(
         &mut segments[2],
         generation,
         2,
+        codec,
         &mut boundary,
         |writer| {
             match store.payload.view(0..store.used) {
@@ -1078,6 +1197,9 @@ pub(crate) fn write_segments_in(
     };
     let f32_regrets = (store.regret_format() == RegretFormat::F32).then(F32RegretMetadata::new);
     let (format, major) = match store.regret_format() {
+        RegretFormat::F64 if codec != CheckpointCodec::Uncompressed => {
+            ("resident-checkpoint-v5", 5)
+        }
         RegretFormat::F64 => ("resident-checkpoint-v1", 1),
         RegretFormat::I32 { .. } => ("resident-checkpoint-v2", 2),
         RegretFormat::F32 => ("resident-checkpoint-v3", 3),
@@ -1300,7 +1422,7 @@ pub(crate) fn verify_segments_with_digest_in(
     store: &ResidentStore,
     written_digest: Option<&str>,
 ) -> Result<(), CodecError> {
-    admitted_scratch(store)?;
+    admitted_scratch(store, manifest.checkpoint_codec())?;
     manifest.validate()?;
     let computed_digest;
     let digest = match written_digest {
@@ -1651,7 +1773,7 @@ fn reconstruct_segments(
         "other",
         add(
             ResidentStore::other_metadata_bytes(),
-            CODEC_OTHER_SCRATCH_BYTES,
+            CODEC_OTHER_SCRATCH_BYTES + manifest.checkpoint_codec().scratch_bytes(),
         )?,
         limits.ledger.other,
     )?;

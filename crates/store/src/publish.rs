@@ -14,10 +14,11 @@ use serde::Serialize;
 use crate::{
     ResidentStore,
     codec::{
-        AVERAGING_DIRECTORY, AverageBlob, CodecError, MANIFEST_MAX_BYTES, ParentIdentity,
-        PinnedDirectory, average_blob_identity, baseline_persistence, forecast_bytes,
-        validate_average_blobs, verify_average_blobs_in, verify_integrity_in,
-        verify_segments_with_digest_in, write_manifest_in, write_segments_in,
+        AVERAGING_DIRECTORY, AverageBlob, CheckpointCodec, CodecError, MANIFEST_MAX_BYTES,
+        ParentIdentity, PinnedDirectory, admitted_scratch, average_blob_identity,
+        baseline_persistence, forecast_bytes_with_codec, validate_average_blobs,
+        verify_average_blobs_in, verify_integrity_in, verify_segments_with_digest_in,
+        write_manifest_in, write_segments_in,
     },
 };
 
@@ -453,11 +454,12 @@ pub fn publish_with_boundary_and_average_blobs(
         min_free_bytes,
         free_space,
         blobs,
+        CheckpointCodec::Uncompressed,
         boundary,
     )
 }
 
-/// Explicit experimental retention. Legacy entry points retain their minimum
+/// Explicit experimental retention and codec. Legacy entry points retain their minimum
 /// of two generations.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_with_options(
@@ -470,6 +472,7 @@ pub fn publish_with_options(
     min_free_bytes: u64,
     free_space: impl FnMut(&Path) -> io::Result<u64>,
     blobs: &[AverageBlob],
+    codec: CheckpointCodec,
 ) -> Result<PublishReceipt, CodecError> {
     publish_with_boundary_and_options(
         lock,
@@ -481,6 +484,7 @@ pub fn publish_with_options(
         min_free_bytes,
         free_space,
         blobs,
+        codec,
         environment_boundary,
     )
 }
@@ -496,6 +500,7 @@ pub fn publish_with_boundary_and_options(
     min_free_bytes: u64,
     mut free_space: impl FnMut(&Path) -> io::Result<u64>,
     blobs: &[AverageBlob],
+    codec: CheckpointCodec,
     mut boundary: impl FnMut(&str) -> Result<(), CodecError>,
 ) -> Result<PublishReceipt, CodecError> {
     let started = Instant::now();
@@ -518,6 +523,14 @@ pub fn publish_with_boundary_and_options(
             "latest-only retention excludes averaging",
         ));
     }
+    if codec != CheckpointCodec::Uncompressed
+        && (averaging || store.regret_format() != crate::RegretFormat::F64)
+    {
+        return Err(CodecError::Incompatible(
+            "compressed checkpoint requires non-averaged f64 regrets",
+        ));
+    }
+    admitted_scratch(store, codec)?;
     let checkpoints = lock.run.join("checkpoints");
     let checkpoint_name = OsStr::new("checkpoints");
     let directory = match lock.directory.open_child_dir(checkpoint_name) {
@@ -540,7 +553,7 @@ pub fn publish_with_boundary_and_options(
         .checked_add(64 * 1024)
         .and_then(|bytes| bytes.checked_add((store.limits.shard_count as u64).checked_mul(64)?))
         .ok_or(CodecError::Invalid("generation receipt forecast overflow"))?;
-    let forecast = forecast_bytes(store)?
+    let forecast = forecast_bytes_with_codec(store, codec)?
         .checked_add(receipt_allowance)
         .and_then(|bytes| bytes.checked_add(POINTER_ALLOWANCE))
         .and_then(|bytes| bytes.checked_add(STAGING_ALLOCATION_ALLOWANCE))
@@ -657,6 +670,7 @@ pub fn publish_with_boundary_and_options(
         parent.clone(),
         trainer,
         logical_digest,
+        codec,
         &mut boundary,
     )?;
     let segment_write_nanos = elapsed(segment_started);
@@ -677,7 +691,7 @@ pub fn publish_with_boundary_and_options(
 
     // For single-generation retention, validate the staged bytes before
     // changing CURRENT. The normal reader verifies them again after rename.
-    if keep_generations == 1 {
+    if keep_generations == 1 || codec != CheckpointCodec::Uncompressed {
         boundary("before-staged-verification")?;
         verify_segments_with_digest_in(&stage, &manifest, store, Some(&manifest.physical_digest))?;
         boundary("after-staged-verification")?;

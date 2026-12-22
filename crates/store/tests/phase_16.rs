@@ -99,6 +99,96 @@ fn fault() -> CodecError {
 }
 
 #[test]
+fn compressed_resume() {
+    use rinnegan_store::{
+        RegretFormat,
+        codec::{CheckpointCodec, forecast_bytes_with_codec, read_manifest, verify_integrity},
+        publish::publish_with_options,
+        restore::recover_with_format,
+    };
+    let mut limits = ResidentLimits::default();
+    limits.ledger.other = 32 * 1024 * 1024;
+    let mut store = ResidentStore::new(namespace(), limits).unwrap();
+    for _ in 0..10 {
+        step(&mut store);
+    }
+    let mut manifests = Vec::new();
+    for codec in [
+        CheckpointCodec::Uncompressed,
+        CheckpointCodec::Zstd1,
+        CheckpointCodec::Zstd3,
+    ] {
+        let run = tempfile::tempdir().unwrap();
+        let lock = WriterLock::acquire(run.path()).unwrap();
+        let save = |state: &ResidentStore, parent, codec| {
+            publish_with_options(
+                &lock,
+                state,
+                json!({"fixture":"compression"}),
+                logical(state),
+                parent,
+                2,
+                FLOOR,
+                |_| Ok(u64::MAX),
+                &[],
+                codec,
+            )
+            .unwrap()
+        };
+        let first = save(&store, None, codec);
+        let (manifest, _) = read_manifest(&path(run.path(), 1)).unwrap();
+        assert_eq!(manifest.checkpoint_codec(), codec);
+        assert!(first.bytes_written <= forecast_bytes_with_codec(&store, codec).unwrap());
+        verify_integrity(&path(run.path(), 1), &manifest).unwrap();
+        manifests.push(manifest);
+        let recover = || {
+            recover_with_format(
+                &run.path().join("checkpoints"),
+                namespace(),
+                limits,
+                RegretFormat::F64,
+                |_| Ok(()),
+                |state, manifest| {
+                    assert_eq!(logical(&state), manifest.logical_digest);
+                    Ok(state)
+                },
+            )
+            .unwrap()
+        };
+        let mut restored = recover().value;
+        let mut expected = ResidentStore::new(namespace(), limits).unwrap();
+        for _ in 0..11 {
+            step(&mut expected);
+        }
+        step(&mut restored);
+        assert_eq!(logical(&restored), logical(&expected));
+        let next_codec = if codec == CheckpointCodec::Uncompressed {
+            CheckpointCodec::Zstd1
+        } else {
+            CheckpointCodec::Uncompressed
+        };
+        save(&restored, Some(first.identity), next_codec);
+        assert_eq!(logical(&recover().value), logical(&expected));
+        // The ordinary recovery path can fall back across codec versions.
+        fs::write(path(run.path(), 2).join("history-0000.bin"), b"bad").unwrap();
+        assert_eq!(logical(&recover().value), logical(&store));
+    }
+    for compressed in &manifests[1..] {
+        assert_eq!(compressed.major, 5);
+        assert_eq!(compressed.logical_digest, manifests[0].logical_digest);
+        assert_eq!(compressed.physical_digest, manifests[0].physical_digest);
+        // Full decoded canonical segments, including the generation header.
+        for (encoded, canonical) in compressed.segments.iter().zip(&manifests[0].segments) {
+            assert_eq!(encoded.checksum, canonical.checksum);
+            assert_eq!(
+                encoded.compression.as_ref().unwrap().decoded_bytes,
+                canonical.file_bytes
+            );
+        }
+    }
+}
+
+#[test]
 fn latest_only_atomic() {
     use rinnegan_store::publish::publish_with_boundary_and_options;
     let boundaries = [
@@ -173,6 +263,7 @@ fn latest_only_atomic() {
             FLOOR,
             |_| Ok(u64::MAX),
             &[],
+            rinnegan_store::codec::CheckpointCodec::Uncompressed,
             |boundary| {
                 if injected == boundary {
                     visited = true;
