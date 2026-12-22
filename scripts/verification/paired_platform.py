@@ -121,6 +121,9 @@ def interchange(evidence, executable, revision):
         raise RuntimeError("expected exactly two complete fixture groups")
     v.require_matching(manifests["windows"], manifests["linux"], "Windows/Linux group bytes")
     v.require_matching(manifests["windows"], manifests["docker"], "Windows/Docker group bytes")
+    official = v.ROOT / "target/verification/m16/primary-pilot/groups"
+    for name, digest in manifests["windows"].items():
+        v.require_matching(v.sha256(official / name), digest, f"qualified executable pilot group {name}")
     for group in (0, 1):
         win = v.object_receipt(evidence.run(f"windows-replay-linux-{group}",
             (executable, "paired-replay", *common, "--out", exchange / "linux",
@@ -134,7 +137,8 @@ def interchange(evidence, executable, revision):
         v.require_matching(win, lin, f"crossed group {group}")
         v.require_matching(win, con, f"restricted group {group}")
     return {"groups": 2, "hands_per_platform": 24, "bidirectional": True,
-            "restricted_docker": True, "group_sha256": manifests["windows"]}
+            "restricted_docker": True, "official_pilot_bytes_match": True,
+            "group_sha256": manifests["windows"]}
 
 
 def main():
