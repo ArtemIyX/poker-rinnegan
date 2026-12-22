@@ -8,6 +8,7 @@ use crate::{
         self, PassDecision, PruneMode, PruningConfig, PruningCounts, PruningExample,
         PruningPassCounts, PruningReason,
     },
+    targeted::{self, PathState, Targeting, Telemetry, TraceExample},
 };
 use rinnegan_abstraction::{
     MAX_MENU_WIDTH, MenuId, artifact::VerifiedArtifact, cache::AssignmentCache,
@@ -141,6 +142,8 @@ pub struct PassReport {
     pub peak_scratch_bytes: usize,
     pub trace_digest: String,
     pub trace: Vec<TraceEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targeted: Option<Telemetry>,
 }
 
 #[derive(Clone, Debug)]
@@ -416,8 +419,31 @@ impl SerialRun {
         cache: &mut AssignmentCache,
         trace: bool,
     ) -> Result<PassReport, TrainError> {
+        self.run_pass_inner(rules, model, cache, trace, None)
+    }
+
+    pub fn run_targeted_pass(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        cache: &mut AssignmentCache,
+        trace: bool,
+        targeting: &Targeting,
+    ) -> Result<PassReport, TrainError> {
+        targeting.trie.validate_rules(rules)?;
+        self.run_pass_inner(rules, model, cache, trace, Some(targeting))
+    }
+
+    fn run_pass_inner(
+        &mut self,
+        rules: &ValidatedRules,
+        model: &VerifiedArtifact,
+        cache: &mut AssignmentCache,
+        trace: bool,
+        targeting: Option<&Targeting>,
+    ) -> Result<PassReport, TrainError> {
         self.validate_run()?;
-        let mut draft = walk_pass(
+        let mut draft = walk_pass_with_pruning(
             &self.rows,
             self.identity,
             self.limits,
@@ -428,6 +454,9 @@ impl SerialRun {
             trace,
             [4; 3],
             None,
+            None,
+            false,
+            targeting,
         )?;
         let pass = self.next_pass;
         let target = Seat::ORDER[(pass % 6) as usize];
@@ -455,6 +484,7 @@ impl SerialRun {
             peak_scratch_bytes,
             trace_digest: draft.trace_digest,
             trace: draft.trace,
+            targeted: draft.targeted,
         };
         // All semantic errors, bounded resource checks and counter validation
         // precede mutation. BTreeMap insertion is bounded by the validated
@@ -608,6 +638,7 @@ pub(crate) struct PassDraft {
     pub trace: Vec<TraceEvent>,
     pub assignment_micros: u64,
     pub lookup_micros: u64,
+    pub targeted: Option<Telemetry>,
 }
 
 #[allow(clippy::too_many_arguments)] // Shared logical inputs are independent of storage.
@@ -636,6 +667,7 @@ pub(crate) fn walk_pass(
         choice_trace,
         None,
         false,
+        None,
     )
 }
 
@@ -653,7 +685,11 @@ pub(crate) fn walk_pass_with_pruning(
     choice_trace: Option<&mut ChoiceTraceBuffer>,
     pruning: Option<(PruningConfig, PassDecision)>,
     collect_examples: bool,
+    targeting: Option<&Targeting>,
 ) -> Result<PassDraft, TrainError> {
+    if targeting.is_some() && pruning.is_some() {
+        return Err(TrainError::Invalid("targeting requires unpruned R1"));
+    }
     if pass >= identity.stop_after_passes {
         return Err(TrainError::Invalid("pass exceeds stop boundary"));
     }
@@ -668,6 +704,16 @@ pub(crate) fn walk_pass_with_pruning(
     let context = HandContext::new(format!("micro-pass-{pass}"), deal(identity.seed, pass))?;
     let root = PublicState::with_context(rules, &context)?;
     cache.clear_deal();
+    if let Some(targeting) = targeting {
+        let requested = Telemetry::reserved_bytes(&targeting.trie);
+        if requested > limits.scratch_bytes {
+            return Err(capacity_error(
+                "targeted telemetry",
+                requested,
+                limits.scratch_bytes,
+            ));
+        }
+    }
     let mut walk = Walk {
         rows,
         context: &context,
@@ -692,7 +738,12 @@ pub(crate) fn walk_pass_with_pruning(
         trace_hash: blake3::Hasher::new(),
         assignment_nanos: 0,
         lookup_nanos: 0,
+        targeting,
+        targeted: targeting.map(|t| Telemetry::new(&t.trie)).transpose()?,
     };
+    if let Some(telemetry) = &walk.targeted {
+        walk.charge(telemetry.bytes())?;
+    }
     // Same bounded recursion and state/path accounting for both backends.
     walk.charge(
         limits
@@ -708,7 +759,11 @@ pub(crate) fn walk_pass_with_pruning(
     if let Some((_, decision)) = pruning {
         walk.counters.pruning_passes.record(pass, decision)?;
     }
-    let utility = walk.visit(root, &mut path)?;
+    let root_position = PathState::root(targeting.is_some());
+    if let Some(telemetry) = &mut walk.targeted {
+        telemetry.reach(root_position, target.index())?;
+    }
+    let utility = walk.visit(root, &mut path, root_position)?;
     let pruning_full_coverage = if collect_examples
         && pruning.is_some_and(|(_, decision)| decision.mode != PruneMode::Selective)
     {
@@ -736,6 +791,7 @@ pub(crate) fn walk_pass_with_pruning(
         trace: walk.trace,
         assignment_micros: walk.assignment_nanos / 1_000,
         lookup_micros: walk.lookup_nanos / 1_000,
+        targeted: walk.targeted,
     })
 }
 
@@ -763,6 +819,8 @@ struct Walk<'a> {
     trace_hash: blake3::Hasher,
     assignment_nanos: u64,
     lookup_nanos: u64,
+    targeting: Option<&'a Targeting>,
+    targeted: Option<Telemetry>,
 }
 
 impl Walk<'_> {
@@ -831,6 +889,8 @@ impl Walk<'_> {
         state: PublicState,
         path: &mut Vec<PathEdge>,
         edge: PathEdge,
+        position: PathState,
+        sampled: bool,
     ) -> Result<f64, TrainError> {
         if path.len() == self.limits.max_path {
             let required = path
@@ -840,7 +900,11 @@ impl Walk<'_> {
             return Err(capacity_error("path depth", required, self.limits.max_path));
         }
         path.push(edge);
-        let result = self.visit(state, path);
+        let next = position.advance(self.targeting.map(|t| &t.trie), edge);
+        if let Some(telemetry) = &mut self.targeted {
+            telemetry.edge(next, self.target.index(), sampled)?;
+        }
+        let result = self.visit(state, path, next);
         path.pop();
         result
     }
@@ -970,7 +1034,12 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn visit(&mut self, state: PublicState, path: &mut Vec<PathEdge>) -> Result<f64, TrainError> {
+    fn visit(
+        &mut self,
+        state: PublicState,
+        path: &mut Vec<PathEdge>,
+        position: PathState,
+    ) -> Result<f64, TrainError> {
         add(&mut self.nodes, 1)?;
         if self.nodes > self.limits.max_nodes {
             return Err(TrainError::ResourceCapacity {
@@ -1016,6 +1085,8 @@ impl Walk<'_> {
                     reveal_next(&state, self.context)?,
                     path,
                     PathEdge::Street(*next_street),
+                    position,
+                    false,
                 )
             }
             Phase::Showdown => {
@@ -1025,13 +1096,16 @@ impl Walk<'_> {
                 let settled = settle(&state, self.context)?;
                 #[cfg(feature = "worker-software-profile")]
                 software_profile::finish(settlement_started, Timer::Settlement, 0);
-                self.visit(settled, path)
+                self.visit(settled, path, position)
             }
             Phase::Betting { actor } => {
                 let actor = *actor;
                 let menu = MenuId::SmallV1.generate(&state, actor)?;
                 let actions = menu.actions();
                 if menu.is_forced() {
+                    if let Some(telemetry) = &mut self.targeted {
+                        telemetry.forced(position, self.target.index())?;
+                    }
                     add(&mut self.counters.streets[street].forced, 1)?;
                     self.event(TraceEvent::Forced {
                         path: path.clone(),
@@ -1042,6 +1116,8 @@ impl Walk<'_> {
                         apply(&state, actor, actions[0])?,
                         path,
                         PathEdge::ActionOrdinal(0),
+                        position,
+                        false,
                     );
                 }
                 let input = adapter::observation(&state, self.context, actor)?;
@@ -1078,7 +1154,96 @@ impl Walk<'_> {
                         &mut self.counters.streets[street].opponent_misses,
                         u64::from(miss),
                     )?;
+                    let selected = self.targeting.map_or(0, |t| t.choices(position));
+                    let mut proposal = None;
+                    let mut baseline_trace = None;
+                    if let Some(telemetry) = &mut self.targeted {
+                        let zero = if selected == 0 {
+                            0
+                        } else {
+                            let baseline = targeted::baseline_tickets(&policy)?;
+                            if (0..actions.len())
+                                .any(|i| selected & (1 << i) != 0 && baseline[i] != 0)
+                            {
+                                baseline_trace = Some(baseline);
+                            }
+                            (0..actions.len())
+                                .filter(|&i| selected & (1 << i) != 0 && baseline[i] == 0)
+                                .count() as u64
+                        };
+                        telemetry.opponent(position, self.target.index(), zero)?;
+                        if self.targeting.is_some_and(|t| t.treatment)
+                            && position.corrections < targeted::DEPTH_CAP
+                            && selected != 0
+                        {
+                            proposal = targeted::proposal(&policy, selected)?;
+                        }
+                    }
+                    if let Some(proposal) = proposal {
+                        let probabilities: [f64; MAX_MENU_WIDTH] =
+                            std::array::from_fn(|i| proposal.probability(i));
+                        let choice = self
+                            .draws
+                            .draw(DrawKind::Opponent, &probabilities[..actions.len()])?;
+                        let ratio = proposal.ratio(choice.index)?;
+                        let corrected = position.corrected(ratio)?;
+                        if let Some(telemetry) = &mut self.targeted {
+                            telemetry.example(TraceExample {
+                                pass: self.pass,
+                                node: position.node.ok_or(TrainError::Invalid(
+                                    "targeted proposal without trie node",
+                                ))?,
+                                unit53: choice
+                                    .unit53
+                                    .ok_or(TrainError::Invalid("targeted draw grid"))?,
+                                action: choice.index,
+                                depth: corrected.corrections,
+                                weight: corrected.weight,
+                                baseline: proposal.baseline,
+                                proposal: proposal.tickets,
+                                factor: ratio,
+                            });
+                        }
+                        self.event(TraceEvent::Opponent {
+                            key,
+                            visible_digest,
+                            actions: actions.to_vec(),
+                            policy: probabilities[..actions.len()].to_vec(),
+                            selected: choice.index,
+                            unit53: choice.unit53,
+                        })?;
+                        let value = self.descend(
+                            apply(&state, actor, actions[choice.index])?,
+                            path,
+                            PathEdge::ActionOrdinal(choice.index as u8),
+                            corrected,
+                            true,
+                        )?;
+                        let value = ratio * value;
+                        if !value.is_finite() {
+                            return Err(TrainError::Numeric("targeted downstream utility"));
+                        }
+                        return Ok(value);
+                    }
                     let choice = self.draws.draw(DrawKind::Opponent, &policy)?;
+                    if let (Some(baseline), Some(telemetry)) = (baseline_trace, &mut self.targeted)
+                    {
+                        telemetry.example(TraceExample {
+                            pass: self.pass,
+                            node: position
+                                .node
+                                .ok_or(TrainError::Invalid("targeted trace without trie node"))?,
+                            unit53: choice
+                                .unit53
+                                .ok_or(TrainError::Invalid("targeted draw grid"))?,
+                            action: choice.index,
+                            depth: position.corrections,
+                            weight: position.weight,
+                            baseline,
+                            proposal: baseline,
+                            factor: 1.0,
+                        });
+                    }
                     self.event(TraceEvent::Opponent {
                         key,
                         visible_digest,
@@ -1091,6 +1256,8 @@ impl Walk<'_> {
                         apply(&state, actor, actions[choice.index])?,
                         path,
                         PathEdge::ActionOrdinal(choice.index as u8),
+                        position,
+                        true,
                     );
                 }
                 add(&mut self.counters.streets[street].target_visits, 1)?;
@@ -1125,12 +1292,14 @@ impl Walk<'_> {
                             apply(&state, actor, action)?,
                             path,
                             PathEdge::ActionOrdinal(index as u8),
+                            position,
+                            false,
                         )?);
                     }
                 }
                 #[cfg(feature = "worker-software-profile")]
                 let emission_started = software_profile::start();
-                let (utility, delta) = if mask == full_mask {
+                let (utility, mut delta) = if mask == full_mask {
                     // Preserve the established arithmetic and trace for full traversals.
                     unit_regrets(&policy, &q)?
                 } else {
@@ -1166,6 +1335,17 @@ impl Walk<'_> {
                     > 1e-10
                 {
                     return Err(TrainError::Numeric("policy weighted delta sum"));
+                }
+                if position.weight != 1.0 {
+                    for d in &mut delta {
+                        *d *= position.weight;
+                        if !d.is_finite() {
+                            return Err(TrainError::Numeric("targeted upstream regret"));
+                        }
+                    }
+                }
+                if let Some(telemetry) = &mut self.targeted {
+                    telemetry.target(position, self.target.index(), street, &delta)?;
                 }
                 #[cfg(feature = "worker-software-profile")]
                 let delta_lookup_started = software_profile::start();

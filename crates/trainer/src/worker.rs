@@ -79,6 +79,7 @@ pub(crate) struct Chunk {
     pub pruning_examples: Vec<PruningExample>,
     pub pruning_full_coverage: [Option<FullTraceCoverage>; CHUNK_PASSES],
     pub counters: RunCounters,
+    pub targeted: Option<Box<crate::targeted::Telemetry>>,
     pub probes: ProbeStats,
     pub scratch: usize,
     pub cache: rinnegan_abstraction::cache::CacheStats,
@@ -100,6 +101,7 @@ impl Chunk {
             pruning_examples: Vec::new(),
             pruning_full_coverage: [None; CHUNK_PASSES],
             counters: RunCounters::default(),
+            targeted: None,
             probes: ProbeStats::default(),
             scratch: 0,
             cache: Default::default(),
@@ -120,6 +122,10 @@ impl Chunk {
                 .map(|sample| sample.key.path.capacity() * size_of::<crate::PathEdge>())
                 .sum::<usize>()
             + self.choice_trace.as_ref().map_or(0, |trace| trace.bytes())
+            + self
+                .targeted
+                .as_ref()
+                .map_or(0, |telemetry| telemetry.bytes())
     }
 
     fn prefix(&mut self, path: &[Edge]) -> Result<u32, TrainError> {
@@ -196,6 +202,7 @@ pub(crate) struct Inputs<'a> {
     pub epoch_passes: u64,
     pub buckets: [u16; 3],
     pub pruning: Option<PruningEpoch>,
+    pub targeting: Option<&'a crate::targeted::Targeting>,
 }
 
 pub(crate) fn run_chunk(
@@ -215,6 +222,18 @@ pub(crate) fn run_chunk(
         stats: Cell::new(ProbeStats::default()),
     };
     let mut chunk = Chunk::new(inputs.generation, id);
+    if let Some(targeting) = inputs.targeting {
+        capacity(
+            "targeted chunk output",
+            chunk
+                .bytes()
+                .checked_add(crate::targeted::Telemetry::reserved_bytes(&targeting.trie))
+                .ok_or(TrainError::Limit("targeted chunk output"))?,
+            CHUNK_BYTES,
+        )?;
+        chunk.targeted = Some(Box::new(crate::targeted::Telemetry::new(&targeting.trie)?));
+        capacity("targeted chunk output", chunk.bytes(), CHUNK_BYTES)?;
+    }
     if inputs.choice_trace_limit != 0 {
         let limit = inputs
             .choice_trace_limit
@@ -259,6 +278,7 @@ pub(crate) fn run_chunk(
             chunk.choice_trace.as_deref_mut(),
             pruning,
             collect_examples,
+            inputs.targeting,
         )?;
         // Conversion replays one bounded path and one fixed action layout at a time.
         let scratch = draft
@@ -268,6 +288,10 @@ pub(crate) fn run_chunk(
         capacity("traversal scratch", scratch, limits.scratch_bytes)?;
         chunk.scratch = chunk.scratch.max(scratch);
         chunk.counters = chunk.counters.checked_add(draft.counters)?;
+        if let (Some(total), Some(pass)) = (&mut chunk.targeted, &draft.targeted) {
+            total.merge(pass)?;
+            capacity("targeted chunk output", chunk.bytes(), CHUNK_BYTES)?;
+        }
         chunk.assignment_micros = chunk
             .assignment_micros
             .saturating_add(draft.assignment_micros);
