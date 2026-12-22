@@ -104,6 +104,31 @@ class PersistenceMemoryStudyTests(unittest.TestCase):
         self.assertFalse(result["parity"])
         self.assertFalse(result["qualified"])
 
+    def test_prior_screen_reconstruction_refuses_changed_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "commands" / "primary-shared-checksum-256-0-row-benchmark"
+            folder.mkdir(parents=True)
+            original = self.reader(800)
+            expected = {**original, "layout": "shared-checksum", "block_rows": 256,
+                        "cache_bytes": 0, "process_peak_bytes": 1234}
+            # Prior row phase contains no full-query coverage receipt.
+            del original["classification_sha256"]
+            del expected["classification_sha256"]
+            for filename, value in (("command.log", original), ("benchmark-result.json", expected),
+                                    ("measurement.json", {"peak_job_memory_bytes": 1234}),
+                                    ("request.json", {"argv": ["arena", "compact-index-benchmark",
+                                                               "--index-layout", "shared-checksum",
+                                                               "--block-rows", "256", "--cache-mib", "0"]}),
+                                    ("complete.json", {})):
+                (folder / filename).write_text(json.dumps(value), encoding="utf-8")
+            label = "primary-shared-checksum-256-0"
+            self.assertEqual(study.verified_screen_record(root, label, expected), expected)
+            changed = {**original, "row_stream_digest": "different"}
+            (folder / "command.log").write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                study.verified_screen_record(root, label, expected)
+
     def test_extent_and_invalid_ratios(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

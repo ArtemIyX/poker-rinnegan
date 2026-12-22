@@ -207,7 +207,7 @@ def config_bytes(mode, name, interval, model, observation=False):
 
 
 class Driver:
-    def __init__(self, out, trainer, arena, revision, protocol=PROTOCOL):
+    def __init__(self, out, trainer, arena, revision, protocol=PROTOCOL, prior=None):
         self.out = out
         self.trainer = trainer
         self.arena = arena
@@ -216,9 +216,11 @@ class Driver:
         self.resources = self.protocol["resources"]
         self.commands = out / "commands"
         self.commands.mkdir()
-        self.start = time.monotonic()
-        self.writes = 0
-        self.peak_staging = 0
+        self.prior_retained = 0 if prior is None else prior["retained_bytes"]
+        self.prior_peak = 0 if prior is None else prior["peak_staging_bytes"]
+        self.start = time.monotonic() - (0 if prior is None else prior["elapsed_seconds"])
+        self.writes = 0 if prior is None else prior["application_write_bytes"]
+        self.peak_staging = self.prior_peak
         self.sealed = False
         status = json.loads(subprocess.check_output(["grit", "status", "--json"], cwd=ROOT, text=True))
         require(status["branch"] == "P-18-fix" and status["head"] == revision
@@ -237,6 +239,11 @@ class Driver:
                                            for path in sorted((ROOT / "scripts/verification").glob("*.py"))},
             "driver_sha256": v.sha256(Path(__file__)),
         }
+        self.binding["binary_revision"] = revision if prior is None else prior["binary_revision"]
+        if prior is not None:
+            require(self.binding["workspace_sha256"] == prior["workspace_sha256"],
+                    "resume changes Rust/config workspace used to produce candidate binaries")
+            publish(out / "prior-budget.json", prior)
         publish(out / "study-manifest.json", self.binding)
 
     def verify_build(self):
@@ -249,9 +256,10 @@ class Driver:
             require(v.sha256(ROOT / relative) == expected, f"changed verification tool {relative}")
 
     def usage(self):
-        self.peak_staging = max(self.peak_staging, extent(self.out))
+        retained = self.prior_retained + extent(self.out)
+        self.peak_staging = max(self.peak_staging, retained)
         return {"elapsed_seconds": time.monotonic() - self.start, "application_write_bytes": self.writes,
-                "retained_bytes": extent(self.out), "observed_peak_staging_bytes": self.peak_staging,
+                "retained_bytes": retained, "observed_peak_staging_bytes": self.peak_staging,
                 "free_bytes": shutil.disk_usage(self.out).free}
 
     def admit(self, reserve, elapsed_reserve=0):
@@ -297,7 +305,7 @@ class Driver:
             now = time.monotonic()
             if now - last_usage_check >= 1:
                 last_usage_check = now
-                self.peak_staging = max(self.peak_staging, extent(self.out))
+                self.peak_staging = max(self.peak_staging, self.prior_retained + extent(self.out))
                 require(self.peak_staging + ANCILLARY_RESERVE <= self.resources["evidence_staging_bytes"],
                         "live staging budget exhausted")
                 require(shutil.disk_usage(self.out).free >= self.resources["free_disk_floor_bytes"] + ANCILLARY_RESERVE,
@@ -315,7 +323,7 @@ class Driver:
         # Also charge failed attempts. Unknown I/O is never treated as zero.
         io = measured["application_write_bytes"]
         self.writes += max(io if io is not None else reserve, log.stat().st_size)
-        self.peak_staging = max(self.peak_staging, extent(self.out))
+        self.peak_staging = max(self.peak_staging, self.prior_retained + extent(self.out))
         publish(command_dir / "measurement.json", measured)
         if measured["exit"] != 0 or measured["launch_error"] or not measured["job_verified"]:
             raise RuntimeError(f"{label} failed; evidence retained in {command_dir}")
@@ -780,8 +788,11 @@ def ranking_parity(driver, snapshot, corpus, layout, block, cache):
             "candidate_sha256": actual["candidate_sha256"], "exact_ranking": True}
 
 
-def inference_study(driver, snapshots, corpus):
+def inference_study(driver, snapshots, corpus, resumed=None):
     settings = driver.protocol["inference"]
+    if resumed is not None:
+        finalist, previous_pairs = resumed
+        return inference_pairs(driver, snapshots[2], corpus, finalist, previous_pairs)
     layouts = [(layout, block, 0) for layout in LAYOUTS for block in settings["block_rows"]]
     micro = archive_micro_inputs(snapshots[0])
     # Fixture and micro screens establish streaming parity before 100K timings.
@@ -800,6 +811,12 @@ def inference_study(driver, snapshots, corpus):
     selected = best_layouts(medium)
     _, primary = screen_layouts(driver, snapshots[2], "10042368-f32", selected)
     finalist = best_layouts(primary)
+    return inference_pairs(driver, snapshots[2], corpus, finalist)
+
+
+def inference_pairs(driver, snapshot, corpus, finalist, previous_pairs=None):
+    settings = driver.protocol["inference"]
+    previous_pairs = previous_pairs or {}
     verdicts = {}
     for layout, block, cache in finalist:
         controls, candidates = [], []
@@ -807,20 +824,180 @@ def inference_study(driver, snapshots, corpus):
             control = ("legacy", 64, 0)
             proposed = (layout, block, cache)
             order = (control, proposed) if ordinal % 2 == 0 else (proposed, control)
-            pair = {}
-            for arm in order:
-                pair[arm] = reader_trial(driver, f"pair-{layout}-{ordinal}-{arm[0]}", snapshots[2],
-                                         *arm, corpus=corpus)
+            labels = {arm: f"pair-{layout}-{ordinal}-{arm[0]}" for arm in order}
+            # A complete paired sample can be reused exactly. An interrupted or
+            # one-sided pair is rerun in full to preserve matched launch order.
+            if all(label in previous_pairs for label in labels.values()):
+                pair = {arm: previous_pairs[label] for arm, label in labels.items()}
+            else:
+                pair = {}
+                for arm in order:
+                    pair[arm] = reader_trial(driver, labels[arm], snapshot, *arm, corpus=corpus)
             controls.append(pair[control])
             candidates.append(pair[proposed])
         verdict = paired_inference_gates(controls, candidates, layout, settings)
-        verdict["ranking"] = ranking_parity(driver, snapshots[2], corpus, layout, block, cache)
+        verdict["ranking"] = ranking_parity(driver, snapshot, corpus, layout, block, cache)
         verdict["block_rows"], verdict["cache_bytes"] = block, cache
         verdicts[layout] = verdict
     for layout in LAYOUTS:
         if layout not in verdicts:
             verdicts[layout] = {"qualified": False, "status": "unmeasured at primary", "reason": "screen or admission did not advance"}
     publish(driver.out / "inference-verdicts.json", verdicts)
+
+
+def verified_screen_record(old, label, expected, blueprint=None, arena=None):
+    folder = old / "commands" / (label + "-row-benchmark")
+    require((folder / "complete.json").is_file(), "missing completed screen command")
+    actual = parse_command_json((folder / "command.log").read_text(encoding="utf-8"))
+    measurement = read(folder / "measurement.json")
+    request = read(folder / "request.json")
+    args = request["argv"]
+    require(args[1] == "compact-index-benchmark", "prior benchmark command differs")
+    if blueprint is not None:
+        require(Path(args[args.index("--blueprint") + 1]).resolve() == blueprint.resolve(),
+                "prior benchmark blueprint path differs")
+    if arena is not None:
+        require(Path(args[0]).resolve() == arena.resolve(), "prior benchmark executable path differs")
+    actual.update(layout=args[args.index("--index-layout") + 1],
+                  block_rows=int(args[args.index("--block-rows") + 1]),
+                  cache_bytes=int(args[args.index("--cache-mib") + 1]) * MIB,
+                  process_peak_bytes=measurement["peak_job_memory_bytes"])
+    if "full_query_report" in expected:
+        coverage = old / "commands" / (label + "-full-query")
+        require((coverage / "complete.json").is_file(), "missing completed full query command")
+        report = parse_command_json((coverage / "command.log").read_text(encoding="utf-8"))
+        digest = v.sha256(old / "classifications" / (label + ".jsonl"))
+        actual["classification_sha256"] = digest
+        actual["workloads"]["full-query"] = {"timing": report["lookup_latency"]}
+        actual["full_query_report"] = report
+        actual["full_query_process_peak_bytes"] = read(coverage / "measurement.json")["peak_job_memory_bytes"]
+        for key in ("index_bytes", "cache_bytes", "scratch_bytes", "peak_cache_bytes"):
+            actual["final_memory"][key] = max(actual["final_memory"][key], report["reader_memory"][key])
+    require(actual == expected == read(folder / "benchmark-result.json"),
+            "prior screen or paired measurement no longer matches its sealed command")
+    return actual
+
+
+def resume_screen(old, trainer, arena, elapsed_floor, protocol_path=PROTOCOL):
+    """Reuse only sealed exact-input evidence; account unknown interrupted writes by reserve."""
+    require(finite_positive(elapsed_floor), "prior elapsed wall-time floor is required")
+    old = old.resolve()
+    settings = read(protocol_path)
+    binding = read(old / "study-manifest.json")
+    old_manifest_sha = v.sha256(old / "study-manifest.json")
+    for path, key in ((trainer, "trainer_sha256"), (arena, "arena_sha256"),
+                      (protocol_path, "protocol_sha256"), (OCCUPANCY, "occupancy_protocol_sha256"),
+                      (RELEASE, "release_protocol_sha256")):
+        require(v.sha256(path) == binding[key], f"resume binary or protocol mismatch: {path}")
+    require(v.source_digest(ROOT) == binding["workspace_sha256"], "resume changed compiled Rust/config workspace")
+    prior = read(old / "prior-budget.json") if (old / "prior-budget.json").is_file() else {}
+    carry_writes = prior.get("application_write_bytes", 0)
+    carry_retained = prior.get("retained_bytes", 0)
+    peak = prior.get("peak_staging_bytes", 0)
+    completed = []
+    interrupted = []
+    reserved = 0
+    elapsed = 0.0
+    for folder in sorted((old / "commands").iterdir()):
+        request = read(folder / "request.json")
+        require(request["build"] == binding, "prior command is bound to another study")
+        measured = None
+        if (folder / "measurement.json").is_file():
+            measured = read(folder / "measurement.json")
+            require(measured["argv"] == request["argv"] and measured["cwd"] == request["cwd"],
+                    "prior command measurement changed")
+            elapsed += measured["elapsed_seconds"]
+        if measured is None or measured["application_write_bytes"] is None:
+            reserved += request["reserve_bytes"]
+        else:
+            carry_writes += measured["application_write_bytes"]
+        complete = folder / "complete.json"
+        if complete.is_file():
+            receipt = read(complete)
+            require(receipt["measurement"] == measured
+                    and v.sha256(folder / "command.log") == receipt["log_sha256"],
+                    "prior complete receipt changed")
+            for path, record in receipt["outputs"].items():
+                path = Path(path)
+                require(path.is_relative_to(old) and path.stat().st_size == record["bytes"]
+                        and v.sha256(path) == record["sha256"], "prior output changed")
+            peak = max(peak, receipt["usage"]["observed_peak_staging_bytes"])
+            completed.append(folder.name)
+        else:
+            interrupted.append({"command": folder.name, "reserve_bytes": request["reserve_bytes"],
+                                "measured": measured is not None})
+    current = extent(old)
+    # Conservatively count all retained files in addition to measured child
+    # writes (including logs) and the full reserve for unknown interrupted I/O.
+    summary_path = old / "study-summary.json"
+    previous_usage = read(summary_path)["usage"] if summary_path.is_file() else {}
+    elapsed_floor = max(elapsed_floor,
+                        math.ceil(max((file.stat().st_mtime for file in old.rglob("*") if file.is_file()))
+                                  - (old / "study-manifest.json").stat().st_mtime),
+                        elapsed, previous_usage.get("elapsed_seconds", 0) - prior.get("elapsed_seconds", 0))
+    ledger = {
+        "source_study": str(old), "source_manifest_sha256": old_manifest_sha,
+        "binary_revision": binding.get("binary_revision", binding["revision"]),
+        "workspace_sha256": binding["workspace_sha256"],
+        "completed_commands": completed, "interrupted_commands": interrupted,
+        "interrupted_write_reserve_bytes": reserved,
+        "application_write_bytes": max(carry_writes + current + reserved,
+                                       previous_usage.get("application_write_bytes", 0) + reserved),
+        "retained_bytes": carry_retained + current,
+        "peak_staging_bytes": max(peak, carry_retained + current + reserved,
+                                  previous_usage.get("observed_peak_staging_bytes", 0)),
+        "elapsed_seconds": prior.get("elapsed_seconds", 0) + elapsed_floor,
+    }
+    # Reconstruct each completed screen from the actual receipts before
+    # trusting the selections carried forward to the primary pairs.
+    screened = {}
+    archive = ROOT / read(OCCUPANCY)["sources"]["archive"]
+    snapshots = {f'{item["passes"]}-f32': (archive / f'r1-{item["passes"]}.blueprint', item["sha256"])
+                 for item in settings["inputs"]["snapshots"]}
+    snapshots["100032-f32-cache"] = snapshots["100032-f32"]
+    micro = {label: (path, v.sha256(path)) for label, path, _ in archive_micro_inputs(None)}
+    for stage in ("micro-f32", "micro-u8", "100032-f32", "100032-u8", "100032-f32-cache",
+                  "1042560-f32", "10042368-f32"):
+        blueprint, digest = (micro | snapshots)[stage]
+        require(v.sha256(blueprint) == digest, "resume screen blueprint bytes changed")
+        result = read(old / f"{stage}-screen.json")
+        require(result and result[0]["layout"] == "legacy", "prior screen has no legacy reference")
+        for record in result:
+            layout, block, cache = record["layout"], record["block_rows"], record["cache_bytes"]
+            label = f"{stage}-legacy" if layout == "legacy" else f"{stage}-{layout}-{block}-{cache}"
+            verified_screen_record(old, label, record, blueprint=blueprint, arena=arena)
+            require(same_rows(result[0], record), "prior screen contains semantic mismatch")
+        screened[stage] = result
+    primary = screened["10042368-f32"]
+    require(primary[0]["rows"] == settings["inference"]["primary_rows"], "prior primary row count differs")
+    admitted = {}
+    for record in primary[1:]:
+        layout, block, cache = record["layout"], record["block_rows"], record["cache_bytes"]
+        index = reduction(primary[0]["final_memory"]["index_bytes"], record["final_memory"]["index_bytes"])
+        if at_least(index, settings["inference"]["index_min_reduction"][layout]):
+            admitted[(layout, block, cache)] = record
+    finalists = best_layouts(admitted)
+    previous_pairs = {}
+    for layout, _, _ in finalists:
+        for ordinal in range(settings["inference"]["paired_repeats"]):
+            for arm in ("legacy", layout):
+                label = f"pair-{layout}-{ordinal}-{arm}"
+                result = old / "commands" / (label + "-row-benchmark") / "benchmark-result.json"
+                if result.is_file():
+                    value = read(result)
+                    if "full_query_report" in value:
+                        verified = verified_screen_record(old, label, value,
+                                                          blueprint=snapshots["10042368-f32"][0], arena=arena)
+                        require(same_rows(primary[0], verified)
+                                and verified["classification_sha256"] == read(OCCUPANCY)["sources"]["primary_queries_sha256"]
+                                and verified["full_query_report"]["total"]["counts"]["exact"] == settings["inference"]["exact_results"],
+                                "prior paired result differs from the frozen primary")
+                        previous_pairs[label] = verified
+    ledger["primary_finalists"] = [list(item) for item in finalists]
+    ledger["screen_file_sha256"] = {f"{stage}-screen.json": v.sha256(old / f"{stage}-screen.json")
+                                         for stage in screened}
+    ledger["reusable_completed_pair_arms"] = sorted(previous_pairs)
+    return ledger, (finalists, previous_pairs)
 
 
 def main():
@@ -830,14 +1007,28 @@ def main():
     parser.add_argument("--arena", required=True, type=Path)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--stage", choices=("all", "training", "inference"), default="all")
+    parser.add_argument("--resume-screen", type=Path, help="Reuse a prior exact-input screen and complete pairs")
+    parser.add_argument("--prior-wall-seconds", type=float, help="Conservative elapsed time floor for interrupted study")
     args = parser.parse_args()
     out = args.out.resolve()
     evidence_root = (ROOT / read(PROTOCOL)["evidence_root"]).resolve()
     require(out.is_relative_to(evidence_root) and out != evidence_root, "study must have an isolated evidence root")
+    trainer, arena = args.trainer.resolve(), args.arena.resolve()
+    prior, resumed = None, None
+    if args.resume_screen is not None:
+        require(args.stage == "inference" and args.resume_screen.resolve().is_relative_to(evidence_root),
+                "resume must continue inference in the same evidence envelope")
+        prior, resumed = resume_screen(args.resume_screen, trainer, arena, args.prior_wall_seconds)
+    else:
+        require(args.prior_wall_seconds is None, "prior elapsed floor requires a prior study")
     out.mkdir(parents=True, exist_ok=False)
     with _lock_file(out / "study.lock"):
-        driver = Driver(out, args.trainer.resolve(), args.arena.resolve(), args.revision)
+        driver = Driver(out, trainer, arena, args.revision, prior=prior)
         errors = {}
+        if prior is not None:
+            previous_stop = args.resume_screen / "training-stopped.json"
+            if previous_stop.is_file():
+                errors["training"] = read(previous_stop)["reason"]
         try:
             snapshots, corpus, bundle, approval = immutable_inputs(driver)
             before = verify_release(driver, "release-before", bundle, approval)
@@ -848,7 +1039,7 @@ def main():
                     if name == "training":
                         training_study(driver, snapshots[0], bundle)
                     else:
-                        inference_study(driver, snapshots, corpus)
+                        inference_study(driver, snapshots, corpus, resumed)
                 except RuntimeError as error:
                     errors[name] = str(error)
                     publish(out / f"{name}-stopped.json", {"reason": str(error), "usage": driver.usage()})
