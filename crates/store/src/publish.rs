@@ -434,6 +434,66 @@ pub fn publish_with_boundary_and_average_blobs(
     parent: Option<ParentIdentity>,
     keep_generations: usize,
     min_free_bytes: u64,
+    free_space: impl FnMut(&Path) -> io::Result<u64>,
+    blobs: &[AverageBlob],
+    boundary: impl FnMut(&str) -> Result<(), CodecError>,
+) -> Result<PublishReceipt, CodecError> {
+    if keep_generations < 2 {
+        return Err(CodecError::Invalid(
+            "resident retention requires two generations",
+        ));
+    }
+    publish_with_boundary_and_options(
+        lock,
+        store,
+        trainer,
+        logical_digest,
+        parent,
+        keep_generations,
+        min_free_bytes,
+        free_space,
+        blobs,
+        boundary,
+    )
+}
+
+/// Explicit experimental retention. Legacy entry points retain their minimum
+/// of two generations.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with_options(
+    lock: &WriterLock,
+    store: &ResidentStore,
+    trainer: serde_json::Value,
+    logical_digest: String,
+    parent: Option<ParentIdentity>,
+    keep_generations: usize,
+    min_free_bytes: u64,
+    free_space: impl FnMut(&Path) -> io::Result<u64>,
+    blobs: &[AverageBlob],
+) -> Result<PublishReceipt, CodecError> {
+    publish_with_boundary_and_options(
+        lock,
+        store,
+        trainer,
+        logical_digest,
+        parent,
+        keep_generations,
+        min_free_bytes,
+        free_space,
+        blobs,
+        environment_boundary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with_boundary_and_options(
+    lock: &WriterLock,
+    store: &ResidentStore,
+    trainer: serde_json::Value,
+    logical_digest: String,
+    parent: Option<ParentIdentity>,
+    keep_generations: usize,
+    min_free_bytes: u64,
     mut free_space: impl FnMut(&Path) -> io::Result<u64>,
     blobs: &[AverageBlob],
     mut boundary: impl FnMut(&str) -> Result<(), CodecError>,
@@ -448,9 +508,14 @@ pub fn publish_with_boundary_and_average_blobs(
             "averaging requires f64 regret storage",
         ));
     }
-    if keep_generations < 2 {
+    if keep_generations == 0 {
         return Err(CodecError::Invalid(
-            "resident retention requires two generations",
+            "resident retention requires at least one generation",
+        ));
+    }
+    if keep_generations == 1 && averaging {
+        return Err(CodecError::Incompatible(
+            "latest-only retention excludes averaging",
         ));
     }
     let checkpoints = lock.run.join("checkpoints");
@@ -522,6 +587,29 @@ pub fn publish_with_boundary_and_average_blobs(
     }
     let parent_verify_nanos = elapsed(parent_verify_started);
 
+    // Persist the recovery policy independently of CURRENT. Interrupted cleanup
+    // can leave older complete files which must not become fallback candidates.
+    let latest_only = OsStr::new("LATEST_ONLY");
+    match directory.open_file(latest_only) {
+        Ok(_) if keep_generations != 1 => {
+            return Err(CodecError::Incompatible(
+                "latest-only run requires single retention",
+            ));
+        }
+        Ok(_) => {}
+        Err(CodecError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            if keep_generations == 1 {
+                boundary("before-latest-only-marker")?;
+                let mut marker = directory.create_file(latest_only)?;
+                marker.write_all(b"resident-latest-only-v1\n")?;
+                marker.sync_all()?;
+                directory.sync()?;
+                boundary("after-latest-only-marker")?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+
     let mut latest_generation = highest_generation_in(&directory, u64::MAX)?.unwrap_or(0);
     // Receipts outlive generation directories. Never reuse their storage IDs,
     // even if an operator has removed a damaged generation before resuming.
@@ -587,6 +675,13 @@ pub fn publish_with_boundary_and_average_blobs(
     stage.sync()?;
     boundary("after-staging-sync")?;
 
+    // For single-generation retention, validate the staged bytes before
+    // changing CURRENT. The normal reader verifies them again after rename.
+    if keep_generations == 1 {
+        boundary("before-staged-verification")?;
+        verify_segments_with_digest_in(&stage, &manifest, store, Some(&manifest.physical_digest))?;
+        boundary("after-staged-verification")?;
+    }
     let completed_name = generation_name(generation);
 
     // Release the child handle before rename on Windows, keeping every
@@ -605,9 +700,11 @@ pub fn publish_with_boundary_and_average_blobs(
     };
     let bytes = pointer_bytes(&identity);
     let temporary_name = unique_name(".current");
+    boundary("before-pointer-write")?;
     let mut temporary = directory.create_file(OsStr::new(&temporary_name))?;
     temporary.write_all(&bytes)?;
     temporary.flush()?;
+    boundary("after-pointer-write")?;
     boundary("before-pointer-sync")?;
     temporary.sync_all()?;
     boundary("after-pointer-sync")?;
@@ -661,18 +758,22 @@ pub fn publish_with_boundary_and_average_blobs(
         });
         let receipt_name = format!("generation-receipt-{generation:06}.json");
         let receipt_stage = unique_name(".generation-receipt");
+        boundary("before-receipt-write")?;
         let mut receipt_file = lock.directory.create_file(OsStr::new(&receipt_stage))?;
         serde_json::to_writer(&mut receipt_file, &generation_receipt).map_err(io::Error::other)?;
         receipt_file.write_all(b"\n")?;
-        let receipt_sync = Instant::now();
+        boundary("after-receipt-write")?;
+        boundary("before-receipt-file-sync")?;
         receipt_file.sync_all()?;
-        sync_nanos.set(sync_nanos.get().saturating_add(elapsed(receipt_sync)));
+        boundary("after-receipt-file-sync")?;
         drop(receipt_file);
+        boundary("before-receipt-rename")?;
         lock.directory
             .rename_generation_noreplace(OsStr::new(&receipt_stage), OsStr::new(&receipt_name))?;
-        let receipt_sync = Instant::now();
+        boundary("after-receipt-rename")?;
+        boundary("before-receipt-directory-sync")?;
         lock.directory.sync()?;
-        sync_nanos.set(sync_nanos.get().saturating_add(elapsed(receipt_sync)));
+        boundary("after-receipt-directory-sync")?;
         Ok(())
     })();
     receipt_result.map_err(|error| CodecError::GenerationReceipt {

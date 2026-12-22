@@ -99,6 +99,108 @@ fn fault() -> CodecError {
 }
 
 #[test]
+fn latest_only_atomic() {
+    use rinnegan_store::publish::publish_with_boundary_and_options;
+    let boundaries = [
+        "before-history-write",
+        "after-history-header",
+        "after-history-write",
+        "before-history-sync",
+        "after-history-sync",
+        "before-history-close",
+        "before-rows-write",
+        "after-rows-header",
+        "after-rows-write",
+        "before-rows-sync",
+        "after-rows-sync",
+        "before-rows-close",
+        "before-regrets-write",
+        "after-regrets-header",
+        "after-regrets-write",
+        "before-regrets-sync",
+        "after-regrets-sync",
+        "before-regrets-close",
+        "before-manifest-write",
+        "after-manifest-write",
+        "before-manifest-sync",
+        "after-manifest-sync",
+        "before-staging-sync",
+        "after-staging-sync",
+        "before-staged-verification",
+        "after-staged-verification",
+        "before-generation-rename",
+        "after-generation-rename",
+        "before-generation-directory-sync",
+        "after-generation-directory-sync",
+        "before-pointer-write",
+        "after-pointer-write",
+        "before-pointer-sync",
+        "after-pointer-sync",
+        "before-pointer-replace",
+        "after-pointer-replace",
+        "before-pointer-directory-sync",
+        "after-pointer-directory-sync",
+        "before-verification",
+        "after-verification",
+        "before-receipt-write",
+        "after-receipt-write",
+        "before-receipt-file-sync",
+        "after-receipt-file-sync",
+        "before-receipt-rename",
+        "after-receipt-rename",
+        "before-receipt-directory-sync",
+        "after-receipt-directory-sync",
+        "before-retention",
+        "during-retention",
+        "after-retention-file-remove",
+        "after-retention",
+    ];
+    for injected in boundaries.into_iter().chain(["none"]) {
+        let run = tempfile::tempdir().unwrap();
+        let lock = WriterLock::acquire(run.path()).unwrap();
+        let mut store = new_store();
+        step(&mut store);
+        let first = save(&lock, &store, None);
+        step(&mut store);
+        let mut visited = false;
+        let result = publish_with_boundary_and_options(
+            &lock,
+            &store,
+            json!({"fixture":"phase16"}),
+            logical(&store),
+            Some(first.identity),
+            1,
+            FLOOR,
+            |_| Ok(u64::MAX),
+            &[],
+            |boundary| {
+                if injected == boundary {
+                    visited = true;
+                    return Err(fault());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(visited, injected != "none", "{injected}");
+        drop(lock);
+        let restored = load(run.path()).unwrap();
+        assert!([1, 2].contains(&restored.receipt.next_pass), "{injected}");
+        if restored.receipt.next_pass == 1 {
+            assert!(path(run.path(), 1).exists(), "{injected}");
+        }
+        let active = path(run.path(), restored.receipt.identity.generation);
+        if injected == "none" {
+            result.unwrap();
+            assert!(!path(run.path(), 1).exists());
+        }
+        // Even when a complete superseded generation survives cleanup
+        // interruption, latest-only recovery must not select it.
+        fs::write(active.join("regrets-0000.bin"), b"bad").unwrap();
+        assert!(load(run.path()).is_err(), "{injected}");
+    }
+}
+
+#[test]
 fn torn_publish() {
     // Inject deterministic errors at identical durability boundaries; the CLI
     // supervisor independently kills real subprocesses at these boundaries.

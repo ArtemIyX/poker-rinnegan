@@ -293,9 +293,37 @@ pub fn recover_with_format<T>(
     expected_namespace: Namespace,
     limits: ResidentLimits,
     format: RegretFormat,
+    validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
+    validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
+) -> Result<Recovery<T>, CodecError> {
+    recover_with_format_and_retention(
+        checkpoints,
+        expected_namespace,
+        limits,
+        format,
+        2,
+        validate_metadata,
+        validate_state,
+    )
+}
+
+/// For latest-only runs, a valid CURRENT is the sole recovery authority.
+/// Unpublished or leftover generations cannot silently roll back training.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_with_format_and_retention<T>(
+    checkpoints: &Path,
+    expected_namespace: Namespace,
+    limits: ResidentLimits,
+    format: RegretFormat,
+    keep_generations: usize,
     mut validate_metadata: impl FnMut(&Manifest) -> Result<(), CodecError>,
     mut validate_state: impl FnMut(ResidentStore, &Manifest) -> Result<T, CodecError>,
 ) -> Result<Recovery<T>, CodecError> {
+    if keep_generations == 0 {
+        return Err(CodecError::Invalid(
+            "resident retention requires at least one generation",
+        ));
+    }
     if format == RegretFormat::F32 {
         // An incompatible floating-point environment is a terminal numeric
         // refusal, independent of which complete generation is available.
@@ -308,6 +336,13 @@ pub fn recover_with_format<T>(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let checkpoints = PinnedDirectory::open(checkpoints)?;
+    let strict = match checkpoints.open_file(OsStr::new("LATEST_ONLY")) {
+        Ok(_) => true,
+        Err(CodecError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            keep_generations == 1
+        }
+        Err(error) => return Err(error),
+    };
     let mut rejected = Vec::new();
     let mut rejected_total = 0;
     let mut pointer_error;
@@ -347,7 +382,7 @@ pub fn recover_with_format<T>(
                         receipt,
                     });
                 }
-                Err(error) if terminal(&error) => return Err(error),
+                Err(error) if terminal(&error) || strict => return Err(error),
                 Err(error) => {
                     pointer_error = Some(error.to_string());
                     rejection(
@@ -368,6 +403,7 @@ pub fn recover_with_format<T>(
                 }
             }
         }
+        Err(error) if strict => return Err(error),
         Err(error) => pointer_error = Some(error.to_string()),
     }
 
