@@ -1,4 +1,5 @@
 """Independent checks for measurement admission and paired qualification gates."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +25,19 @@ class PersistenceMemoryStudyTests(unittest.TestCase):
                     self.assertEqual(storage["keep_generations"], mode.keep)
                     self.assertEqual(storage.get("zstd_level", 0), mode.zstd)
                     self.assertEqual(storage.get("save_interval_seconds"), 2 if mode.save == "interval" else None)
+
+    def test_command_log_accepts_only_exact_planning_preface(self):
+        final = {"status": "ok", "next_pass": 96}
+        preface = {"save_policy": "on-exit", "export_blueprint": False, "retention": 1,
+                   "loss_warning": ("Unexpected termination can lose all work after the last "
+                                    "verified checkpoint. Blueprint files cannot resume training.")}
+        self.assertEqual(study.parse_command_json(json.dumps(final)), final)
+        self.assertEqual(study.parse_command_json(json.dumps(preface) + "\n" + json.dumps(final)), final)
+        for malformed in (json.dumps(final) + "\n" + json.dumps(final),
+                          json.dumps(preface) + "\n" + json.dumps(final) + "\n{}",
+                          json.dumps(preface) + "\n[]"):
+            with self.assertRaises((RuntimeError, ValueError)):
+                study.parse_command_json(malformed)
 
     def test_schema2_launch_omits_cpu_override(self):
         for mode in study.MODES:

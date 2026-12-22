@@ -15,6 +15,7 @@ import blueprint_platform as platform
 import coverage_qualification as coverage
 import paired_arena as paired
 import resident_recovery as recovery
+from persistence_memory_study import parse_command_json
 import verify as v
 
 ROOT = v.ROOT
@@ -144,8 +145,8 @@ def checkpoint_exchange(evidence, win, lin):
             "--workdir", "/exchange", "--entrypoint", "/trainer", platform.BUILDER, *args))
 
     def boundary(output, expected):
-        v.training_receipt(output, expected)
-        receipt = v.object_receipt(output, "compressed platform boundary")
+        receipt = parse_command_json(output)
+        v.training_receipt(json.dumps(receipt), expected)
         if receipt["last_committed_pass"] != expected or receipt["last_durable_pass"] != expected:
             raise RuntimeError("checkpoint was not durably committed")
         return recovery.semantic_boundary(receipt)

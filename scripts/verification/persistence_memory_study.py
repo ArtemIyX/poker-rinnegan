@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import shutil
 import statistics
 import subprocess
@@ -37,6 +38,22 @@ ANCILLARY_RESERVE = 16 * MIB
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def parse_command_json(text):
+    """Success is a JSON object with at most one exact schema-2 planning warning."""
+    first, end = json.JSONDecoder().raw_decode(text.lstrip())
+    require(isinstance(first, dict), "expected an object command receipt")
+    remainder = text.lstrip()[end:].strip()
+    if not remainder:
+        return first
+    require(set(first) == {"save_policy", "export_blueprint", "retention", "loss_warning"}
+            and first["loss_warning"] == ("Unexpected termination can lose all work after the last "
+                                          "verified checkpoint. Blueprint files cannot resume training."),
+            "unexpected preface in command log")
+    final = json.loads(remainder)
+    require(isinstance(final, dict), "expected final object command receipt")
+    return final
 
 
 def extent(path):
@@ -212,7 +229,12 @@ class Driver:
             "arena_sha256": v.sha256(arena), "occupancy_protocol_sha256": v.sha256(OCCUPANCY),
             "release_protocol_sha256": v.sha256(RELEASE), "lock_sha256": v.sha256(ROOT / "Cargo.lock"),
             "rustc": subprocess.check_output(["rustc", "-Vv"], cwd=ROOT, text=True),
-            "python": sys.version, "host": os.environ.get("PROCESSOR_IDENTIFIER"),
+            "python": sys.version,
+            "host": {"os": platform.platform(), "cpu": os.environ.get("PROCESSOR_IDENTIFIER"),
+                     "logical_processors": os.cpu_count(), "evidence_volume": str(out.anchor),
+                     "initial_free_bytes": shutil.disk_usage(out).free},
+            "verification_tools_sha256": {str(path.relative_to(ROOT)): v.sha256(path)
+                                           for path in sorted((ROOT / "scripts/verification").glob("*.py"))},
             "driver_sha256": v.sha256(Path(__file__)),
         }
         publish(out / "study-manifest.json", self.binding)
@@ -223,6 +245,8 @@ class Driver:
                           (RELEASE, "release_protocol_sha256")):
             require(v.sha256(path) == self.binding[key], f"changed study input {path}")
         require(v.source_digest(ROOT) == self.binding["workspace_sha256"], "changed study source")
+        for relative, expected in self.binding["verification_tools_sha256"].items():
+            require(v.sha256(ROOT / relative) == expected, f"changed verification tool {relative}")
 
     def usage(self):
         self.peak_staging = max(self.peak_staging, extent(self.out))
@@ -308,7 +332,7 @@ class Driver:
 
     def json_command(self, *args, **kwargs):
         log, measured = self.command(*args, **kwargs)
-        return read(log), measured
+        return parse_command_json(log.read_text(encoding="utf-8")), measured
 
     def local_write(self, path, data):
         self.admit(len(data) + ANCILLARY_RESERVE)
