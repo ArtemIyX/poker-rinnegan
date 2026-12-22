@@ -157,14 +157,38 @@ def restricted(evidence, linux_path):
     return {"test_executable_sha256": v.sha256(linux_path / "targeted-branch-linux")}
 
 
-def interchange(evidence, win_path, linux_path, fixture_run, selection):
-    """Continue identical copies on both platforms, then exchange all artifacts."""
+def interchange(evidence, win_path, linux_path, fixture_run, selection, fixture_manifest):
+    """Fork the same verified parent on both platforms, then exchange artifacts."""
     origin = v.inventory(fixture_run)
     require(origin, "missing treatment checkpoint fixture")
-    for label in ("windows", "linux"):
-        shutil.copytree(fixture_run, evidence.path / label)
-        v.require_matching(v.inventory(evidence.path / label), origin, label + " copied treatment")
+    fixture = read(fixture_manifest)
+    v.require_matching(Path(fixture["treatment"]["run"]).resolve(), fixture_run, "sealed fixture treatment")
+    v.require_matching(Path(fixture["selection"]).resolve(), selection, "sealed fixture selection")
+    parent = Path(fixture["parent_run"])
+    parent_inventory = v.inventory(parent)
+    copied_parent = evidence.path / "parent"
+    shutil.copytree(parent, copied_parent)
+    v.require_matching(v.inventory(copied_parent), parent_inventory, "copied parent")
+    model = Path(fixture["model"])
+    shutil.copytree(model.parent, evidence.path / "model")
+    v.require_matching(v.inventory(model.parent), v.inventory(evidence.path / "model"), "copied model")
     shutil.copy2(selection, evidence.path / "selection.json")
+    fork = evidence.path / "fork.json"
+    shutil.copy2(fixture["treatment"]["fork"], fork)
+    config_source = Path(fixture["treatment"]["config"])
+    text = config_source.read_text(encoding="utf-8")
+    config_paths = {}
+    runs = {}
+    for system in ("windows", "linux"):
+        config_dir = evidence.path / system / "configs"
+        shutil.copytree(config_source.parent, config_dir)
+        config = config_dir / config_source.name
+        artifact = (evidence.path / "model" / model.name).as_posix() if system == "windows" else "/exchange/model/" + model.name
+        replacement, count = re.subn(r'^artifact = "[^"]+"$', f'artifact = "{artifact}"', text, flags=re.MULTILINE)
+        require(count == 1, "fixture model configuration not uniquely bound")
+        config.write_text(replacement, encoding="utf-8")
+        config_paths[system] = config
+        runs[system] = evidence.path / system / "runs" / Path(fixture["treatment"]["run"]).name
 
     def exchange(label, system, executable, *args):
         def translate(arg):
@@ -194,12 +218,18 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection):
 
     states = {}
     for system in ("windows", "linux"):
+        activated = exchange(f"{system}-fork", system, "rinnegan",
+                             "resident", "--config", config_paths[system], "--checkpoint",
+                             "--import-run", copied_parent, "--targeted-fork", fork,
+                             "--until-pass", str(fixture["activation_pass"]))
+        v.require_matching(activated["next_pass"], fixture["activation_pass"], "initial fork boundary")
+        v.require_matching(activated["logical_digest"], read(fork)["parent_logical_digest"], "initial fork logical digest")
         states[system] = exchange(f"{system}-continue", system, "rinnegan",
-                                  "resume", "--run", evidence.path / system, "--additional-epochs", "1")
+                                  "resume", "--run", runs[system], "--additional-epochs", str(fixture["epochs"]))
     v.require_matching(semantic(states["windows"]), semantic(states["linux"]), "cross-platform continuation")
     blobs = {}
     for system, state in states.items():
-        run = evidence.path / system
+        run = runs[system]
         manifest = read(run / "checkpoints" / state["selected_generation"] / "manifest.json")
         blob = manifest["trainer"]["targeted_blob"]
         payload = run / f"targeted-state-{blob['digest']}.json"
@@ -208,7 +238,7 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection):
     v.require_matching(blobs["windows"], blobs["linux"], "targeted checkpoint sidecar bytes")
 
     for system, other in (("windows", "linux"), ("linux", "windows")):
-        run = evidence.path / other
+        run = runs[other]
         before = v.inventory(run)
         restored = exchange(system + "-cross-restore", system, "rinnegan",
                             "resume", "--run", run, "--additional-epochs", "0")
@@ -231,8 +261,8 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection):
         v.require_matching(first, v.sha256(evidence.path / f"linux.{suffix}"), suffix)
         result[suffix + "_sha256"] = first
 
-    rules = evidence.path / "windows/config/rules/sixmax-v1.toml"
-    model = evidence.path / "windows/cards/manifest.json"
+    rules = runs["windows"] / "config/rules/sixmax-v1.toml"
+    model = evidence.path / "model/manifest.json"
     protocol = v.sha256(ROOT / "docs/decisions/targeted-branch-v1.json")
     for batch in (1, 2):
         for system in ("windows", "linux"):
@@ -250,11 +280,13 @@ def interchange(evidence, win_path, linux_path, fixture_run, selection):
             digest = v.sha256(evidence.path / f"windows-{kind}-{batch}.jsonl")
             v.require_matching(digest, v.sha256(evidence.path / f"linux-{kind}-{batch}.jsonl"), kind)
             result[f"{kind}_{batch}_sha256"] = digest
-    v.require_matching(v.inventory(fixture_run), origin, "fixture parent inventory preserved")
+    v.require_matching(v.inventory(fixture_run), origin, "sealed treatment fixture preserved")
+    v.require_matching(v.inventory(parent), parent_inventory, "original parent preserved")
+    v.require_matching(v.inventory(copied_parent), parent_inventory, "copied parent preserved")
     return result
 
 
-def qualify(out, revision, fixture_run, selection):
+def qualify(out, revision, fixture_run, selection, fixture_manifest):
     status = json.loads(subprocess.check_output(["grit", "status", "--json"], cwd=ROOT, text=True))
     require(status["head"] == revision and not status["staged"] and not status["unstaged"],
             "platform verification requires committed candidate")
@@ -269,6 +301,7 @@ def qualify(out, revision, fixture_run, selection):
         "protocol_sha256": v.sha256(ROOT / "docs/decisions/targeted-branch-v1.json"),
         "fixture_inventory": v.inventory(fixture_run),
         "fixture_selection_sha256": v.sha256(selection),
+        "fixture_manifest_sha256": v.sha256(fixture_manifest),
     }
     started = time.monotonic()
     initial_free = shutil.disk_usage(out).free
@@ -303,7 +336,7 @@ def qualify(out, revision, fixture_run, selection):
             v.require_matching(summary["windows"]["tests"], summary["linux"]["tests"], "platform test totals")
             summary["restricted"], _ = stage("restricted", lambda evidence: restricted(evidence, linux_path))
             summary["interchange"], _ = stage("interchange", lambda evidence:
-                interchange(evidence, win_path, linux_path, fixture_run, selection))
+                interchange(evidence, win_path, linux_path, fixture_run, selection, fixture_manifest))
             summary["status"] = "pass"
         finally:
             summary["verification_resources"] = {
@@ -315,14 +348,78 @@ def qualify(out, revision, fixture_run, selection):
                 publish(out / "summary.json", summary)
 
 
+def retry_interchange(out, revision, fixture_run, selection, fixture_manifest):
+    """Reuse exact sealed build/test stages after a verification-driver correction."""
+    request = read(out / "request.json")
+    v.require_matching(request["revision"], revision, "original measured binary revision")
+    v.require_matching(request["workspace_sha256"], v.source_digest(ROOT), "unchanged compiled workspace")
+    v.require_matching(request["fixture_inventory"], v.inventory(fixture_run), "unchanged treatment fixture")
+    v.require_matching(request["fixture_selection_sha256"], v.sha256(selection), "unchanged fixture selection")
+    require(not (out / "summary.json").exists(), "platform qualification already complete")
+    started = time.monotonic()
+    initial_free = shutil.disk_usage(out).free
+    summary = {"status": "incomplete", **request}
+    stage_paths = {}
+    prior_receipts = {}
+    with _lock_file(out / "platform.lock"):
+        for label in ("native", "trigger", "linux", "restricted"):
+            receipt = out / (label + "-complete.json")
+            sealed = read(receipt)
+            evidence = out / sealed["evidence"]
+            v.require_matching(v.inventory(evidence), sealed["inventory"], "sealed previous " + label)
+            stage_paths[label] = evidence
+            prior_receipts[label] = v.sha256(receipt)
+            summary["windows" if label == "native" else label] = sealed["result"]
+        v.require_matching(summary["windows"]["tests"], summary["linux"]["tests"], "platform test totals")
+        correction = {
+            "original_request_sha256": v.sha256(out / "request.json"),
+            "compiled_workspace_sha256": v.source_digest(ROOT),
+            "corrected_driver_sha256": v.sha256(Path(__file__)),
+            "fixture_manifest_sha256": v.sha256(fixture_manifest),
+            "prior_stage_receipts": prior_receipts,
+        }
+        correction_path = out / "interchange-retry-request.json"
+        if correction_path.exists():
+            v.require_matching(read(correction_path), correction, "unchanged interchange retry request")
+        else:
+            publish(correction_path, correction)
+        summary["interchange_retry_request_sha256"] = v.sha256(correction_path)
+        try:
+            evidence = v.Evidence(out / f"interchange-retry-{time.time_ns()}")
+            summary["interchange"] = interchange(
+                evidence, stage_paths["native"], stage_paths["linux"],
+                fixture_run, selection, fixture_manifest,
+            )
+            v.require_matching(request["workspace_sha256"], v.source_digest(ROOT), "compiled workspace unchanged")
+            publish(out / "interchange-complete.json", {
+                "result": summary["interchange"], "evidence": evidence.path.name,
+                "inventory": v.inventory(evidence.path),
+                "retry_request_sha256": v.sha256(correction_path),
+            })
+            summary["status"] = "pass"
+        finally:
+            summary["verification_resources"] = {
+                "attempt_elapsed_seconds": time.monotonic() - started,
+                "initial_free_bytes": initial_free, "final_free_bytes": shutil.disk_usage(out).free,
+                "scope": "interchange retry; previous platform attempts retained",
+            }
+            publish(out / f"summary-{time.time_ns()}.json", summary)
+            if summary["status"] == "pass":
+                publish(out / "summary.json", summary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--fixture-run", type=Path, required=True)
     parser.add_argument("--selection", type=Path, required=True)
+    parser.add_argument("--fixture-manifest", type=Path, required=True)
+    parser.add_argument("--resume-interchange", action="store_true")
     args = parser.parse_args()
-    qualify(args.out.resolve(), args.revision, args.fixture_run.resolve(), args.selection.resolve())
+    operation = retry_interchange if args.resume_interchange else qualify
+    operation(args.out.resolve(), args.revision, args.fixture_run.resolve(),
+              args.selection.resolve(), args.fixture_manifest.resolve())
 
 
 if __name__ == "__main__":

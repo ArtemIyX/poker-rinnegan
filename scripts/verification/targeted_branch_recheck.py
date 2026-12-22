@@ -96,6 +96,20 @@ def audit_platform(platform):
             "interchange-complete.json", "trigger-complete.json"} <= receipts.keys():
         raise RuntimeError("platform stages incomplete")
     v.require_matching(summary["status"], "pass", "platform status")
+    if "interchange_retry_request_sha256" in summary:
+        correction_path = platform / "interchange-retry-request.json"
+        v.require_matching(v.sha256(correction_path), summary["interchange_retry_request_sha256"],
+                           "interchange correction request")
+        correction = read(correction_path)
+        v.require_matching(correction["original_request_sha256"], v.sha256(platform / "request.json"),
+                           "original platform request preserved")
+        v.require_matching(correction["compiled_workspace_sha256"], request["workspace_sha256"],
+                           "compiled workspace unchanged")
+        for label, digest in correction["prior_stage_receipts"].items():
+            v.require_matching(v.sha256(platform / (label + "-complete.json")), digest,
+                               "reused sealed stage")
+        v.require_matching(read(platform / "interchange-complete.json")["retry_request_sha256"],
+                           summary["interchange_retry_request_sha256"], "interchange retry receipt")
     receipts["request"] = v.sha256(platform / "request.json")
     receipts["summary"] = v.sha256(platform / "summary.json")
     return receipts
