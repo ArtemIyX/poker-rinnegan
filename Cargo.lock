@@ -548,6 +548,7 @@ dependencies = [
  "blake3",
  "rayon",
  "rinnegan-abstraction",
+ "rinnegan-arena",
  "rinnegan-cards",
  "rinnegan-cfr",
  "rinnegan-game",

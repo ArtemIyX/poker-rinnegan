@@ -22,4 +22,5 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+rinnegan-arena = { path = "../arena" }
 toml.workspace = true
