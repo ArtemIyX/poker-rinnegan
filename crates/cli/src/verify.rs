@@ -51,6 +51,17 @@ impl VerifiedBundle {
             .collect())
     }
 
+    pub fn files_under(&self, directory: &str) -> impl Iterator<Item = &FileIdentity> {
+        let prefix = format!("{directory}/");
+        self.files
+            .values()
+            .filter(move |file| file.path.starts_with(&prefix))
+    }
+
+    pub fn sha256(&self, path: &str) -> Result<String> {
+        crate::evidence::digest_sha256(&self.file(path)?)
+    }
+
     pub fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         read_json(&self.file(path)?)
     }
@@ -160,6 +171,35 @@ fn verify_predecessor(
     )?;
     rinnegan_arena::export::audit(&bundle.file(&roles.source)?, &blueprint)
         .map_err(|error| EvidenceError::Invalid(format!("predecessor source audit: {error}")))?;
+    let contract: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../docs/decisions/release-qualification-v1.json"
+    ))
+    .expect("frozen valid contract");
+    for (path, field) in [
+        (&roles.executable, "trainer_sha256"),
+        (&roles.source, "source_sha256"),
+        (&roles.checkpoint_current, "terminal_manifest_sha256"),
+    ] {
+        require(
+            bundle.sha256(path)? == contract["archive"][field],
+            format!("predecessor differs from frozen archive: {field}"),
+        )?;
+    }
+    let model_path = Path::new(&roles.model)
+        .parent()
+        .expect("model manifest directory")
+        .to_string_lossy()
+        .replace('\\', "/");
+    for (name, expected) in contract["archive"]["model_components"]
+        .as_object()
+        .expect("model component identities")
+    {
+        let path = format!("{model_path}/{name}");
+        require(
+            paths.contains(path.as_str()) && bundle.sha256(&path)? == *expected,
+            format!("frozen predecessor model mismatch: {path}"),
+        )?;
+    }
     Ok(inventory)
 }
 
@@ -205,6 +245,14 @@ pub fn load(root: &Path) -> Result<VerifiedBundle> {
     let path = secure_path(&root, MANIFEST)?;
     let manifest: ReleaseManifest = read_json(&path)?;
     let (_, manifest_digest) = digest_file(&path)?;
+    load_manifest(root, manifest, manifest_digest)
+}
+
+pub(crate) fn load_manifest(
+    root: PathBuf,
+    manifest: ReleaseManifest,
+    manifest_digest: String,
+) -> Result<VerifiedBundle> {
     require(manifest.schema == 1, "unsupported release manifest schema")?;
     require(
         !manifest.candidate_id.is_empty() && manifest.candidate_id.len() <= 128,
@@ -273,6 +321,53 @@ pub fn load(root: &Path) -> Result<VerifiedBundle> {
                 && report["run_spec"]["training"]["stop_after_passes"]
                     == crate::evidence::SCHEDULE_CEILING,
             "verified config identity report does not match release manifest",
+        )?;
+        require(
+            bundle.identity("candidate/rinnegan.exe")?.blake3 == identity.build,
+            "candidate executable differs from bound build identity",
+        )?;
+        let config_path = bundle.file("candidate/configs/local12-release.toml")?;
+        let config_text = fs::read_to_string(&config_path)
+            .map_err(|error| EvidenceError::Io("candidate config".into(), error))?;
+        let config: toml::Value = toml::from_str(&config_text)
+            .map_err(|error| EvidenceError::Invalid(format!("candidate config: {error}")))?;
+        require(
+            config
+                .get("abstraction")
+                .and_then(|value| value.get("artifact"))
+                .and_then(toml::Value::as_str)
+                == Some("../data/cards/local12/manifest.json"),
+            "candidate config artifact escapes frozen model location",
+        )?;
+        let frozen: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../docs/decisions/release-qualification-v1.json"
+        ))
+        .expect("frozen valid contract");
+        for (name, expected) in frozen["archive"]["model_components"]
+            .as_object()
+            .expect("frozen model components")
+        {
+            let path = format!("candidate/data/cards/local12/{name}");
+            require(
+                bundle.sha256(&path)? == *expected,
+                format!("candidate model differs from archive: {name}"),
+            )?;
+        }
+        let resolved = crate::config::release_identity_config(&config_path).map_err(|error| {
+            EvidenceError::Invalid(format!(
+                "independent candidate identity resolution: {error}"
+            ))
+        })?;
+        let observed = serde_json::to_value(resolved).expect("serializable run identity");
+        require(
+            observed == report["run_spec"],
+            "candidate identity report differs from independently resolved staged configuration",
+        )?;
+        require(
+            identity.model == "af42bcdf47a3716efd75a81d0cda42479ef14e779386d0e6fcf4987ecb4a0bd4"
+                && identity.schedule
+                    == "be936d982011a12dbb341768666df69a792121f864e26640efa8fd1946711070",
+            "candidate differs from frozen verified model or release schedule",
         )?;
     }
     if let Some(identity) = &bundle.manifest.predecessor {
@@ -358,7 +453,10 @@ pub struct Verification {
 }
 
 pub fn verify(root: &Path) -> Result<Verification> {
-    let bundle = load(root)?;
+    verify_loaded(load(root)?)
+}
+
+pub(crate) fn verify_loaded(bundle: VerifiedBundle) -> Result<Verification> {
     // Content validation is shared with independent claim derivation. A
     // missing gate is pending; contradictory or malformed evidence is invalid.
     crate::qualify::assess(&bundle)?;

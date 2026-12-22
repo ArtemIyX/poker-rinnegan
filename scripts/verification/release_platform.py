@@ -168,7 +168,17 @@ def qualify(out, revision):
                    "resident_recovery.py", "coverage_platform.py", "paired_statistics.py", "verify.py")}}
     summary = {"status": "incomplete", **request}
 
+    def verify_identity():
+        v.require_matching(v.source_digest(ROOT), initial, "integrated workspace identity")
+        v.require_matching(v.sha256(ROOT / "Dockerfile"), request["dockerfile_sha256"], "Dockerfile")
+        v.require_matching(v.sha256(ROOT / ".dockerignore"), request["dockerignore_sha256"], ".dockerignore")
+        v.require_matching(v.sha256(ROOT / "docs/decisions/release-qualification-v1.json"),
+                           request["contract_sha256"], "release contract")
+        for name, digest in request["script_sha256"].items():
+            v.require_matching(v.sha256(ROOT / "scripts/verification" / name), digest, name)
+
     def stage(name, execute):
+        verify_identity()
         receipt_path = out / (name + "-complete.json")
         if receipt_path.exists():
             receipt = paired.read(receipt_path)
@@ -177,6 +187,7 @@ def qualify(out, revision):
             return receipt["result"], evidence_path
         evidence = v.Evidence(out / f"{name}-{time.time_ns()}")
         result = execute(evidence)
+        verify_identity()
         paired.publish(receipt_path, {"result": result, "evidence": evidence.path.name,
                                      "inventory": v.inventory(evidence.path)})
         return result, evidence.path
@@ -204,11 +215,7 @@ def qualify(out, revision):
 
             summary["blueprint_interchange"], _ = stage("blueprint", blueprint_exchange)
             summary["group_interchange"], _ = stage("groups", group_exchange)
-            v.require_matching(v.source_digest(ROOT), initial, "integrated workspace identity")
-            v.require_matching(v.sha256(ROOT / "Dockerfile"), request["dockerfile_sha256"], "Dockerfile")
-            v.require_matching(v.sha256(ROOT / ".dockerignore"), request["dockerignore_sha256"], ".dockerignore")
-            for name, digest in request["script_sha256"].items():
-                v.require_matching(v.sha256(ROOT / "scripts/verification" / name), digest, name)
+            verify_identity()
             summary["status"] = "pass"
         finally:
             paired.publish(out / f"summary-{time.time_ns()}.json", summary)

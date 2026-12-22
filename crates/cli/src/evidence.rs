@@ -241,8 +241,14 @@ pub fn seal(root: &Path, draft: &Path) -> Result<crate::verify::Verification> {
         receipts: draft.receipts,
         predecessor,
     };
+    let mut bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| EvidenceError::Json(MANIFEST.into(), error))?;
+    bytes.push(b'\n');
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let bundle = crate::verify::load_manifest(root.clone(), manifest.clone(), digest)?;
+    let report = crate::verify::verify_loaded(bundle)?;
     publish_json(&root.join(MANIFEST), &manifest)?;
-    crate::verify::verify(&root)
+    Ok(report)
 }
 
 pub fn is_digest(value: &str) -> bool {
@@ -334,6 +340,24 @@ pub fn digest_file(path: &Path) -> Result<(u64, String)> {
         hash.update(&buffer[..length]);
     }
     Ok((count, hash.finalize().to_hex().to_string()))
+}
+
+pub fn digest_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let label = path.display().to_string();
+    let mut file = File::open(path).map_err(|error| EvidenceError::Io(label.clone(), error))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let length = file
+            .read(&mut buffer)
+            .map_err(|error| EvidenceError::Io(label.clone(), error))?;
+        if length == 0 {
+            break;
+        }
+        hash.update(&buffer[..length]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 pub fn check_file(root: &Path, identity: &FileIdentity) -> Result<()> {

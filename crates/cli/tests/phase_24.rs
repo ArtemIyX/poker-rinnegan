@@ -238,6 +238,32 @@ fn claim_boundary() {
         "pending"
     );
     assert_eq!(report["publication_eligible"], false);
+    let mut forged = report;
+    forged["claims"]["training_200000064"]["verdict"] = json!("verified_feasibility");
+    fs::write(
+        bundle.path().join("claims.json"),
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+    bundle.reject("/claims");
+}
+
+#[test]
+fn seal_does_not_publish_invalid_manifest() {
+    let bundle = Bundle::new();
+    let draft = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        draft.path(),
+        serde_json::to_vec(&json!({
+            "candidate_id":"fixture", "identity":bundle.manifest.identity,
+            "contract":"contract.json","receipts":["absent.json"],"identity_report":null,
+            "predecessor_roles":null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(rinnegan_cli::evidence::seal(bundle.path(), draft.path()).is_err());
+    assert!(!bundle.path().join("release-manifest.json").exists());
 }
 
 #[test]

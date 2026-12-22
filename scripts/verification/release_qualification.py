@@ -121,6 +121,13 @@ class Driver:
         self.commands.mkdir(exist_ok=True)
         self.blocked = None
         self.identity = v.sha256(executable)
+        # A previous certified refusal remains a launch blocker across restarts.
+        for path in sorted(self.commands.glob("*.receipt.json")):
+            receipt = read(path)
+            if receipt["state"].get("code") == "HOST_LIMIT":
+                log = path.with_name(path.name.replace(".receipt.json", ".log"))
+                verify_file(log, receipt["log_sha256"])
+                self.blocked = receipt
 
     def usage(self):
         receipts = [read(path) for path in self.commands.glob("*.receipt.json")]
@@ -144,6 +151,8 @@ class Driver:
             for key, value in inputs.items():
                 v.require_matching(receipt[key], value, label + " " + key)
             verify_file(log, receipt["log_sha256"])
+            if "output_file" in receipt:
+                verify_file(Path(receipt["output_file"]), receipt["output_sha256"])
             if receipt["state"].get("code") == "HOST_LIMIT":
                 self.blocked = receipt
             return receipt
@@ -162,6 +171,14 @@ class Driver:
         env = self.env.copy()
         if telemetry:
             env["RINNEGAN_TELEMETRY_FILE"] = str(self.commands / (label + ".telemetry.jsonl"))
+        run_path = Path(argv[argv.index("--run") + 1]) if "--run" in argv else None
+        if run_path is not None:
+            prior = [read(path) for path in self.commands.glob("*.receipt.json")]
+            prior = [item for item in prior if item.get("run") == str(run_path)]
+            if prior:
+                latest = max(prior, key=lambda item: item["completed_ns"])
+                v.require_matching(v.inventory(run_path), latest["run_inventory"],
+                                   "verified continuation input")
         publish(begin, inputs)
         options = {}
         if expected_stop is not None:
@@ -180,7 +197,13 @@ class Driver:
             elif command.get("timed_out"):
                 state["code"] = "WALL_LIMIT"
         receipt = dict(inputs, command=command, state=state, log_sha256=v.sha256(log),
-                       physical_available_bytes=progression.physical_available())
+                       physical_available_bytes=progression.physical_available(),
+                       completed_ns=time.time_ns())
+        if run_path is not None:
+            receipt.update(run=str(run_path), run_inventory=v.inventory(run_path))
+        if "--output" in argv and command["exit"] == 0:
+            output_file = Path(argv[argv.index("--output") + 1])
+            receipt.update(output_file=str(output_file), output_sha256=v.sha256(output_file))
         publish(path, receipt)
         if state.get("code") == "HOST_LIMIT":
             self.blocked = receipt
@@ -237,9 +260,25 @@ class Driver:
 
 def clone(source, destination):
     before = v.inventory(source)
+    receipt = destination.with_name(destination.name + ".clone.json")
     if not destination.exists():
+        if receipt.exists():
+            raise RuntimeError("clone receipt exists without copied run")
         local12.copy_run(source, destination)
         v.require_matching(v.inventory(destination), before, "independent copied run")
+        publish(receipt, {"source": str(source), "inventory": before})
+    else:
+        v.require_matching(read(receipt), {"source": str(source), "inventory": before},
+                           "clone source identity")
+        # A mutated drill must have its latest measured inventory.
+        if destination.parent.name == "recovery":
+            commands = destination.parent.parent / "commands"
+        else:
+            commands = destination.parent / "commands"
+        measured = [read(path) for path in commands.glob("*.receipt.json")]
+        measured = [item for item in measured if item.get("run") == str(destination)]
+        expected = max(measured, key=lambda item: item["completed_ns"])["run_inventory"] if measured else before
+        v.require_matching(v.inventory(destination), expected, "verified recovery copy")
     return destination
 
 
@@ -377,11 +416,16 @@ def qualification(driver, config, run, predecessor):
         return {"status": "pending", "reason": "control refused", "highest_verified_pass": 0}
     state = result["state"]
     local12.Qualification.boundary(state, result["command"], end, EPOCH)
-    local12.verify_pilot_events(run, state)
-    generation_receipts = sorted(run.glob("generation-receipt-*.json"))
+    protected = driver.out / "control-final-pair"
+    if protected.exists():
+        frozen = read(protected.with_name(protected.name + ".clone.json"))
+        v.require_matching(v.inventory(protected), frozen["inventory"], "preserved control final pair")
+    else:
+        protected = clone(run, protected)
+    local12.verify_pilot_events(protected, state)
+    generation_receipts = sorted(protected.glob("generation-receipt-*.json"))
     v.require_matching(len(generation_receipts), len(CONTRACT["durable_boundaries"]),
                        "immutable generation receipts")
-    protected = clone(run, driver.out / "control-final-pair")
     source = driver.export("control-export", run, end)
     if source is None:
         return {"status": "pending", "reason": "export refused", "highest_verified_pass": end}
@@ -397,6 +441,15 @@ def qualification(driver, config, run, predecessor):
         raise RuntimeError("restored blueprint missing")
     # Segmented extension is admitted by native forecasts at every requested boundary.
     highest = end
+    completed_segments = [read(path) for path in driver.commands.glob("scale-*.receipt.json")]
+    completed_segments = sorted((item["state"] for item in completed_segments
+                                 if item["command"]["exit"] == 0), key=lambda item: item["next_pass"])
+    for segment in completed_segments:
+        v.require_matching(segment["next_pass"] - segment["passes_this_invocation"], highest,
+                           "resumed extension chain")
+        if not (segment.get("forecast") or {}).get("admitted"):
+            raise RuntimeError("previous extension lacks admitted forecast")
+        highest = segment["next_pass"]
     for target in CONTRACT["scale_stops"][1:]:
         while highest < target:
             elapsed, writes = driver.usage()
@@ -423,10 +476,29 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--trainer", type=Path, required=True)
     parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--retry-from", type=Path,
+                        help="previous refused attempt; a new attempt requires improved guarded headroom")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     with progression.exclusive_run(out):
+        if args.retry_from is not None:
+            previous = args.retry_from.resolve()
+            if previous == out:
+                raise RuntimeError("retry requires a new attempt directory")
+            refusals = [read(path) for path in (previous / "commands").glob("*.receipt.json")
+                        if read(path)["state"].get("code") == "HOST_LIMIT"]
+            if not refusals:
+                raise RuntimeError("retry requires a measured HOST_LIMIT refusal")
+            last_available = max(item["physical_available_bytes"] for item in refusals)
+            current_available = progression.physical_available()
+            if (current_available <= last_available
+                    or current_available - BUDGET["host_guard_bytes"] < BUDGET["trainer_internal_bytes"]):
+                raise RuntimeError("guarded host availability has not improved enough for retry")
+            retry_receipt = out / "retry.json"
+            if not retry_receipt.exists():
+                publish(retry_receipt, {"previous": str(previous), "previous_available": last_available,
+                                        "measured_available": current_available})
         config, run, predecessor = stage(out)
         if args.stage_only:
             return

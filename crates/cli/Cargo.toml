@@ -22,6 +22,7 @@ rinnegan-trainer = { path = "../trainer" }
 rinnegan-store = { path = "../store" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 toml.workspace = true
 tempfile.workspace = true

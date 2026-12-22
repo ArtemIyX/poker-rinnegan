@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from release_qualification import CONTRACT_PATH, ROOT, publish, read, v
+from release_qualification import BUDGET, CONTRACT_PATH, ROOT, publish, read, v
 
 
 def invoke(executable, *args):
@@ -28,15 +28,25 @@ def copy(source, destination):
         shutil.copyfile(source, destination)
 
 
-def build(executable, candidate, offline, platform, bundle):
+def build(executable, candidate, offline, platform, bundle, verifier=None, previous_attempt=None):
+    verifier = verifier or executable
     # The bundle is sealed once. Existing manifests are independently rechecked.
     if (bundle / "release-manifest.json").exists():
-        return invoke(executable, "qualify", "--bundle", bundle)
+        manifest = read(bundle / "release-manifest.json")
+        expected = invoke(verifier, "evidence", "digest", "--file", executable)["blake3"]
+        v.require_matching(manifest["identity"]["build"], expected, "existing bundle executable")
+        qualification = invoke(verifier, "qualify", "--bundle", bundle)
+        claims = bundle / "claims.json"
+        if not claims.exists():
+            publish(claims, qualification)
+        else:
+            v.require_matching(read(claims)["claims"], qualification["claims"], "stored claims")
+        return qualification
     bundle.mkdir(parents=True, exist_ok=True)
     config = candidate / "control/configs/local12-release.toml"
     identity_receipt = invoke(executable, "evidence", "identity", "--config", config)
     spec = identity_receipt["run_spec"]
-    identity = {"build": invoke(executable, "evidence", "digest", "--file", executable)["blake3"],
+    identity = {"build": invoke(verifier, "evidence", "digest", "--file", executable)["blake3"],
                 "model": spec["artifact"]["digest"], "profile": "local12",
                 "schedule": spec["learning_fingerprint"], "run_id": spec["run_id"]}
     candidate_id = "local12-r1-17-" + identity["build"][:16]
@@ -56,6 +66,8 @@ def build(executable, candidate, offline, platform, bundle):
 
     copy(CONTRACT_PATH, bundle / "contract.json")
     copy(executable, bundle / "candidate/rinnegan.exe")
+    if verifier != executable:
+        copy(verifier, bundle / "verification/rinnegan.exe")
     arena = executable.with_name("rinnegan-arena" + executable.suffix)
     copy(arena, bundle / "candidate/rinnegan-arena.exe")
     copy(candidate / "control/configs", bundle / "candidate/configs")
@@ -70,13 +82,31 @@ def build(executable, candidate, offline, platform, bundle):
                  source="predecessor/source.f32.bin",
                  blueprint="predecessor/reference.blueprint")
 
-    copy(candidate / "commands", bundle / "training/commands")
-    copy(candidate / "training-summary.json", bundle / "training/summary.json")
-    admission = read(candidate / "commands/control-doctor.receipt.json")
-    data("training/doctor.json", admission["state"])
-    data("training/doctor-command.json", admission["command"])
-    receipt("admission", "admission", doctor="training/doctor.json",
-            command="training/doctor-command.json")
+    if previous_attempt is not None:
+        previous_doctor = read(previous_attempt / "commands/control-doctor.receipt.json")
+        previous_executable = Path(previous_doctor["argv"][0])
+        v.require_matching(v.sha256(previous_executable), previous_doctor["executable_sha256"],
+                           "historical admission executable")
+        copy(previous_executable, bundle / "historical/previous-attempt/rinnegan.exe")
+        copy(previous_attempt / "commands", bundle / "historical/previous-attempt/commands")
+        copy(previous_attempt / "training-summary.json", bundle / "historical/previous-attempt/summary.json")
+    command_dir = candidate / "commands"
+    if command_dir.exists():
+        copy(command_dir, bundle / "training/commands")
+    summary = candidate / "training-summary.json"
+    if summary.exists():
+        copy(summary, bundle / "training/summary.json")
+    else:
+        data("training/summary.json", {"status": "pending", "reason": "certified admission remains pending",
+                                       "highest_verified_pass": 0})
+    admission_path = command_dir / "control-doctor.receipt.json"
+    if admission_path.exists():
+        admission = read(admission_path)
+        v.require_matching(admission["executable_sha256"], v.sha256(executable), "candidate admission build")
+        data("training/doctor.json", admission["state"])
+        data("training/doctor-command.json", admission["command"])
+        receipt("admission", "admission", doctor="training/doctor.json",
+                command="training/doctor-command.json")
     # Include any measured control and extension receipts. Successful recovery
     # requires a complete drill record; incomplete drills stay pending.
     control = candidate / "commands/control.receipt.json"
@@ -87,10 +117,43 @@ def build(executable, candidate, offline, platform, bundle):
         run = candidate / "control-final-pair"
         if run.exists():
             copy(run, bundle / "candidate/final-pair")
+            copy(run.with_name(run.name + ".clone.json"), bundle / "training/control-final-pair.clone.json")
             copy(run / "events.jsonl", bundle / "training/control-events.jsonl")
             receipt("control", "training", state="training/control-state.json",
                     command="training/control-command.json", events="training/control-events.jsonl",
                     telemetry="training/commands/control.telemetry.jsonl")
+    # Every successful measured extension has its own immutable raw command,
+    # state, telemetry and checkpoint-event slice. Keep the highest verified run.
+    live_run = candidate / "control/runs/local12-release-seed17"
+    extensions = []
+    for path in (candidate / "commands").glob("scale-*.receipt.json"):
+        record = read(path)
+        if record["command"]["exit"] == 0 and (record["state"].get("forecast") or {}).get("admitted"):
+            extensions.append((record["state"]["last_durable_pass"], path, record))
+    if extensions:
+        copy(live_run, bundle / "candidate/highest-verified-run")
+        with (live_run / "events.jsonl").open(encoding="utf-8") as stream:
+            events = [event for line in stream if (event := json.loads(line)).get("event") == "checkpoint"]
+        for end, path, record in sorted(extensions):
+            label = path.name.removesuffix(".receipt.json")
+            start = end - record["state"]["passes_this_invocation"]
+            state_path = f"training/{label}-state.json"
+            command_path = f"training/{label}-command.json"
+            events_path = f"training/{label}-events.jsonl"
+            data(state_path, record["state"])
+            data(command_path, record["command"])
+            sliced = [event for event in events if event.get("event") == "checkpoint"
+                      and start < event["next_pass"] <= end]
+            output = "\n".join(json.dumps(event, sort_keys=True) for event in sliced) + "\n"
+            destination = bundle / events_path
+            if destination.exists():
+                v.require_matching(destination.read_text(encoding="utf-8"), output, events_path)
+            else:
+                with destination.open("x", encoding="utf-8", newline="\n") as stream:
+                    stream.write(output)
+            receipt(label, "training", state=state_path, command=command_path, events=events_path,
+                    telemetry=f"training/commands/{label}.telemetry.jsonl")
+
     for name in ("zero-work", "deterministic-continuation", "corrupt-current",
                  "corrupt-newest", "controlled-shutdown", "both-invalid", "rollback-zero"):
         finish = candidate / f"commands/{name}-finish.receipt.json"
@@ -157,18 +220,21 @@ def build(executable, candidate, offline, platform, bundle):
         v.require_matching(read(draft), value, "manifest draft")
     else:
         publish(draft, value)
-    result = invoke(executable, "evidence", "seal", "--bundle", bundle, "--draft", draft)
-    data_before = result
-    qualification = invoke(executable, "qualify", "--bundle", bundle)
+    if sum(path.stat().st_size for path in bundle.rglob("*") if path.is_file()) > BUDGET["evidence_staging_bytes"]:
+        raise RuntimeError("bundle staging budget exceeded")
+    result = invoke(verifier, "evidence", "seal", "--bundle", bundle, "--draft", draft)
+    qualification = invoke(verifier, "qualify", "--bundle", bundle)
     if not (bundle / "claims.json").exists():
         publish(bundle / "claims.json", qualification)
-    print(json.dumps(data_before, indent=2))
+    print(json.dumps(result, indent=2))
     return qualification
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trainer", type=Path, required=True)
+    parser.add_argument("--verifier", type=Path, help="independent verification executable")
+    parser.add_argument("--previous-attempt", type=Path, help="historical certified admission attempt")
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--offline", type=Path, required=True)
     parser.add_argument("--platform", type=Path)
@@ -176,7 +242,8 @@ def main():
     args = parser.parse_args()
     print(json.dumps(build(args.trainer.resolve(), args.candidate.resolve(),
                            args.offline.resolve(), args.platform.resolve() if args.platform else None,
-                           args.bundle.resolve()), indent=2))
+                           args.bundle.resolve(), args.verifier.resolve() if args.verifier else None,
+                           args.previous_attempt.resolve() if args.previous_attempt else None), indent=2))
 
 
 if __name__ == "__main__":

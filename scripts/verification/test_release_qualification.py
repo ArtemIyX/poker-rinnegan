@@ -35,11 +35,28 @@ class ReleaseQualificationTests(unittest.TestCase):
                 self.assertFalse(driver.doctor("doctor"))
                 with self.assertRaisesRegex(RuntimeError, "suspended"):
                     driver.doctor("next")
+                restarted = release.Driver(root, executable, config)
+                with self.assertRaisesRegex(RuntimeError, "suspended"):
+                    restarted.doctor("next")
                 launch.assert_called_once()
                 path = root / "commands/doctor.log"
                 path.write_text("changed")
                 with self.assertRaises(RuntimeError):
                     driver.doctor("doctor")
+
+    def test_clone_refuses_changed_recovery_input(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "source"
+            source.mkdir()
+            (source / "generation").write_text("sealed")
+            destination = root / "copy"
+            with patch.object(release.shutil, "disk_usage", return_value=type("Disk", (), {"free": 100 << 30})()):
+                release.clone(source, destination)
+                release.clone(source, destination)
+                (destination / "generation").write_text("altered")
+                with self.assertRaises(RuntimeError):
+                    release.clone(source, destination)
 
     def test_interrupted_command_is_not_replayed(self):
         with tempfile.TemporaryDirectory() as work:
