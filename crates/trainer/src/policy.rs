@@ -17,37 +17,27 @@ use rinnegan_game::{
     ValidatedRules, apply, legal_actions, observe_actor, reveal_next,
 };
 use rinnegan_store::{RegretFormat, RegretView};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
     DecisionKey, PathEdge, RunIdentity, RunLimits, SerialRun, TrainError, adapter,
     aggregate::{AggregateMeta, AggregateReader, AggregateRow},
     average::{AverageRow, PreflopAverage},
-    digest::{
-        read_actions, read_identity, read_key_with_buckets, write_actions, write_identity,
-        write_key,
-    },
+    digest::{write_actions, write_identity, write_key},
     micro_io::CodecError,
     resident::ResidentRun,
 };
 
-const MAGIC: &[u8; 8] = b"RNGPOL01";
-const INTEGER_MAGIC: &[u8; 8] = b"RNGPOL02";
-const F32_STORAGE_MAGIC: &[u8; 8] = b"RNGPOL03";
-const AVERAGED_MAGIC: &[u8; 8] = b"RNGPOL04";
-const R2_STORAGE_MAGIC: &[u8; 8] = b"RNGPOL05";
-const R2_STORAGE_PROVENANCE: &[u8] = b"f64-le/lazy-linear-k-over-t-v1/adjacent-pair-v1";
-const AVERAGED_CONTRACT: &[u8] = b"average-export-v1/f32-le/exact-public-path-v1/BTN-SB-BB-UTG-HJ-CO/uniform-unseen-and-undefined-v1";
-pub const CURRENT_POLICY_ID: &str = "current-v1";
-pub const PREFLOP_POLICY_ID: &str = "pf-sampled-v1";
-pub const SNAPSHOT_POLICY_ID: &str = "snapshot-v1";
-const F32_STORAGE_PROVENANCE: &[u8] = b"f32-le/f32-epoch-add-v1/adjacent-pair-v1";
-const INTEGER_PROVENANCE: &[u8] = b"i32-le/ties-even/epoch-sum-v1/adjacent-pair-v1";
-// Includes immutable policy, layout, fixed seat order, and fallback identities.
-const CONTRACT: &[u8] =
-    b"current-v1/f32-le/exact-public-path-v1/BTN-SB-BB-UTG-HJ-CO/uniform-unseen-v1";
-pub const POLICY_MASS_TOLERANCE: f64 = 1e-6;
+use rinnegan_store::policy::{
+    self, AVERAGED_CONTRACT, AVERAGED_MAGIC, CONTRACT, F32_STORAGE_MAGIC, F32_STORAGE_PROVENANCE,
+    INTEGER_MAGIC, INTEGER_PROVENANCE, MAGIC, PolicyDecodeError, R2_STORAGE_MAGIC,
+    R2_STORAGE_PROVENANCE, validate_probability_row,
+};
+pub use rinnegan_store::policy::{
+    AveragePolicyMode, AveragePolicyProvenance, CURRENT_POLICY_ID, LookupCategory,
+    POLICY_MASS_TOLERANCE, PREFLOP_POLICY_ID, PolicyRow, SNAPSHOT_POLICY_ID,
+};
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -83,187 +73,15 @@ impl From<rinnegan_store::StoreError> for PolicyError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AveragePolicyMode {
-    PreflopOnly,
-    PostflopOnly,
-    Combined,
-}
-
-impl AveragePolicyMode {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::PreflopOnly => PREFLOP_POLICY_ID,
-            Self::PostflopOnly => SNAPSHOT_POLICY_ID,
-            Self::Combined => "combined-v1",
+impl From<PolicyDecodeError> for PolicyError {
+    fn from(error: PolicyDecodeError) -> Self {
+        match error {
+            PolicyDecodeError::Io(error) => Self::Io(error),
+            PolicyDecodeError::Invalid(reason) => Self::Invalid(reason),
+            PolicyDecodeError::Incompatible(reason) => Self::Incompatible(reason),
+            PolicyDecodeError::Capacity => Self::Capacity,
+            error => Self::Train(error.into()),
         }
-    }
-
-    pub const fn has_preflop(self) -> bool {
-        matches!(self, Self::PreflopOnly | Self::Combined)
-    }
-
-    pub const fn has_postflop(self) -> bool {
-        matches!(self, Self::PostflopOnly | Self::Combined)
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        match id {
-            PREFLOP_POLICY_ID => Some(Self::PreflopOnly),
-            SNAPSHOT_POLICY_ID => Some(Self::PostflopOnly),
-            "combined-v1" => Some(Self::Combined),
-            _ => None,
-        }
-    }
-
-    fn code(self) -> u8 {
-        match self {
-            Self::PreflopOnly => 1,
-            Self::PostflopOnly => 2,
-            Self::Combined => 3,
-        }
-    }
-
-    fn street_codes(self) -> [u8; 4] {
-        let post = if self.has_postflop() { 2 } else { 0 };
-        [u8::from(self.has_preflop()), post, post, post]
-    }
-
-    pub fn street_policy_ids(self) -> [&'static str; 4] {
-        let post = if self.has_postflop() {
-            SNAPSHOT_POLICY_ID
-        } else {
-            CURRENT_POLICY_ID
-        };
-        [
-            if self.has_preflop() {
-                PREFLOP_POLICY_ID
-            } else {
-                CURRENT_POLICY_ID
-            },
-            post,
-            post,
-            post,
-        ]
-    }
-}
-
-/// Independently versioned provenance. Source digests identify immutable
-/// contributions and exclude physical checkpoint cadence from policy identity.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AveragePolicyProvenance {
-    pub mode: AveragePolicyMode,
-    pub window_start: u64,
-    pub warmup_end: u64,
-    pub first_boundary: u64,
-    pub interval: u64,
-    pub sample_count: u64,
-    pub completed_samples: u64,
-    pub parent_digest: Option<[u8; 32]>,
-    pub preflop_digest: Option<[u8; 32]>,
-    pub postflop_digest: Option<[u8; 32]>,
-}
-
-impl AveragePolicyProvenance {
-    fn validate(&self, source_boundary: u64) -> Result<(), PolicyError> {
-        if self.interval == 0
-            || self.warmup_end < self.window_start
-            || self.completed_samples == 0
-            || self.completed_samples > self.sample_count
-            || self.first_boundary <= self.window_start
-            || self.first_boundary <= self.warmup_end
-            || self.preflop_digest.is_some() != self.mode.has_preflop()
-            || self.postflop_digest.is_some() != self.mode.has_postflop()
-            || (self.window_start != 0 && self.parent_digest.is_none())
-        {
-            return Err(PolicyError::Invalid("average policy provenance"));
-        }
-        let last = self
-            .interval
-            .checked_mul(self.sample_count - 1)
-            .and_then(|offset| self.first_boundary.checked_add(offset))
-            .ok_or(PolicyError::Capacity)?;
-        let completed = self.first_boundary + (self.completed_samples - 1) * self.interval;
-        if completed > source_boundary
-            || (completed != last && source_boundary >= completed + self.interval)
-        {
-            return Err(PolicyError::Invalid("average policy completed boundary"));
-        }
-        Ok(())
-    }
-
-    fn write(&self, writer: &mut dyn Write) -> Result<(), PolicyError> {
-        writer.write_all(&[self.mode.code()])?;
-        writer.write_all(&self.mode.street_codes())?;
-        for value in [
-            self.window_start,
-            self.warmup_end,
-            self.first_boundary,
-            self.interval,
-            self.sample_count,
-            self.completed_samples,
-        ] {
-            writer.write_all(&value.to_le_bytes())?;
-        }
-        for digest in [
-            self.parent_digest,
-            self.preflop_digest,
-            self.postflop_digest,
-        ] {
-            writer.write_all(&[u8::from(digest.is_some())])?;
-            if let Some(digest) = digest {
-                writer.write_all(&digest)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn read(reader: &mut impl Read, boundary: u64) -> Result<Self, PolicyError> {
-        let mode = match read_byte(reader)? {
-            1 => AveragePolicyMode::PreflopOnly,
-            2 => AveragePolicyMode::PostflopOnly,
-            3 => AveragePolicyMode::Combined,
-            _ => return Err(PolicyError::Invalid("average policy mode")),
-        };
-        let mut streets = [0; 4];
-        reader.read_exact(&mut streets)?;
-        if streets != mode.street_codes() {
-            return Err(PolicyError::Invalid("average policy street sources"));
-        }
-        let result = Self {
-            mode,
-            window_start: read_u64(reader)?,
-            warmup_end: read_u64(reader)?,
-            first_boundary: read_u64(reader)?,
-            interval: read_u64(reader)?,
-            sample_count: read_u64(reader)?,
-            completed_samples: read_u64(reader)?,
-            parent_digest: read_optional_digest(reader)?,
-            preflop_digest: read_optional_digest(reader)?,
-            postflop_digest: read_optional_digest(reader)?,
-        };
-        result.validate(boundary)?;
-        Ok(result)
-    }
-}
-
-fn read_byte(reader: &mut impl Read) -> Result<u8, PolicyError> {
-    let mut byte = [0];
-    reader.read_exact(&mut byte)?;
-    Ok(byte[0])
-}
-
-fn read_optional_digest(reader: &mut impl Read) -> Result<Option<[u8; 32]>, PolicyError> {
-    match read_byte(reader)? {
-        0 => Ok(None),
-        1 => {
-            let mut digest = [0; 32];
-            reader.read_exact(&mut digest)?;
-            Ok(Some(digest))
-        }
-        _ => Err(PolicyError::Invalid("average policy digest presence")),
     }
 }
 
@@ -283,46 +101,6 @@ pub struct PolicyReceipt {
     pub street_policy_ids: Option<[&'static str; 4]>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PolicyRow {
-    pub key: DecisionKey,
-    pub actions: Vec<Action>,
-    pub probabilities: Vec<f32>,
-    pub undefined_average: bool,
-}
-
-impl PolicyRow {
-    fn lookup_category(&self) -> LookupCategory {
-        if self.undefined_average {
-            LookupCategory::UndefinedAverage
-        } else {
-            LookupCategory::Exact
-        }
-    }
-}
-
-fn read_undefined(
-    reader: &mut impl Read,
-    key: &DecisionKey,
-    probabilities: &[f32],
-    mode: AveragePolicyMode,
-) -> Result<bool, PolicyError> {
-    match read_byte(reader)? {
-        0 => Ok(false),
-        1 if mode.has_preflop()
-            && key.street == Street::Preflop
-            && probabilities
-                .iter()
-                .all(|p| p.to_bits() == (1.0_f32 / probabilities.len() as f32).to_bits()) =>
-        {
-            Ok(true)
-        }
-        _ => Err(PolicyError::Invalid(
-            "undefined-average row marker or fallback",
-        )),
-    }
-}
-
 /// Verified immutable inference representation. Sorted records support exact
 /// lookup and distinguish a missing decision path from a missing bucket.
 #[derive(Debug)]
@@ -336,15 +114,6 @@ pub struct Policy {
     rows_by_street: [u64; 4],
     policy_digest: String,
     averaging: Option<AveragePolicyProvenance>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum LookupCategory {
-    Exact,
-    UnseenHistory,
-    UnseenBucket,
-    UndefinedAverage,
-    Forced,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -388,32 +157,7 @@ impl<R: Read> Read for HashReader<R> {
     }
 }
 
-fn read_u64(reader: &mut impl Read) -> Result<u64, PolicyError> {
-    let mut bytes = [0; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn read_u32(reader: &mut impl Read) -> Result<u32, PolicyError> {
-    let mut bytes = [0; 4];
-    reader.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
 use crate::map::street_index;
-
-fn validate_probability_row(row: &[f32]) -> Result<(), PolicyError> {
-    let sum: f64 = row.iter().map(|&p| f64::from(p)).sum();
-    if !(2..=MAX_MENU_WIDTH).contains(&row.len())
-        || row
-            .iter()
-            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-        || (sum - 1.0).abs() > POLICY_MASS_TOLERANCE
-    {
-        return Err(PolicyError::Invalid("probability width, mass or value"));
-    }
-    Ok(())
-}
 
 pub fn current_probabilities(regrets: &[f64]) -> Result<Vec<f32>, PolicyError> {
     let probabilities: Vec<_> = regret_matching(regrets)?
@@ -1055,84 +799,25 @@ fn decode_policy_stream(
         hasher: blake3::Hasher::new(),
         position: 0,
     };
-    let mut magic = [0; 8];
-    reader.read_exact(&mut magic)?;
-    let averaged = &magic == AVERAGED_MAGIC;
-    let average_limits;
-    let limits = if averaged {
-        average_limits = averaged_limits(limits, average_budget)?;
-        &average_limits
-    } else {
-        limits
-    };
-    if averaged {
-        let mut contract = [0; AVERAGED_CONTRACT.len()];
-        reader.read_exact(&mut contract)?;
-        if contract != AVERAGED_CONTRACT {
-            return Err(PolicyError::Incompatible("average policy convention"));
-        }
-    } else {
-        if &magic != MAGIC
-            && &magic != INTEGER_MAGIC
-            && &magic != F32_STORAGE_MAGIC
-            && &magic != R2_STORAGE_MAGIC
-        {
-            return Err(PolicyError::Invalid("policy file kind or version"));
-        }
-        let mut contract = [0; CONTRACT.len()];
-        reader.read_exact(&mut contract)?;
-        if contract != CONTRACT {
-            return Err(PolicyError::Incompatible("policy convention"));
-        }
-    }
-    let regret_format = if &magic == INTEGER_MAGIC {
-        let mut provenance = [0; INTEGER_PROVENANCE.len()];
-        reader.read_exact(&mut provenance)?;
-        if provenance != INTEGER_PROVENANCE {
-            return Err(PolicyError::Incompatible("integer numeric provenance"));
-        }
-        let format = RegretFormat::I32 {
-            units_per_chip: read_u32(&mut reader)?,
-        };
-        format.validate()?;
-        format
-    } else if &magic == F32_STORAGE_MAGIC {
-        let mut provenance = [0; F32_STORAGE_PROVENANCE.len()];
-        reader.read_exact(&mut provenance)?;
-        if provenance != F32_STORAGE_PROVENANCE {
-            return Err(PolicyError::Incompatible("f32 storage provenance"));
-        }
-        RegretFormat::F32
-    } else if &magic == R2_STORAGE_MAGIC {
-        let mut provenance = [0; R2_STORAGE_PROVENANCE.len()];
-        reader.read_exact(&mut provenance)?;
-        if provenance != R2_STORAGE_PROVENANCE {
-            return Err(PolicyError::Incompatible("R2 storage provenance"));
-        }
-        RegretFormat::DiscountedF64
-    } else {
-        RegretFormat::F64
-    };
-    let identity = read_identity(&mut reader)?;
+    let source = policy::read_header(&mut reader)?;
+    let identity = source.identity;
     if identity != *expected {
         return Err(PolicyError::Incompatible(
             "experiment, artifact, rules or menu identity",
         ));
     }
-    let source_boundary = read_u64(&mut reader)?;
-    if source_boundary > identity.stop_after_passes {
-        return Err(PolicyError::Invalid("source boundary"));
-    }
-    let averaging = if averaged {
-        Some(AveragePolicyProvenance::read(&mut reader, source_boundary)?)
+    let source_boundary = source.source_boundary;
+    let regret_format = source.regret_format;
+    let averaging = source.averaging;
+    let average_limits;
+    let limits = if averaging.is_some() {
+        average_limits = averaged_limits(limits, average_budget)?;
+        &average_limits
     } else {
-        None
+        limits
     };
-    let count = usize::try_from(read_u64(&mut reader)?).map_err(|_| PolicyError::Capacity)?;
-    let mut counts = [0; 4];
-    for n in &mut counts {
-        *n = read_u64(&mut reader)?;
-    }
+    let count = usize::try_from(source.rows).map_err(|_| PolicyError::Capacity)?;
+    let counts = source.rows_by_street;
     let mut committed_bytes = if streaming {
         2 * size_of::<PolicyRow>()
     } else {
@@ -1182,14 +867,18 @@ fn decode_policy_stream(
         if let Some((offsets, _)) = index.as_mut() {
             offsets.push(reader.position);
         }
-        let key = read_key_with_buckets(&mut reader, limits, buckets)?;
+        let PolicyRow {
+            key,
+            actions,
+            probabilities,
+            undefined_average,
+        } = policy::read_policy_row(&mut reader, limits.max_path, buckets, averaging.as_ref())?;
         if previous
             .as_ref()
             .is_some_and(|previous| previous.key >= key)
         {
             return Err(PolicyError::Invalid("duplicate or unsorted policy key"));
         }
-        let actions = read_actions(&mut reader)?;
         if let Some(previous) = previous.as_ref().filter(|previous| {
             previous.key.path == key.path
                 && previous.key.street == key.street
@@ -1209,19 +898,7 @@ fn decode_policy_stream(
         if slots > limits.max_slots {
             return Err(PolicyError::Capacity);
         }
-        let mut probabilities = Vec::new();
-        probabilities
-            .try_reserve_exact(actions.len())
-            .map_err(|_| PolicyError::Capacity)?;
-        for _ in 0..actions.len() {
-            probabilities.push(f32::from_bits(read_u32(&mut reader)?));
-        }
-        validate_probability_row(&probabilities)?;
-        let undefined_average = if let Some(provenance) = &averaging {
-            read_undefined(&mut reader, &key, &probabilities, provenance.mode)?
-        } else {
-            false
-        };
+
         let key_bytes = key
             .path
             .capacity()
@@ -1564,22 +1241,12 @@ impl IndexedPolicy {
             .get(index)
             .ok_or(PolicyError::Invalid("policy row index"))?;
         let mut reader = &self.bytes[offset..];
-        let key = read_key_with_buckets(&mut reader, self.limits(), self.header.buckets)?;
-        let actions = read_actions(&mut reader)?;
-        let probabilities = (0..actions.len())
-            .map(|_| read_u32(&mut reader).map(f32::from_bits))
-            .collect::<Result<Vec<_>, _>>()?;
-        let undefined_average = if let Some(provenance) = &self.header.averaging {
-            read_undefined(&mut reader, &key, &probabilities, provenance.mode)?
-        } else {
-            false
-        };
-        Ok(PolicyRow {
-            key,
-            actions,
-            probabilities,
-            undefined_average,
-        })
+        Ok(policy::read_policy_row(
+            &mut reader,
+            self.limits().max_path,
+            self.header.buckets,
+            self.header.averaging.as_ref(),
+        )?)
     }
 
     fn classify(&self, key: DecisionKey, actions: &[Action]) -> Result<Lookup, PolicyError> {

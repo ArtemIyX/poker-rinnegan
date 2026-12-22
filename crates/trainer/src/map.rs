@@ -1,58 +1,11 @@
 //! Exact full-path reference rows and fallible preparation.
 use crate::{TrainError, adapter::validate_key};
 use rinnegan_abstraction::MAX_MENU_WIDTH;
-use rinnegan_game::{Action, Seat, Street};
+use rinnegan_game::Action;
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::BTreeMap, mem::size_of};
+use std::{collections::BTreeMap, mem::size_of};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PathEdge {
-    ActionOrdinal(u8),
-    Street(Street),
-}
-
-pub const fn street_index(street: Street) -> usize {
-    match street {
-        Street::Preflop => 0,
-        Street::Flop => 1,
-        Street::Turn => 2,
-        Street::River => 3,
-    }
-}
-
-impl PathEdge {
-    pub fn encoded(self) -> (u8, u8) {
-        match self {
-            Self::ActionOrdinal(index) => (0, index),
-            Self::Street(street) => (1, street_index(street) as u8),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionKey {
-    pub path: Vec<PathEdge>,
-    pub street: Street,
-    pub actor: Seat,
-    pub bucket: u16,
-}
-
-impl Ord for DecisionKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.path
-            .iter()
-            .map(|edge| edge.encoded())
-            .cmp(other.path.iter().map(|edge| edge.encoded()))
-            .then_with(|| street_index(self.street).cmp(&street_index(other.street)))
-            .then_with(|| self.actor.index().cmp(&other.actor.index()))
-            .then_with(|| self.bucket.cmp(&other.bucket))
-    }
-}
-impl PartialOrd for DecisionKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+pub use rinnegan_store::policy::{DecisionKey, PathEdge, street_index};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {

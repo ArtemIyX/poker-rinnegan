@@ -9,6 +9,7 @@ mod digest_bytes;
 pub mod key;
 mod layout;
 pub mod numeric;
+pub mod policy;
 pub mod prefix;
 pub mod prepare;
 pub mod publish;

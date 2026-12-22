@@ -24,15 +24,7 @@ use rinnegan_store::RegretView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunIdentity {
-    pub experiment: [u8; 32],
-    pub rules: [u8; 32],
-    pub menu: [u8; 32],
-    pub artifact: [u8; 32],
-    pub seed: u64,
-    pub stop_after_passes: u64,
-}
+pub use rinnegan_store::policy::RunIdentity;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreetCounters {
     pub target_visits: u64,

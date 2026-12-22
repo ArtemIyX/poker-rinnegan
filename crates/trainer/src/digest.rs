@@ -1,11 +1,24 @@
 //! Canonical little-endian logical state encoding for the micro reference.
 use std::io::{self, Read, Write};
 
-use rinnegan_abstraction::MAX_MENU_WIDTH;
-use rinnegan_game::{Action, Chips, Seat, Street};
+use rinnegan_game::Action;
+use rinnegan_store::policy::{self, PolicyDecodeError};
+
+impl From<PolicyDecodeError> for CodecError {
+    fn from(error: PolicyDecodeError) -> Self {
+        match error {
+            PolicyDecodeError::Io(error) => Self::Io(error),
+            PolicyDecodeError::Invalid(reason) | PolicyDecodeError::Incompatible(reason) => {
+                Self::Invalid(reason)
+            }
+            PolicyDecodeError::Capacity => Self::Allocation,
+            error => Self::Train(error.into()),
+        }
+    }
+}
 
 use crate::{
-    DecisionKey, PathEdge, Row, RunCounters, RunIdentity, RunLimits, SerialRun, StreetCounters,
+    DecisionKey, Row, RunCounters, RunIdentity, RunLimits, SerialRun, StreetCounters,
     micro_io::CodecError,
 };
 
@@ -37,50 +50,15 @@ fn write_usize(writer: &mut impl Write, value: usize) -> Result<(), CodecError> 
     )
 }
 
-fn street_id(street: Street) -> u8 {
-    match street {
-        Street::Preflop => 0,
-        Street::Flop => 1,
-        Street::Turn => 2,
-        Street::River => 3,
-    }
-}
-
-fn read_street(id: u8) -> Result<Street, CodecError> {
-    match id {
-        0 => Ok(Street::Preflop),
-        1 => Ok(Street::Flop),
-        2 => Ok(Street::Turn),
-        3 => Ok(Street::River),
-        _ => Err(CodecError::Invalid("invalid street")),
-    }
-}
-
 pub(crate) fn write_identity(
     writer: &mut impl Write,
     value: &RunIdentity,
 ) -> Result<(), CodecError> {
-    for fingerprint in [
-        &value.experiment,
-        &value.rules,
-        &value.menu,
-        &value.artifact,
-    ] {
-        writer.write_all(fingerprint)?;
-    }
-    write_u64(writer, value.seed)?;
-    write_u64(writer, value.stop_after_passes)
+    Ok(policy::write_identity(writer, value)?)
 }
 
 pub(crate) fn read_identity(reader: &mut impl Read) -> Result<RunIdentity, CodecError> {
-    Ok(RunIdentity {
-        experiment: read_array(reader)?,
-        rules: read_array(reader)?,
-        menu: read_array(reader)?,
-        artifact: read_array(reader)?,
-        seed: read_u64(reader)?,
-        stop_after_passes: read_u64(reader)?,
-    })
+    Ok(policy::read_identity(reader)?)
 }
 
 pub(crate) fn write_limits(writer: &mut impl Write, limits: &RunLimits) -> Result<(), CodecError> {
@@ -110,18 +88,7 @@ pub(crate) fn read_limits(reader: &mut impl Read) -> Result<RunLimits, CodecErro
 }
 
 pub(crate) fn write_key(writer: &mut impl Write, key: &DecisionKey) -> Result<(), CodecError> {
-    let count = u16::try_from(key.path.len()).map_err(|_| CodecError::Invalid("path too long"))?;
-    writer.write_all(&count.to_le_bytes())?;
-    for token in &key.path {
-        let bytes = match *token {
-            PathEdge::ActionOrdinal(ordinal) => [0, ordinal],
-            PathEdge::Street(street) => [1, street_id(street)],
-        };
-        writer.write_all(&bytes)?;
-    }
-    writer.write_all(&[street_id(key.street), key.actor.index() as u8])?;
-    writer.write_all(&key.bucket.to_le_bytes())?;
-    Ok(())
+    Ok(policy::write_key(writer, key)?)
 }
 
 pub(crate) fn read_key(
@@ -136,74 +103,15 @@ pub(crate) fn read_key_with_buckets(
     limits: &RunLimits,
     buckets: [u16; 3],
 ) -> Result<DecisionKey, CodecError> {
-    let count = usize::from(u16::from_le_bytes(read_array(reader)?));
-    if count > limits.max_path {
-        return Err(CodecError::Invalid("path exceeds limit"));
-    }
-    let mut path = Vec::new();
-    path.try_reserve_exact(count)
-        .map_err(|_| CodecError::Allocation)?;
-    for _ in 0..count {
-        let [tag, value] = read_array(reader)?;
-        path.push(match tag {
-            0 if usize::from(value) < MAX_MENU_WIDTH => PathEdge::ActionOrdinal(value),
-            1 => PathEdge::Street(read_street(value)?),
-            _ => return Err(CodecError::Invalid("invalid path token")),
-        });
-    }
-    let [street, actor] = read_array(reader)?;
-    let key = DecisionKey {
-        path,
-        street: read_street(street)?,
-        actor: *Seat::ORDER
-            .get(usize::from(actor))
-            .ok_or(CodecError::Invalid("invalid actor"))?,
-        bucket: u16::from_le_bytes(read_array(reader)?),
-    };
-    crate::adapter::validate_key_with_buckets(&key, limits.max_path, buckets)?;
-    Ok(key)
+    Ok(policy::read_key(reader, limits.max_path, buckets)?)
 }
 
 pub(crate) fn write_actions(writer: &mut impl Write, actions: &[Action]) -> Result<(), CodecError> {
-    let width = u8::try_from(actions.len()).map_err(|_| CodecError::Invalid("action width"))?;
-    if !(2..=MAX_MENU_WIDTH).contains(&usize::from(width)) {
-        return Err(CodecError::Invalid("action width"));
-    }
-    writer.write_all(&[width])?;
-    for action in actions {
-        let (tag, amount) = match *action {
-            Action::Fold => (0, 0),
-            Action::Check => (1, 0),
-            Action::Call => (2, 0),
-            Action::RaiseTo(chips) => (3, chips.get()),
-        };
-        writer.write_all(&[tag])?;
-        write_u64(writer, amount)?;
-    }
-    Ok(())
+    Ok(policy::write_actions(writer, actions)?)
 }
 
 pub(crate) fn read_actions(reader: &mut impl Read) -> Result<Vec<Action>, CodecError> {
-    let width = usize::from(read_array::<1>(reader)?[0]);
-    if !(2..=MAX_MENU_WIDTH).contains(&width) {
-        return Err(CodecError::Invalid("action width"));
-    }
-    let mut actions = Vec::new();
-    actions
-        .try_reserve_exact(width)
-        .map_err(|_| CodecError::Allocation)?;
-    for _ in 0..width {
-        let [tag] = read_array(reader)?;
-        let amount = read_u64(reader)?;
-        actions.push(match (tag, amount) {
-            (0, 0) => Action::Fold,
-            (1, 0) => Action::Check,
-            (2, 0) => Action::Call,
-            (3, 1..=10_000) => Action::RaiseTo(Chips::new(amount)),
-            _ => return Err(CodecError::Invalid("invalid action tag or total")),
-        });
-    }
-    Ok(actions)
+    Ok(policy::read_actions(reader)?)
 }
 
 pub(crate) fn write_counters(
