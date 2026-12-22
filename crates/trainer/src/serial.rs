@@ -1157,25 +1157,21 @@ impl Walk<'_> {
                     let selected = self.targeting.map_or(0, |t| t.choices(position));
                     let mut proposal = None;
                     let mut baseline_trace = None;
-                    if let Some(telemetry) = &mut self.targeted {
-                        let zero = if selected == 0 {
-                            0
-                        } else {
-                            let baseline = targeted::baseline_tickets(&policy)?;
-                            if (0..actions.len())
-                                .any(|i| selected & (1 << i) != 0 && baseline[i] != 0)
-                            {
-                                baseline_trace = Some(baseline);
-                            }
-                            (0..actions.len())
-                                .filter(|&i| selected & (1 << i) != 0 && baseline[i] == 0)
-                                .count() as u64
-                        };
-                        telemetry.opponent(position, self.target.index(), zero)?;
-                        if self.targeting.is_some_and(|t| t.treatment)
-                            && position.corrections < targeted::DEPTH_CAP
-                            && selected != 0
+                    if let (Some(telemetry), Some(targeting)) = (&mut self.targeted, self.targeting)
+                        && selected != 0
+                    {
+                        let baseline = targeted::baseline_tickets(&policy)?;
+                        telemetry.opponent(
+                            &targeting.trie,
+                            position,
+                            self.target.index(),
+                            &baseline,
+                        )?;
+                        if (0..actions.len()).any(|i| selected & (1 << i) != 0 && baseline[i] != 0)
                         {
+                            baseline_trace = Some(baseline);
+                        }
+                        if targeting.treatment && position.corrections < targeted::DEPTH_CAP {
                             proposal = targeted::proposal(&policy, selected)?;
                         }
                     }

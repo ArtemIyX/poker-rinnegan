@@ -331,6 +331,9 @@ pub struct PrefixCounts {
     pub reach: u64,
     pub opponent_opportunities: u64,
     pub zero_support: u64,
+    /// Per-edge opportunity attributed at the desired child, even if never reached.
+    pub desired_opportunities: u64,
+    pub desired_zero_support: u64,
     pub target_enumerations: u64,
     pub forced: u64,
     pub sampled_entries: u64,
@@ -344,6 +347,8 @@ impl PrefixCounts {
             other.opponent_opportunities,
         )?;
         add(&mut self.zero_support, other.zero_support)?;
+        add(&mut self.desired_opportunities, other.desired_opportunities)?;
+        add(&mut self.desired_zero_support, other.desired_zero_support)?;
         add(&mut self.target_enumerations, other.target_enumerations)?;
         add(&mut self.forced, other.forced)?;
         add(&mut self.sampled_entries, other.sampled_entries)?;
@@ -518,7 +523,8 @@ impl Telemetry {
             || self.prefix.iter().enumerate().any(|(i, counts)| {
                 counts.iter().any(|c| {
                     c.sampled_entries > c.child_entries
-                        || (i == 0 && c.child_entries != 0)
+                        || (i == 0 && (c.child_entries != 0 || c.desired_opportunities != 0))
+                        || c.desired_zero_support > c.desired_opportunities
                         || (i != 0 && c.reach != c.child_entries)
                         || c.opponent_opportunities > c.reach
                         || c.forced > c.reach
@@ -553,6 +559,22 @@ impl Telemetry {
             })
         {
             return Err(TrainError::Invalid("invalid targeted telemetry"));
+        }
+        for (index, node) in targeting.trie.nodes.iter().enumerate() {
+            for seat in 0..6 {
+                let parent = self.prefix[index][seat];
+                let mut zero = 0u64;
+                for child in node.children[..MAX_MENU_WIDTH].iter().flatten() {
+                    let child = self.prefix[usize::from(*child)][seat];
+                    if child.desired_opportunities != parent.opponent_opportunities {
+                        return Err(TrainError::Invalid("targeted desired edge opportunity"));
+                    }
+                    add(&mut zero, child.desired_zero_support)?;
+                }
+                if zero != parent.zero_support {
+                    return Err(TrainError::Invalid("targeted desired edge support"));
+                }
+            }
         }
         Ok(())
     }
@@ -633,16 +655,33 @@ impl Telemetry {
     }
     pub(crate) fn opponent(
         &mut self,
+        trie: &TargetTrie,
         path: PathState,
         seat: usize,
-        zero: u64,
+        baseline: &[u64; MAX_MENU_WIDTH],
     ) -> Result<(), TrainError> {
-        if let Some(node) = path.node {
-            let counts = &mut self.prefix[usize::from(node)][seat];
-            add(&mut counts.opponent_opportunities, 1)?;
-            add(&mut counts.zero_support, zero)?;
+        let node = usize::from(path.node.ok_or(TrainError::Invalid(
+            "targeted opportunity without trie node",
+        ))?);
+        add(&mut self.prefix[node][seat].opponent_opportunities, 1)?;
+        let mut zero = 0;
+        // A shared desired edge is one opportunity, regardless of how many
+        // selected branches continue through it. Each distinct legal edge
+        // keeps its own support result on the exact child prefix.
+        for (i, &child) in trie.nodes[node].children[..MAX_MENU_WIDTH]
+            .iter()
+            .enumerate()
+        {
+            if let Some(child) = child {
+                let counts = &mut self.prefix[usize::from(child)][seat];
+                add(&mut counts.desired_opportunities, 1)?;
+                if baseline[i] == 0 {
+                    add(&mut counts.desired_zero_support, 1)?;
+                    zero += 1;
+                }
+            }
         }
-        Ok(())
+        add(&mut self.prefix[node][seat].zero_support, zero)
     }
     pub(crate) fn target(
         &mut self,
@@ -689,6 +728,36 @@ impl Targeting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_desired_edges_keep_independent_support() {
+        let trie = TargetTrie::new(vec![
+            vec![PathEdge::ActionOrdinal(1)],
+            vec![PathEdge::ActionOrdinal(1), PathEdge::ActionOrdinal(0)],
+            vec![PathEdge::ActionOrdinal(2)],
+        ])
+        .unwrap();
+        let root = PathState::root(true);
+        let mut telemetry = Telemetry::new(&trie).unwrap();
+        telemetry.reach(root, 0).unwrap();
+        let baseline = baseline_tickets(&[0.5, 0.5, 0.0]).unwrap();
+        telemetry.opponent(&trie, root, 0, &baseline).unwrap();
+        let one = trie.branch_prefix_nodes(0).unwrap()[1];
+        assert_eq!(one, trie.branch_prefix_nodes(1).unwrap()[1]);
+        let two = trie.branch_prefix_nodes(2).unwrap()[1];
+        assert_eq!(telemetry.prefix[0][0].opponent_opportunities, 1);
+        assert_eq!(telemetry.prefix[0][0].zero_support, 1);
+        assert_eq!(telemetry.prefix[one][0].desired_opportunities, 1);
+        assert_eq!(telemetry.prefix[one][0].desired_zero_support, 0);
+        assert_eq!(telemetry.prefix[two][0].desired_opportunities, 1);
+        assert_eq!(telemetry.prefix[two][0].desired_zero_support, 1);
+        telemetry
+            .validate(&Targeting {
+                trie,
+                treatment: false,
+            })
+            .unwrap();
+    }
 
     #[test]
     fn path_state_depth_and_siblings() {
