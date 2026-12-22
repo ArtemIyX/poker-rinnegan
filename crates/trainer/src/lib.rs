@@ -19,6 +19,7 @@ pub mod simulate;
 pub mod snapshots;
 #[cfg(feature = "worker-software-profile")]
 mod software_profile;
+pub mod targeted;
 pub mod variant;
 mod worker;
 
