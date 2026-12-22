@@ -7,6 +7,29 @@ import release_qualification as release
 
 
 class ReleaseQualificationTests(unittest.TestCase):
+    def test_scale_receipts_exclude_doctor_receipts(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            segment = root / "scale-124032.receipt.json"
+            segment.touch()
+            (root / "scale-124032-doctor.receipt.json").touch()
+            self.assertEqual(release.scale_receipts(root), [segment])
+
+    def test_retry_rejects_spent_contract_budget(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            previous = root / "previous"
+            out = root / "fresh"
+            commands = previous / "commands"
+            release.publish(commands / "doctor.receipt.json",
+                            {"budgeted": False, "state": {"code": "HOST_LIMIT"},
+                             "physical_available_bytes": 41 << 30})
+            release.publish(commands / "control.receipt.json",
+                            {"budgeted": True, "state": {"status": "ok"}})
+            with self.assertRaisesRegex(RuntimeError, "budgeted work"):
+                release.retry_preflight(previous, out)
+            self.assertFalse(out.exists())
+
     def test_receipt_is_immutable(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "receipt.json"

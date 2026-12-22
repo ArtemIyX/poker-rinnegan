@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from release_qualification import BUDGET, CONTRACT_PATH, ROOT, publish, read, v
+from release_qualification import BUDGET, CONTRACT_PATH, ROOT, publish, read, scale_receipts, v
 
 
 def invoke(executable, *args):
@@ -126,7 +126,7 @@ def build(executable, candidate, offline, platform, bundle, verifier=None, previ
     # state, telemetry and checkpoint-event slice. Keep the highest verified run.
     live_run = candidate / "control/runs/local12-release-seed17"
     extensions = []
-    for path in (candidate / "commands").glob("scale-*.receipt.json"):
+    for path in scale_receipts(candidate / "commands"):
         record = read(path)
         if record["command"]["exit"] == 0 and (record["state"].get("forecast") or {}).get("admitted"):
             extensions.append((record["state"]["last_durable_pass"], path, record))

@@ -28,6 +28,11 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
+def scale_receipts(commands):
+    return [path for path in commands.glob("scale-*.receipt.json")
+            if path.name.removeprefix("scale-").removesuffix(".receipt.json").isdigit()]
+
+
 def publish(path, value):
     """Publish a complete immutable receipt via a same-directory hard link."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -441,7 +446,7 @@ def qualification(driver, config, run, predecessor):
         raise RuntimeError("restored blueprint missing")
     # Segmented extension is admitted by native forecasts at every requested boundary.
     highest = end
-    completed_segments = [read(path) for path in driver.commands.glob("scale-*.receipt.json")]
+    completed_segments = [read(path) for path in scale_receipts(driver.commands)]
     completed_segments = sorted((item["state"] for item in completed_segments
                                  if item["command"]["exit"] == 0), key=lambda item: item["next_pass"])
     for segment in completed_segments:
@@ -471,6 +476,26 @@ def qualification(driver, config, run, predecessor):
     return {"status": "measured", "highest_verified_pass": highest}
 
 
+def retry_preflight(previous, out):
+    if previous == out:
+        raise RuntimeError("retry requires a new attempt directory")
+    previous_commands = [read(path) for path in (previous / "commands").glob("*.receipt.json")]
+    refusals = [item for item in previous_commands if item["state"].get("code") == "HOST_LIMIT"]
+    if not refusals:
+        raise RuntimeError("retry requires a measured HOST_LIMIT refusal")
+    if any(item["budgeted"] for item in previous_commands):
+        raise RuntimeError("automatic fresh retry prohibited after budgeted work; preserve the verified boundary")
+    last_available = max(item["physical_available_bytes"] for item in refusals)
+    current_available = progression.physical_available()
+    if (current_available <= last_available
+            or current_available - BUDGET["host_guard_bytes"] < BUDGET["trainer_internal_bytes"]):
+        raise RuntimeError("guarded host availability has not improved enough for retry")
+    retry_receipt = out / "retry.json"
+    if not retry_receipt.exists():
+        publish(retry_receipt, {"previous": str(previous), "previous_available": last_available,
+                                "measured_available": current_available})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -483,22 +508,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     with progression.exclusive_run(out):
         if args.retry_from is not None:
-            previous = args.retry_from.resolve()
-            if previous == out:
-                raise RuntimeError("retry requires a new attempt directory")
-            refusals = [read(path) for path in (previous / "commands").glob("*.receipt.json")
-                        if read(path)["state"].get("code") == "HOST_LIMIT"]
-            if not refusals:
-                raise RuntimeError("retry requires a measured HOST_LIMIT refusal")
-            last_available = max(item["physical_available_bytes"] for item in refusals)
-            current_available = progression.physical_available()
-            if (current_available <= last_available
-                    or current_available - BUDGET["host_guard_bytes"] < BUDGET["trainer_internal_bytes"]):
-                raise RuntimeError("guarded host availability has not improved enough for retry")
-            retry_receipt = out / "retry.json"
-            if not retry_receipt.exists():
-                publish(retry_receipt, {"previous": str(previous), "previous_available": last_available,
-                                        "measured_available": current_available})
+            retry_preflight(args.retry_from.resolve(), out)
         config, run, predecessor = stage(out)
         if args.stage_only:
             return
