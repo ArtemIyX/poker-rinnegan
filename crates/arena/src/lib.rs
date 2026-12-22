@@ -9,6 +9,7 @@ pub mod lookup;
 pub mod probes;
 mod runtime_options;
 mod runtime_payload;
+pub mod targeted_evaluation;
 
 pub use codec::{
     Blueprint, BlueprintError, CacheStrategy, Encoding, ReaderLimits, RuntimeBackend,

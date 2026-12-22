@@ -271,7 +271,7 @@ pub fn pilot_admission(groups: &[GroupUtility]) -> Result<PilotAdmission, Statis
     })
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
     fn next(&mut self) -> u64 {
@@ -282,7 +282,7 @@ impl SplitMix64 {
         result ^ (result >> 31)
     }
 
-    fn index(&mut self, bound: usize) -> usize {
+    pub(crate) fn index(&mut self, bound: usize) -> usize {
         let bound = bound as u64;
         let threshold = bound.wrapping_neg() % bound;
         loop {

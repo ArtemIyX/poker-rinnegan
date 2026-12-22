@@ -43,7 +43,7 @@ impl CorpusStratum {
         self.seed_for(VERSION, MASTER_SEED)
     }
 
-    fn seed_for(self, domain: &str, master_seed: u64) -> u64 {
+    pub fn seed_for(self, domain: &str, master_seed: u64) -> u64 {
         let mut hasher = blake3::Hasher::new();
         hasher.update(domain.as_bytes());
         hasher.update(&master_seed.to_le_bytes());
@@ -91,9 +91,19 @@ pub(crate) fn supplemental_hand_for(
         return Err(LookupError::Capacity);
     }
     let seed = stratum.seed_for(domain, master_seed);
-    let context = HandContext::new(domain, deal(seed, hand))?;
+    supplemental_hand_with_seeds(rules, stratum, hand, domain, (seed, seed))
+}
+
+pub(crate) fn supplemental_hand_with_seeds(
+    rules: &ValidatedRules,
+    stratum: CorpusStratum,
+    hand: u64,
+    domain: &str,
+    (deck_seed, action_seed): (u64, u64),
+) -> Result<SupplementalHand, LookupError> {
+    let context = HandContext::new(domain, deal(deck_seed, hand))?;
     let mut state = PublicState::with_context(rules, &context)?;
-    let mut stream = Stream::new(seed, hand, StreamDomain::Arena);
+    let mut stream = Stream::new(action_seed, hand, StreamDomain::Arena);
     let mut queries = Vec::new();
     let mut raises = 0;
     let mut calls = 0;

@@ -24,6 +24,7 @@ mod coverage_commands;
 mod occupancy_commands;
 mod paired_commands;
 mod runtime_query_benchmark;
+mod targeted_commands;
 
 #[derive(Parser)]
 #[command(about = "Independent read-only blueprint inference and verification")]
@@ -230,6 +231,10 @@ impl Environment {
 #[derive(Subcommand)]
 enum Command {
     SupplementalCorpus(coverage_commands::CorpusArgs),
+    TargetedCorpus(targeted_commands::CorpusArgs),
+    TargetedDiagnostics(targeted_commands::DiagnosticArgs),
+    TargetedDealAudit(targeted_commands::DealAuditArgs),
+    TargetedStatistics(targeted_commands::StatisticsArgs),
     OccupancyCorpus(occupancy_commands::CorpusArgs),
     OccupancyDiagnostics(occupancy_commands::DiagnosticArgs),
     OccupancyAudit(occupancy_commands::AuditArgs),
@@ -361,6 +366,10 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
         Command::SupplementalCorpus(args) => coverage_commands::corpus(&args),
+        Command::TargetedCorpus(args) => targeted_commands::corpus(&args),
+        Command::TargetedDiagnostics(args) => targeted_commands::diagnostics(&args),
+        Command::TargetedDealAudit(args) => targeted_commands::deal_audit(&args),
+        Command::TargetedStatistics(args) => targeted_commands::statistics(&args),
         Command::OccupancyCorpus(args) => occupancy_commands::corpus(&args),
         Command::OccupancyDiagnostics(args) => occupancy_commands::diagnostics(&args),
         Command::OccupancyAudit(args) => occupancy_commands::audit(&args),

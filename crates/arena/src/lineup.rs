@@ -367,7 +367,7 @@ fn hash_word(hash: &blake3::Hasher) -> u64 {
     u64::from_le_bytes(word)
 }
 
-fn deck_for_group(study: &str, seed: u64, group_id: u64) -> Deck {
+pub fn deck_for_group(study: &str, seed: u64, group_id: u64) -> Deck {
     let hash = labelled_hash(b"rinnegan-paired-deck-v1\0", study, seed);
     Deck::shuffled(hash_word(&hash), group_id)
 }
