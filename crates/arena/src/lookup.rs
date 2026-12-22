@@ -236,7 +236,7 @@ impl Blueprint {
         rules: &ValidatedRules,
         model: &VerifiedArtifact,
     ) -> Result<Lookup, LookupError> {
-        self.lookup_with_find(query, rules, model, |key| self.find(key))
+        self.lookup_with_find(query, rules, model, true, |key| self.find(key))
     }
 
     fn check_query_capacity(
@@ -257,10 +257,23 @@ impl Blueprint {
         query: &VisibleQuery,
         rules: &ValidatedRules,
         model: &VerifiedArtifact,
+        reserve: bool,
         find: impl FnMut(&DecisionKey) -> Result<RowMatch, BlueprintError>,
     ) -> Result<Lookup, LookupError> {
         self.check_environment(rules, model)?;
         self.check_query_capacity(query, model)?;
+        let _reservation = if reserve && self.runtime_options().is_some() {
+            let bytes = self
+                .query_scratch_bytes(query.history.len(), model)?
+                .checked_add(model.model_bytes())
+                .ok_or(LookupError::Capacity)?;
+            Some(
+                self.reserve_runtime_bytes(bytes)
+                    .map_err(|_| LookupError::Capacity)?,
+            )
+        } else {
+            None
+        };
         let (state, path, input) = query.replay(rules, self.limits().max_path)?;
         let menu = MenuId::SmallV1.generate(&state, query.actor)?;
         self.lookup_prepared(
@@ -369,7 +382,7 @@ impl WorkerSession<'_> {
         model: &VerifiedArtifact,
     ) -> Result<Lookup, LookupError> {
         self.blueprint()
-            .lookup_with_find(query, rules, model, |key| self.find(key))
+            .lookup_with_find(query, rules, model, true, |key| self.find(key))
     }
 
     /// Keep a successful public replay for adjacent same-board range requests.
@@ -383,9 +396,16 @@ impl WorkerSession<'_> {
         if queries.len() > MAX_BATCH_QUERIES {
             return Err(LookupError::Capacity);
         }
-        if !queries.is_empty() {
-            replay_memory(self.blueprint(), model, 1, queries.len())?;
-        }
+        let _reservation = if queries.is_empty() {
+            None
+        } else {
+            let memory = replay_memory(self.blueprint(), model, 1, queries.len())?;
+            Some(
+                self.blueprint()
+                    .reserve_runtime_bytes(memory.reserved_bytes)
+                    .map_err(|_| LookupError::Capacity)?,
+            )
+        };
         self.lookup_batch_reserved(queries, rules, model)
     }
 
@@ -500,8 +520,8 @@ pub struct ReplayMemory {
     pub reserved_bytes: usize,
 }
 
-/// Reserve the maximum live replay scratch and bounded input/key/result window.
-/// Runtime readers also enforce the remaining configured aggregate budget.
+/// Estimate the maximum live replay scratch and bounded input/key/result window.
+/// Runtime readers reject estimates exceeding their currently available headroom.
 pub fn replay_memory(
     blueprint: &Blueprint,
     model: &VerifiedArtifact,
@@ -633,7 +653,11 @@ fn run_replay_requests(
         .collect();
     let mut results = match queries.as_slice() {
         [] => Vec::new(),
-        [query] => vec![session.lookup(query, rules, model)],
+        [query] => vec![
+            session
+                .blueprint()
+                .lookup_with_find(query, rules, model, false, |key| session.find(key)),
+        ],
         _ => session.lookup_batch_reserved(&queries, rules, model)?,
     }
     .into_iter();
@@ -662,7 +686,13 @@ fn queue_request(
             PublicEvent::Action(_) => false,
         })
     {
-        return ReplayRequest::Complete(blueprint.lookup(&query, rules, model));
+        return ReplayRequest::Complete(blueprint.lookup_with_find(
+            &query,
+            rules,
+            model,
+            false,
+            |key| blueprint.find(key),
+        ));
     }
     if query.history.capacity() > 2 * query.history.len() {
         query.history.shrink_to_fit();
@@ -696,6 +726,9 @@ pub fn replay_stream<E: From<LookupError>>(
         return Err(LookupError::Capacity.into());
     }
     let memory = replay_memory(blueprint, model, workers, batch_size)?;
+    let _reservation = blueprint
+        .reserve_runtime_bytes(memory.reserved_bytes)
+        .map_err(|_| LookupError::Capacity)?;
     let mut sessions = Vec::new();
     for _ in 0..workers {
         sessions.push(blueprint.worker().map_err(LookupError::from)?);

@@ -10,7 +10,10 @@ use rinnegan_arena::{
     RuntimeBackend, RuntimeOptions,
     codec::{BlueprintRow, EncodedProbabilities},
     export::{ExportOptions, export},
-    lookup::{Lookup, LookupError, VisibleQuery, generate_corpus, replay_parallel},
+    lookup::{
+        Lookup, LookupError, VisibleQuery, generate_corpus, replay_memory, replay_parallel,
+        replay_stream,
+    },
 };
 use rinnegan_cards::{Card, deal};
 use rinnegan_game::{HandContext, PublicState, Street, ValidatedRules, apply};
@@ -463,6 +466,88 @@ fn parallel_replay() {
         .unwrap();
         assert_eq!(count, queries.len());
     }
+}
+
+#[test]
+fn concurrent_query_reservations() {
+    let fixture = Fixture::new();
+    let path = fixture.blueprint(Encoding::F32);
+    let queries = fixture.queries();
+    let mut config = options(RuntimeBackend::File, CacheStrategy::WorkerLocal, 2);
+    let generous = Blueprint::open_runtime(&path, ReaderLimits::default(), config).unwrap();
+    let reservation = replay_memory(&generous, &fixture.model, 1, 8)
+        .unwrap()
+        .reserved_bytes;
+    let headroom = generous.runtime_headroom_bytes().unwrap().unwrap();
+    config.memory_bytes -= headroom - reservation;
+    drop(generous);
+    let reader = Blueprint::open_runtime(&path, ReaderLimits::default(), config).unwrap();
+    assert_eq!(reader.runtime_headroom_bytes().unwrap(), Some(reservation));
+
+    thread::scope(|scope| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (reader_ref, fixture_ref, query) = (&reader, &fixture, &queries[0]);
+        let first = scope.spawn(move || {
+            replay_stream::<LookupError>(
+                reader_ref,
+                &fixture_ref.rules,
+                &fixture_ref.model,
+                1,
+                8,
+                |submit| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    submit(query.clone())
+                },
+                |_, result, _| {
+                    result?;
+                    Ok(())
+                },
+            )
+        });
+        ready_rx.recv().unwrap();
+        let remaining = reader.runtime_headroom_bytes().unwrap();
+        let scalar = reader.lookup(&queries[0], &fixture.rules, &fixture.model);
+        let batch =
+            reader
+                .worker()
+                .unwrap()
+                .lookup_batch(&queries[..1], &fixture.rules, &fixture.model);
+        let second = replay_parallel(
+            &reader,
+            &fixture.rules,
+            &fixture.model,
+            &queries[..1],
+            1,
+            1,
+            |_, _| Ok(()),
+        );
+        release_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(remaining, Some(0));
+        assert!(matches!(scalar, Err(LookupError::Capacity)));
+        assert!(matches!(batch, Err(LookupError::Capacity)));
+        assert!(matches!(second, Err(LookupError::Capacity)));
+    });
+    assert_eq!(reader.runtime_headroom_bytes().unwrap(), Some(reservation));
+    reader
+        .lookup_batch(&queries[..8], &fixture.rules, &fixture.model)
+        .unwrap();
+    let interrupted = replay_stream::<LookupError>(
+        &reader,
+        &fixture.rules,
+        &fixture.model,
+        1,
+        8,
+        |_| Err(LookupError::Invalid("cancelled source")),
+        |_, _, _| Ok(()),
+    );
+    assert!(matches!(
+        interrupted,
+        Err(LookupError::Invalid("cancelled source"))
+    ));
+    assert_eq!(reader.runtime_headroom_bytes().unwrap(), Some(reservation));
 }
 
 #[test]

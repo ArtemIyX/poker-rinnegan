@@ -490,6 +490,21 @@ pub struct Blueprint {
     peak_independent_cache_bytes: AtomicUsize,
     active_workers: AtomicUsize,
     worker_scratch_bytes: usize,
+    runtime_remaining_bytes: AtomicUsize,
+}
+
+/// Live reservation from the reader's aggregate query and model headroom.
+pub(crate) struct RuntimeReservation<'a> {
+    remaining: Option<&'a AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for RuntimeReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(remaining) = self.remaining {
+            remaining.fetch_add(self.bytes, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Blueprint {
@@ -742,7 +757,7 @@ impl Blueprint {
                 .map(|cache| sum + cache.bytes())
                 .map_err(|_| BlueprintError::Invalid("cache lock"))
         })?;
-        Ok(Self {
+        let blueprint = Self {
             state: Mutex::new(ReadState {
                 file,
                 cache: BlockCache::new(primary_cache_mib),
@@ -766,7 +781,14 @@ impl Blueprint {
             peak_independent_cache_bytes: AtomicUsize::new(independent_cache_bytes),
             active_workers: AtomicUsize::new(0),
             worker_scratch_bytes,
-        })
+            runtime_remaining_bytes: AtomicUsize::new(0),
+        };
+        if let Some(headroom) = blueprint.initial_runtime_headroom_bytes()? {
+            blueprint
+                .runtime_remaining_bytes
+                .store(headroom, Ordering::Release);
+        }
+        Ok(blueprint)
     }
 
     pub fn metadata(&self) -> &BlueprintMetadata {
@@ -906,8 +928,7 @@ impl Blueprint {
         self.runtime
     }
 
-    /// Bytes available to the caller for model, query buffers and other runtime state.
-    pub fn runtime_headroom_bytes(&self) -> Result<Option<usize>, BlueprintError> {
+    fn initial_runtime_headroom_bytes(&self) -> Result<Option<usize>, BlueprintError> {
         let Some(runtime) = self.runtime else {
             return Ok(None);
         };
@@ -924,6 +945,28 @@ impl Blueprint {
             .and_then(|bytes| bytes.checked_sub(MAX_METADATA_BYTES * 2))
             .ok_or(BlueprintError::Capacity("runtime headroom"))?;
         Ok(Some(headroom))
+    }
+
+    /// Bytes currently available for model, query buffers and other runtime state.
+    pub fn runtime_headroom_bytes(&self) -> Result<Option<usize>, BlueprintError> {
+        Ok(self
+            .runtime
+            .map(|_| self.runtime_remaining_bytes.load(Ordering::Acquire)))
+    }
+
+    pub(crate) fn reserve_runtime_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<RuntimeReservation<'_>, BlueprintError> {
+        let remaining = self.runtime.map(|_| &self.runtime_remaining_bytes);
+        if let Some(remaining) = remaining {
+            remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |available| {
+                    available.checked_sub(bytes)
+                })
+                .map_err(|_| BlueprintError::Capacity("runtime query reservation"))?;
+        }
+        Ok(RuntimeReservation { remaining, bytes })
     }
 
     pub fn set_lock_profiling(&self, enabled: bool) {
