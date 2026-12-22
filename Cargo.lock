@@ -396,6 +396,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinnegan-arena"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "rinnegan-abstraction",
+ "rinnegan-cards",
+ "rinnegan-game",
+ "rinnegan-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "rinnegan-cards"
 version = "0.1.0"
 dependencies = [

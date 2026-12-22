@@ -534,11 +534,49 @@ pub fn reveal_next(
         });
     };
     before.check_context(context)?;
+    reveal_board(
+        before,
+        next_street,
+        &context.deal().board()[..next_street.visible_count()],
+    )
+}
+
+/// Replay a public reveal on an unbound hand without constructing a hidden
+/// deal. It cannot change the board of a hand bound to a trusted deal.
+pub fn reveal_public(
+    before: &PublicState,
+    street: Street,
+    board: &[Card],
+) -> Result<PublicState, ActionError> {
+    if before.binding.is_some() {
+        return Err(ActionError::ContextMismatch);
+    }
+    if before.snapshot.phase
+        != (Phase::Chance {
+            next_street: street,
+        })
+    {
+        return Err(ActionError::WrongPhase);
+    }
+    if board.len() != street.visible_count()
+        || !board.starts_with(&before.snapshot.board)
+        || validate_unique(board).is_err()
+    {
+        return Err(ActionError::Invariant("invalid public reveal"));
+    }
+    reveal_board(before, street, board)
+}
+
+fn reveal_board(
+    before: &PublicState,
+    next_street: Street,
+    board: &[Card],
+) -> Result<PublicState, ActionError> {
     let sequence = before.next_sequence()?;
     let mut next = before.clone();
     let snapshot = &mut next.snapshot;
     snapshot.street = next_street;
-    snapshot.board = context.deal().board()[..next_street.visible_count()].to_vec();
+    snapshot.board = board.to_vec();
     snapshot.street_paid = [Chips::ZERO; SEAT_COUNT];
     snapshot.price = Chips::ZERO;
     snapshot.last_full_increment = next.minimum_increment;

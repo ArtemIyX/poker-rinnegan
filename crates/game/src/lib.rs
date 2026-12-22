@@ -19,5 +19,5 @@ pub use rules::{Chips, RawRules, RulesError, RulesFingerprint, SEAT_COUNT, Seat,
 pub use settle::{PotTier, Settlement, SettlementError, SettlementInput, settle_ledger};
 pub use state::{
     ActionEvent, HandContext, Phase, PublicEvent, PublicState, RoundFixture, Snapshot, Street,
-    apply, reveal_next, settle,
+    apply, reveal_next, reveal_public, settle,
 };

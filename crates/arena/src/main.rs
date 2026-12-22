@@ -1,0 +1,317 @@
+use std::{
+    error::Error,
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rinnegan_abstraction::artifact::{ArtifactSpec, VerifiedArtifact};
+use rinnegan_arena::{
+    codec::{Blueprint, Encoding, ReaderLimits},
+    export::{ExportOptions, audit, export},
+    lookup::{VisibleQuery, benchmark, generate_corpus, play_detached, report_coverage},
+};
+use rinnegan_game::{RawRules, ValidatedRules};
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(about = "Independent read-only blueprint inference and verification")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WireEncoding {
+    F32,
+    U8,
+}
+
+impl From<WireEncoding> for Encoding {
+    fn from(value: WireEncoding) -> Self {
+        match value {
+            WireEncoding::F32 => Self::F32,
+            WireEncoding::U8 => Self::U8,
+        }
+    }
+}
+
+#[derive(Args, Clone)]
+struct OpenArgs {
+    #[arg(long)]
+    blueprint: PathBuf,
+    #[arg(long)]
+    max_file_bytes: Option<u64>,
+    #[arg(long)]
+    max_rows: Option<u64>,
+    #[arg(long)]
+    index_bytes: Option<usize>,
+    #[arg(long)]
+    card_model_bytes: Option<usize>,
+    #[arg(long)]
+    scratch_bytes: Option<usize>,
+}
+
+impl OpenArgs {
+    fn open(&self) -> Result<Blueprint, Box<dyn Error>> {
+        let mut limits = ReaderLimits::default();
+        if let Some(value) = self.max_file_bytes {
+            limits.max_file_bytes = value;
+        }
+        if let Some(value) = self.max_rows {
+            limits.max_rows = value;
+        }
+        if let Some(value) = self.index_bytes {
+            limits.index_bytes = value;
+        }
+        if let Some(value) = self.card_model_bytes {
+            limits.card_model_bytes = value;
+        }
+        if let Some(value) = self.scratch_bytes {
+            limits.scratch_bytes = value;
+        }
+        Ok(Blueprint::open(&self.blueprint, limits)?)
+    }
+}
+
+#[derive(Args)]
+struct Environment {
+    #[command(flatten)]
+    open: OpenArgs,
+    #[arg(long)]
+    rules: PathBuf,
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long, default_value_t = 17)]
+    model_seed: u64,
+}
+
+impl Environment {
+    fn load(&self) -> Result<(Blueprint, ValidatedRules, VerifiedArtifact), Box<dyn Error>> {
+        let blueprint = self.open.open()?;
+        let rules = load_rules(&self.rules)?;
+        let buckets = blueprint.metadata().buckets;
+        let (training_count, held_out_count) = match buckets {
+            [4, 4, 4] => (128, 32),
+            [12, 12, 12] => (10_000, 2_000),
+            _ => return Err("unsupported card artifact profile".into()),
+        };
+        let model = VerifiedArtifact::load(
+            &self.model,
+            ArtifactSpec {
+                seed: self.model_seed,
+                buckets,
+                training_count,
+                held_out_count,
+                card_budget_bytes: blueprint.limits().card_model_bytes,
+            },
+        )?;
+        Ok((blueprint, rules, model))
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Export {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "f32")]
+        encoding: WireEncoding,
+        #[arg(long, value_delimiter = ',', num_args = 1..=3, required = true)]
+        buckets: Vec<u16>,
+        #[arg(long)]
+        variant: String,
+        #[arg(long)]
+        variant_fingerprint: String,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        expected_source_digest: Option<String>,
+        #[arg(long, default_value_t = 65536)]
+        buffer_bytes: usize,
+    },
+    Inspect(OpenArgs),
+    Audit {
+        #[command(flatten)]
+        open: OpenArgs,
+        #[arg(long)]
+        source: PathBuf,
+    },
+    Lookup {
+        #[command(flatten)]
+        environment: Environment,
+        #[arg(long)]
+        query: PathBuf,
+    },
+    Detached {
+        #[command(flatten)]
+        environment: Environment,
+        #[arg(long, default_value_t = 17)]
+        seed: u64,
+    },
+    Corpus {
+        #[arg(long)]
+        rules: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1722)]
+        seed: u64,
+        #[arg(long, default_value_t = 64)]
+        hands: u32,
+    },
+    Coverage {
+        #[command(flatten)]
+        environment: Environment,
+        #[arg(long)]
+        corpus: PathBuf,
+    },
+    Benchmark {
+        #[command(flatten)]
+        environment: Environment,
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long, default_value_t = 10000)]
+        timed_queries: usize,
+    },
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return Err("input is not a regular file within the configured byte limit".into());
+    }
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err("input exceeds configured byte limit".into());
+    }
+    Ok(bytes)
+}
+
+fn load_rules(path: &Path) -> Result<ValidatedRules, Box<dyn Error>> {
+    let bytes = read_bounded(path, 64 * 1024)?;
+    let raw: RawRules = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    Ok(raw.validate()?)
+}
+
+fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value)?;
+    writeln!(stdout)?;
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+    match cli.command {
+        Command::Export {
+            source,
+            output,
+            encoding,
+            buckets,
+            variant,
+            variant_fingerprint,
+            generation,
+            expected_source_digest,
+            buffer_bytes,
+        } => emit(&export(
+            &source,
+            &output,
+            &ExportOptions {
+                limits: ReaderLimits::default(),
+                buckets: buckets
+                    .try_into()
+                    .map_err(|_| "expected three bucket counts")?,
+                variant,
+                variant_fingerprint,
+                generation,
+                encoding: encoding.into(),
+                expected_source_digest,
+                buffer_bytes,
+            },
+        )?),
+        Command::Inspect(open) => {
+            let start = Instant::now();
+            let blueprint = open.open()?;
+            emit(&serde_json::json!({
+                "metadata": blueprint.metadata(),
+                "digest": blueprint.digest(),
+                "index_bytes": blueprint.index_bytes(),
+                "startup_nanos": start.elapsed().as_nanos(),
+            }))
+        }
+        Command::Audit { open, source } => emit(&audit(&source, &open.open()?)?),
+        Command::Lookup { environment, query } => {
+            let (blueprint, rules, model) = environment.load()?;
+            let bytes = read_bounded(&query, blueprint.limits().scratch_bytes)?;
+            let query: VisibleQuery = serde_json::from_slice(&bytes)?;
+            emit(&blueprint.lookup(&query, &rules, &model)?)
+        }
+        Command::Detached { environment, seed } => {
+            let (blueprint, rules, model) = environment.load()?;
+            emit(&play_detached(&blueprint, &rules, &model, seed)?)
+        }
+        Command::Corpus {
+            rules,
+            output,
+            seed,
+            hands,
+        } => {
+            let queries = generate_corpus(&load_rules(&rules)?, seed, hands)?;
+            let parent = output
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer(staged.as_file_mut(), &queries)?;
+            staged.as_file().sync_all()?;
+            staged.persist(&output)?;
+            emit(&serde_json::json!({"queries": queries.len(), "seed": seed, "hands": hands}))
+        }
+        Command::Coverage {
+            environment,
+            corpus,
+        } => {
+            let (blueprint, rules, model) = environment.load()?;
+            let queries = read_corpus(&corpus)?;
+            emit(&report_coverage(&blueprint, &rules, &model, &queries)?)
+        }
+        Command::Benchmark {
+            environment,
+            corpus,
+            timed_queries,
+        } => {
+            let start = Instant::now();
+            let (blueprint, rules, model) = environment.load()?;
+            let startup_nanos = start.elapsed().as_nanos();
+            let queries = read_corpus(&corpus)?;
+            let report = benchmark(&blueprint, &rules, &model, &queries, timed_queries)?;
+            emit(&serde_json::json!({
+                "startup_nanos": startup_nanos,
+                "index_bytes": blueprint.index_bytes(),
+                "model_bytes": model.model_bytes(),
+                "card_scratch_bytes": model.scratch_bytes(),
+                "report": report,
+            }))
+        }
+    }
+}
+
+fn read_corpus(path: &Path) -> Result<Vec<VisibleQuery>, Box<dyn Error>> {
+    Ok(serde_json::from_slice(&read_bounded(
+        path,
+        64 * 1024 * 1024,
+    )?)?)
+}
+
+fn main() {
+    if let Err(error) = run(Cli::parse()) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}

@@ -1,10 +1,10 @@
 //! Immutable policy identities, logical keys and validated legacy wire decoding.
 use crate::{RegretFormat, StoreError};
 use rinnegan_abstraction::{DecisionMenu, MAX_MENU_WIDTH, MenuId};
-use rinnegan_cards::deal;
+use rinnegan_cards::{Card, deal};
 use rinnegan_game::{
-    Action, Chips, HandContext, Phase, PublicState, RawRules, Seat, Street, ValidatedRules, apply,
-    reveal_next,
+    Action, Chips, HandContext, Phase, PublicEvent, PublicState, RawRules, Seat, Street,
+    ValidatedRules, apply, reveal_next,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -343,14 +343,17 @@ pub enum LookupCategory {
 struct HashReader<R> {
     inner: R,
     hasher: blake3::Hasher,
-    position: usize,
+    position: u64,
 }
 
 impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(bytes)?;
         self.hasher.update(&bytes[..read]);
-        self.position += read;
+        self.position = self
+            .position
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::other("policy offset overflow"))?;
         Ok(read)
     }
 }
@@ -813,11 +816,15 @@ pub fn read_source(
     {
         return Err(PolicyDecodeError::Invalid("source limits"));
     }
-    // Reserve room for two decoded rows and the fixed input buffer before reading the file.
+    // The replay keeps a live state and its cloned transition, with geometric
+    // history capacity and independently allocated revealed board vectors.
     let row_charge = size_of::<PolicyRow>()
         + limits.max_path * size_of::<PathEdge>()
         + MAX_MENU_WIDTH * (size_of::<Action>() + size_of::<f32>());
-    if limits.scratch_bytes < 8192 + 2 * row_charge {
+    let replay_charge = 4096
+        + 4 * limits.max_path
+            * (size_of::<PublicEvent>() + 5 * size_of::<Card>() + size_of::<PathEdge>());
+    if limits.scratch_bytes < 8192 + 2 * row_charge + replay_charge {
         return Err(PolicyDecodeError::Capacity);
     }
     let metadata = std::fs::symlink_metadata(path)?;
@@ -833,7 +840,7 @@ pub fn read_source(
         return Err(PolicyDecodeError::Invalid("policy changed before opening"));
     }
     let mut reader = HashReader {
-        inner: BufReader::with_capacity(8192, file),
+        inner: BufReader::with_capacity(8192, file.take(metadata.len().saturating_add(1))),
         hasher: blake3::Hasher::new(),
         position: 0,
     };
@@ -897,7 +904,8 @@ pub fn read_source(
     if digest.as_bytes() != &footer {
         return Err(PolicyDecodeError::Invalid("policy checksum mismatch"));
     }
-    if reader.inner.read(&mut [0])? != 0 || reader.position as u64 + 32 != metadata.len() {
+    if reader.inner.read(&mut [0])? != 0 || reader.position.checked_add(32) != Some(metadata.len())
+    {
         return Err(PolicyDecodeError::Invalid("trailing policy bytes"));
     }
     source.policy_digest = digest.to_hex().to_string();
