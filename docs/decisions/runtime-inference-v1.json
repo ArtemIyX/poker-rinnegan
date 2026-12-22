@@ -1,0 +1,239 @@
+{
+  "version": "runtime-inference-v1",
+  "baseline": "256b2317850108bfb31a9800978710e4bc78882a",
+  "branch": "P-18-runtime",
+  "evidence_root": "target/verification/m18-6",
+  "build": {
+    "rust": "1.99.1",
+    "rust_commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+    "linux_image": "rust:1.99.1-bookworm@sha256:4715c3ad743951a3cea90e8b432f2a17e0ef5f3f3c3abf75108879e783b396f0",
+    "baseline_lock_sha256": "729aa9ac264242678889be0c0c213643b356fe7fb38a9c97595fb4b6a8bfae64",
+    "binding": "Seal exact committed revision, source and verification-tool inventory, protocol hash, lockfile, toolchain, hardware/storage and executable hashes before measurements. Identify each command and input by SHA-256. Resume only an exact identity match."
+  },
+  "resources": {
+    "arena_aggregate_bytes": 536870912,
+    "reader_job_bytes": 469762048,
+    "orchestration_bytes": 67108864,
+    "wall_seconds": 7200,
+    "evidence_staging_bytes": 10737418240,
+    "application_writes_bytes": 10737418240,
+    "free_disk_floor_bytes": 53687091200,
+    "concurrent_readers": 1,
+    "finalization_reserve_bytes": 16777216,
+    "command_reserve_bytes": 134217728,
+    "finalization_reserve_seconds": 60
+  },
+  "inputs": {
+    "release_contract_sha256": "2bd1060c87936bebd29f6ace6d97142a01af644b63a570c9d5c53945a551f155",
+    "occupancy_protocol_sha256": "0d5b4dd68260ba480b67da7e044674577b50a033ca6cf5e5bbf23ff5f8d465b0",
+    "corpus_sha256": "2533e12134cb02883485f681859a232691cd83e9fbf340f0b5942b8a7cf787b3",
+    "snapshots": [
+      {
+        "passes": 100032,
+        "rows": 186945,
+        "sha256": "b06b3ba62f084a46a967529a441d5a56b67a3f6044faa30e875ac33438a7c54d"
+      },
+      {
+        "passes": 1042560,
+        "rows": 1279062,
+        "sha256": "b78501fd257317b7deaa4510dcf59aa571322ab2b14a2d8dbd564755b2ac0017"
+      },
+      {
+        "passes": 10042368,
+        "rows": 4728411,
+        "sha256": "3f1114f710a4a11d21a1d9ac877ff3fae1dd0a750e4442a5518e2b4009e7c0e6"
+      }
+    ],
+    "micro_and_u8_inventory": "target/verification/m15/qualification/blueprint-inventory.json",
+    "micro_labels": [
+      "micro-disabled-current-f32",
+      "micro-disabled-current-u8",
+      "primary-R1-17-1-u8"
+    ],
+    "model": "af42bcdf47a3716efd75a81d0cda42479ef14e779386d0e6fcf4987ecb4a0bd4",
+    "release_id": "local12-r1-17-ed3e1e3a40e5e33f",
+    "release_manifest_sha256": "f9a2af33e0a1714706978678d065bd4035e8de552d8efeb76bf9d98c46e6adc4",
+    "release_manifest_blake3": "628d51c99887a6ff9a5b1a30c36f87e37b35fd631e36f2a1140ab502425a3a6f",
+    "approval_sha256": "9c1cfe1e0b21a3fffe922af8daf47572852a87371ae679409e492747f01fe4e7",
+    "rollback_receipt_sha256": "d6151f8204e24127dc76cec33f818ef46475eb1439d06575b9affffac6aa0719",
+    "generations": [
+      79,
+      80
+    ]
+  },
+  "controls": [
+    {
+      "name": "legacy",
+      "backend": "file",
+      "layout": "legacy",
+      "block_rows": 64,
+      "cache_mib": 0,
+      "cache_strategy": "linear-fifo"
+    },
+    {
+      "name": "m18-5",
+      "backend": "file",
+      "layout": "relative16",
+      "block_rows": 256,
+      "cache_mib": 16,
+      "cache_strategy": "linear-fifo"
+    }
+  ],
+  "screen": {
+    "stages": [
+      "micro-f32",
+      "micro-u8",
+      "100032-f32",
+      "100032-u8",
+      "1042560-f32",
+      "10042368-f32"
+    ],
+    "block_rows": [
+      8,
+      16,
+      32,
+      64,
+      128,
+      256
+    ],
+    "cache_mib": [
+      0,
+      4,
+      16
+    ],
+    "cache_strategies": [
+      "linear-fifo",
+      "worker-local",
+      "sharded-shared"
+    ],
+    "backends": [
+      "file",
+      "resident",
+      "mapped"
+    ],
+    "disk_finalists_max": 2,
+    "resident_finalists_max": 1,
+    "mapped_finalists_max": 1,
+    "rule": "Screen block size at 16 MiB, other choices fixed. Advance two block sizes ranked by geometric mean of original random and concurrent throughput (tie lower p95 then memory). Vary cache budget, architecture and worker I/O independently before combining. Recheck all six block sizes on primary. Screen resident/mapped with same compact index and zero cache. Freeze at most two disk, one resident, one guarded mapped finalists, ranking by same throughput score among exact and admitted results."
+  },
+  "workloads": {
+    "original": {
+      "requests": 10000,
+      "seed": 17,
+      "patterns": [
+        "random",
+        "sequential",
+        "repeated",
+        "concurrent"
+      ],
+      "concurrent_workers": 4,
+      "partition": "count/4 + one for first count%4 lanes; lane seed 17+lane; SplitMix64 modulo row count"
+    },
+    "heldout": {
+      "requests": 100000,
+      "seed": 186001,
+      "partition": "same global trace across arms and worker counts"
+    },
+    "mixed": {
+      "requests": 100000,
+      "seed": 186002,
+      "hot_rows": 64,
+      "hot_share": 0.8,
+      "pattern": "ordinal mod 5 == 4 draws from all rows, otherwise draws from first min(64,rows), SplitMix64 modulo domain"
+    },
+    "visible": {
+      "queries": 87038,
+      "exact_results": 38885,
+      "workers": [
+        1,
+        4
+      ],
+      "classification_sha256": "e591c0906cbe2f487fe73b843ea467bf030c56bdab2715b6048364a1082206aa",
+      "ranking_sha256": "050ca0b16d818723840fbd3c4875b4f6b41d3fbbd331f6dbf51c5a21b4f41924",
+      "row_stream_digest": "6f7f7ba9376fac5a4f7a01fcbb4218ae492eceecbd355dc1508975274f3575b2"
+    },
+    "phase25": {
+      "seeds": [
+        25001,
+        25002
+      ],
+      "hands_per_stratum": 256,
+      "domain": "public-branch-occupancy-v1"
+    },
+    "batch_sizes": [
+      1,
+      8,
+      32,
+      128
+    ],
+    "scaling_workers": [
+      1,
+      4,
+      8,
+      16,
+      32
+    ],
+    "batch_private_cards": "Enumerate legal actor hole-card alternatives lexicographically for common board/history; preserve each valid assignment and input order, compare scalar bit-exact results."
+  },
+  "gates": {
+    "index_reduction_min": 0.85,
+    "primary_throughput_min": {
+      "random": 0.95,
+      "concurrent": 0.95,
+      "full-query": 1,
+      "full-query-4": 1
+    },
+    "primary_p95_ratio_max": 1.1,
+    "integrity_mismatches_max": 0,
+    "pair_counts": [
+      3,
+      5,
+      7
+    ],
+    "range_noise_ratio": 1.1,
+    "ranking_score": "geometric mean of median paired primary throughput ratios",
+    "score_tie_fraction": 0.03,
+    "worker_tie_fraction": 0.03,
+    "simd_min_full_query_cpu_share": 0.1
+  },
+  "metrics": [
+    "opening_seconds",
+    "queries_per_second",
+    "p50_ns",
+    "p95_ns",
+    "p99_ns",
+    "cpu_seconds",
+    "lock_wait_ns",
+    "bytes_read",
+    "block_checks",
+    "cache_hits",
+    "cache_misses",
+    "cache_evictions",
+    "duplicate_loads",
+    "index_bytes",
+    "cache_bytes",
+    "payload_bytes",
+    "worker_stack_bytes",
+    "scratch_bytes",
+    "model_bytes",
+    "peak_working_set_bytes",
+    "peak_job_memory_bytes"
+  ],
+  "acceptance": [
+    "block_boundaries",
+    "independent_reads",
+    "cache_contention",
+    "resident_snapshot",
+    "mapping_guard",
+    "batch_parity",
+    "parallel_replay",
+    "capacity_refusal"
+  ],
+  "stop_rules": [
+    "Reject any mismatch, invalid or unverified memory cap, artifact change or unsupported fallback.",
+    "Interleave pairs in alternating AB/BA order. Extend 3 to 5 to 7 if any gate straddles its threshold or throughput/p95 ratio spread max/min exceeds 1.10. At 7 mark remaining noise or straddling inconclusive.",
+    "Retain failures and partial measurements; authenticate completed receipts and conservatively reserve interrupted activity, use original absolute deadline and cumulative new evidence/writes.",
+    "Freeze finalists before held-out timing; unmeasured or inconclusive configurations earn no recommendation.",
+    "Keep the existing legacy default and faster M18.5 workload recommendations; preserve qualified release, predecessor, checkpoints and artifact bytes."
+  ]
+}
