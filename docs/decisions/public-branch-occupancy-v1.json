@@ -1,0 +1,214 @@
+{
+  "version": "public-branch-occupancy-v1",
+  "baseline": "7ee4fe58519eed6bf2d218c1284fa96a536ad2de",
+  "evidence_root": "target/verification/m18",
+  "identity": {
+    "variant": "R1",
+    "training": "f64",
+    "inference": "f32",
+    "policy": "current-v1",
+    "rules": "sixmax-v1",
+    "menu": "M-small-v1",
+    "namespace": "exact-public-path-v1",
+    "seat_order": "BTN-SB-BB-UTG-HJ-CO",
+    "seed": 17,
+    "buckets": [
+      12,
+      12,
+      12
+    ],
+    "model": "af42bcdf47a3716efd75a81d0cda42479ef14e779386d0e6fcf4987ecb4a0bd4",
+    "build_binding": "before discovery: exact committed revision, workspace file SHA-256 inventory, toolchain and executable SHA-256; immutable study manifest"
+  },
+  "sources": {
+    "archive": "target/verification/m16-5/learning",
+    "inputs": "target/verification/m16-5/learning/inputs.json",
+    "corpus": "target/verification/m16-5/coverage/corpus/supplemental.jsonl",
+    "corpus_sha256": "2533e12134cb02883485f681859a232691cd83e9fbf340f0b5942b8a7cf787b3",
+    "corpus_digest": "085fd2fd4f7620a4f1ed83f5ef8699efd503466d134d66ad9519c1c2f1b15d87",
+    "primary_queries_sha256": "e591c0906cbe2f487fe73b843ea467bf030c56bdab2715b6048364a1082206aa",
+    "snapshots": [
+      {
+        "passes": 100032,
+        "epoch": 96,
+        "rows": 186945,
+        "role": "descriptive",
+        "policy_sha256": "50df55c54d05a4f76321b1c598efa407a77f5a697ce1b0881a5f224927a5fa2a",
+        "blueprint_sha256": "b06b3ba62f084a46a967529a441d5a56b67a3f6044faa30e875ac33438a7c54d"
+      },
+      {
+        "passes": 1042560,
+        "epoch": 384,
+        "rows": 1279062,
+        "role": "descriptive",
+        "policy_sha256": "4cc58d96d7de6c5db345eddf1e9697484dd1486508b8de177155907e242e9af5",
+        "blueprint_sha256": "b78501fd257317b7deaa4510dcf59aa571322ab2b14a2d8dbd564755b2ac0017"
+      },
+      {
+        "passes": 10042368,
+        "epoch": 384,
+        "rows": 4728411,
+        "role": "primary",
+        "policy_sha256": "f93602bb11d8dc5d08df56bea61ed8d30d7734aa137642a2d50c05f68d9125c9",
+        "blueprint_sha256": "3f1114f710a4a11d21a1d9ac877ff3fae1dd0a750e4442a5518e2b4009e7c0e6"
+      }
+    ]
+  },
+  "release": {
+    "id": "local12-r1-17-ed3e1e3a40e5e33f",
+    "root": "target/verification/m17/releases/local12-r1-17-ed3e1e3a40e5e33f",
+    "manifest_sha256": "f9a2af33e0a1714706978678d065bd4035e8de552d8efeb76bf9d98c46e6adc4",
+    "manifest_blake3": "628d51c99887a6ff9a5b1a30c36f87e37b35fd631e36f2a1140ab502425a3a6f",
+    "approval_sha256": "9c1cfe1e0b21a3fffe922af8daf47572852a87371ae679409e492747f01fe4e7",
+    "qualified_passes": 1000032,
+    "generations": [
+      79,
+      80
+    ],
+    "contract_sha256": "2bd1060c87936bebd29f6ace6d97142a01af644b63a570c9d5c53945a551f155",
+    "protected_predecessor": "verify exact manifest inventory and retain immutable bundle"
+  },
+  "baseline_counts": {
+    "eligible": 87038,
+    "by_street": [
+      25600,
+      29846,
+      19004,
+      12588
+    ],
+    "exact": 38885,
+    "missing_edge": 28924,
+    "missing_decision": 7366,
+    "unseen_bucket": 11863,
+    "exact_percent": 44.68,
+    "turn_exact_percent": 0.57,
+    "river_exact_percent": 0
+  },
+  "corpus": {
+    "construction": "coverage-progression-v1 generator unchanged; identical legal actions and deal/strategy stream for each domain and seed; four strata in ordinal order; forced actions consume no draws; retain every hand and legal termination",
+    "strata": [
+      "limped",
+      "single_raised",
+      "multi_raised",
+      "passive_check_down"
+    ],
+    "stratum_seed": "first eight BLAKE3 bytes little endian of domain bytes || master_seed u64 LE || ordinal u8",
+    "discovery": {
+      "domain": "coverage-progression-v1",
+      "seed": 23505,
+      "hands_per_stratum": 1024
+    },
+    "validation": [
+      {
+        "domain": "public-branch-occupancy-v1",
+        "seed": 25001,
+        "hands_per_stratum": 256
+      },
+      {
+        "domain": "public-branch-occupancy-v1",
+        "seed": 25002,
+        "hands_per_stratum": 256
+      }
+    ],
+    "eligible": [
+      "exact",
+      "unseen_history",
+      "unseen_bucket"
+    ],
+    "invalid": "refuse incompatible, invalid, off-tree or undefined-average R1 observations, preserve evidence"
+  },
+  "attribution": {
+    "identity": "namespace, full exact canonical path bytes through absent edge",
+    "path_bytes": "two unsigned bytes per PathEdge::encoded() in chronological order",
+    "witness": "parent present via any stored longer prefix or root; absent child prefix; independent sequential scan",
+    "sample_minimum": 256,
+    "sampling": "round-robin deterministic strata across available category and query street, canonical query order; plus every selected primary branch"
+  },
+  "ranking": {
+    "budget": 32,
+    "sensitivity": [
+      1,
+      8,
+      16,
+      64,
+      128
+    ],
+    "order": [
+      "descending distinct discovery hands with deep first-absent edge",
+      "descending deep affected attempts",
+      "ascending unsigned canonical path bytes"
+    ],
+    "saturation": "defer ranking comparison when at most 32 distinct qualifying branches",
+    "control": {
+      "label": "public-branch-occupancy-v1/control",
+      "seed": 25003,
+      "draws": 256,
+      "algorithm": "SplitMix64 direct seed, rejection-bounded indices, partial Fisher-Yates from canonical sorted universe, reset list for each draw; sample without replacement"
+    }
+  },
+  "metrics": {
+    "street_scope": [
+      "turn",
+      "river"
+    ],
+    "E": "all eligible attempts",
+    "M": "all eligible fallback attempts (missing edge, decision, bucket)",
+    "H": "first absent edge within frozen list",
+    "branch_share": "H/M",
+    "exposed_pp": "100*H/E",
+    "advantage_pp": "100*(256*H_top - sum(H_control))/(256*E)",
+    "ceiling": "(exact+H)/E",
+    "zero_denominator": "undefined",
+    "bootstrap": {
+      "label": "public-branch-occupancy-v1/bootstrap",
+      "seed": 25004,
+      "replicates": 10000,
+      "algorithm": "SplitMix64 direct seed; rejection-bounded draws; resample 256 whole hands per batch/stratum cell with replacement, canonical batch then stratum then draw order; sum counts and recompute paired ratios",
+      "percentiles": [
+        0.025,
+        0.975
+      ],
+      "interpolation": "linear at (n-1)*p for defined values, report undefined replicates and refuse inference if interval unavailable"
+    }
+  },
+  "cost": {
+    "support": "deduplicate missing path continuations, downstream exact public decisions and queried bucket/action slots across selected branches, separate discovery and observed combined union",
+    "all_legal_buckets": [
+      169,
+      12,
+      12,
+      12
+    ],
+    "price": "measure f64 slot width, index capacity and load, exact history records, durable storage, f32 export and reader index; estimate isolated staging and recovery copies; report assumptions and equal-branch unequal row costs"
+  },
+  "resources": {
+    "arena_aggregate_bytes": 536870912,
+    "free_disk_floor_bytes": 53687091200,
+    "concurrent_blueprints": 1,
+    "max_discovery_hands": 4096,
+    "max_new_diagnostic_hands": 2048,
+    "sort": "bounded external sorting/exact key deduplication",
+    "receipt": "complete immutable hand or shard; resume only exact source, corpus, protocol and build match; canonical output across order"
+  },
+  "decision": {
+    "min_branch_share_each_batch": 0.1,
+    "min_advantage_each_batch_exclusive_pp": 0,
+    "min_pooled_ci_lower_exclusive_pp": 2,
+    "positive_nonpassive_each_batch": true,
+    "require_exact_attribution": true,
+    "require_independent_verification": true,
+    "require_resource_limits": true,
+    "require_reproducibility": true,
+    "require_cost_control_reversal_rollback": true,
+    "recommendation_only": true
+  },
+  "stop": [
+    "baseline integer or digest mismatch",
+    "missing primary or incompatible identity",
+    "resource admission or memory/disk cap failure",
+    "invalid observation or independent disagreement",
+    "resume mismatch",
+    "unavailable primary interval"
+  ],
+  "defaults": "No fresh training, fallback/menu/policy change, strength campaign, scale extension or live migration. Preserve ten blocked checkpoint comparisons."
+}
